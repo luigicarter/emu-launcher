@@ -191,7 +191,7 @@ impl ReleaseInfo {
 }
 
 /// A digest as GitHub writes it, `sha256:<64 hex>`, as lower-case hex.
-fn parse_digest(digest: &str) -> Option<String> {
+pub(crate) fn parse_digest(digest: &str) -> Option<String> {
     let hex = digest.trim().strip_prefix("sha256:")?;
     (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| hex.to_lowercase())
 }
@@ -247,7 +247,7 @@ pub fn user_agent() -> String {
     format!("emu-launcher/{}", env!("CARGO_PKG_VERSION"))
 }
 
-fn agent(global_timeout: Duration) -> ureq::Agent {
+pub(crate) fn agent(global_timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(global_timeout))
@@ -257,7 +257,7 @@ fn agent(global_timeout: Duration) -> ureq::Agent {
 }
 
 /// A readable message for a failing HTTP status.
-fn status_error(code: u16, reset: Option<&str>) -> ReleaseError {
+pub(crate) fn status_error(code: u16, reset: Option<&str>) -> ReleaseError {
     match code {
         403 | 429 => ReleaseError::RateLimited(match reset.and_then(|r| r.parse::<u64>().ok()) {
             Some(at) => {

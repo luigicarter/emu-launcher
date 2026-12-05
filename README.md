@@ -2,13 +2,43 @@
 
 A launcher for translation layers. Right now it supports larp only.
 
-- Standalone: one `.exe`, no installer. It talks to the network only to ask
-  GitHub for larp's releases and to download the package you ask for.
+- Standalone: one `.exe`, no installer, no console window. It talks to the
+  network only to ask GitHub for larp's releases and its own, and to download
+  what you ask for.
 - Windows only (Windows 10/11, x64).
 - Everything it keeps lives in `Documents\emu-launcher`: `settings.toml`,
   `logs\`, and larp's default home, `Documents\emu-launcher\larp`.
 
 No game files are included. You need your own copy of the game.
+
+## Download
+
+Get `emu-launcher.exe` from the Releases page of
+https://github.com/luigicarter/emu-launcher and put it anywhere you own, such as
+`Documents\emu-launcher` or the desktop. It keeps everything in
+`Documents\emu-launcher`, wherever the exe is.
+
+## Updates
+
+The launcher looks for a newer release of itself once at every start (in the
+background; the window never waits). When there is one, an **Update to v...**
+button appears at the right of the top bar. Click it: the new exe is downloaded
+next to the running one, its SHA-256 is checked against the digest GitHub lists,
+the old exe is renamed to `emu-launcher.old.exe` (deleted at the next start) and
+the launcher restarts into the new version. Your settings and logs stay as they
+are. The exe's folder has to be writable by you; if it is not (for example
+`C:\Program Files`), move the exe into a folder you own.
+
+The small `v<version>` menu in the top bar has *Check for updates*, *Release
+notes* (the Releases page) and *Open the emu-launcher folder*.
+
+`emu-launcher.exe --update` does the same without a window and without a
+restart: it writes `Documents\emu-launcher\logs\launcher\update-<time>.log`
+(and prints it to the console it was started from) and exits with 0 (updated,
+already up to date, or no releases yet) or 1 (failed). From PowerShell run it as
+`Start-Process -Wait -PassThru .\emu-launcher.exe --update` to wait for it and
+read its exit code (the exe is a window program, so PowerShell does not wait
+for it otherwise).
 
 ## The larp tab
 
@@ -89,7 +119,8 @@ By default larp lives in `Documents\emu-launcher\larp`, which is where the
 Setup tab's *Install* puts it (the install folder can be changed there; the
 choice is saved in `settings.toml` as `larp_home`). The launcher looks for
 `bin\larp.exe` first (the layout of larp's release package), then
-`targetelease\larp.exe` (a source clone built in place). Or point it at your
+`target
+elease\larp.exe` (a source clone built in place). Or point it at your
 own `larp.exe` with the Browse button on the Launch tab.
 
 For a package install the launch also sets, for larp: `LARP_CACHE_DIR`
@@ -122,6 +153,21 @@ cargo build --release -p emu-launcher
 
 The program is `target\release\emu-launcher.exe`. The Rust toolchain is pinned
 in `rust-toolchain.toml`.
+
+## Releasing
+
+For the maintainer. A release is made only by pushing a version tag:
+
+1. Bump `version` under `[workspace.package]` in `Cargo.toml` (and let
+   `Cargo.lock` follow), and commit.
+2. `git tag v<version>` (for example `git tag v0.2.0`).
+3. `git push origin main v<version>`.
+
+The workflow in `.github/workflows/release.yml` checks that the tag is
+`v` plus the Cargo.toml version, runs `cargo test --workspace --locked`, builds
+`cargo build --release --locked -p emu-launcher` and publishes the release with
+`emu-launcher.exe` attached (GitHub adds its SHA-256 digest, which the launcher
+requires). Running launchers offer the update at their next start.
 
 ## License
 

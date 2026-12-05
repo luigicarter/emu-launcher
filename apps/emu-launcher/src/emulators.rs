@@ -5,6 +5,7 @@
 use eframe::egui;
 
 use crate::gpu::{self, AdapterInfo};
+use crate::self_update::{self, SelfUpdater};
 use crate::style;
 
 /// One emulator: a tab of the top bar and a page of its own.
@@ -43,8 +44,10 @@ pub fn gpu_label(adapters: &[AdapterInfo], scanning: bool) -> String {
     }
 }
 
-/// The top bar: one tab per emulator, the active GPU on the right.
-pub fn top_bar(ui: &mut egui::Ui, active: &mut Emulator, gpu: &str) {
+/// The top bar: one tab per emulator; on the right the active GPU, the
+/// launcher's version menu and, when a newer launcher exists, its update
+/// button. A line under the bar carries the update's notes and errors.
+pub fn top_bar(ui: &mut egui::Ui, active: &mut Emulator, gpu: &str, updater: &mut SelfUpdater) {
     ui.horizontal(|ui| {
         for emulator in Emulator::ALL {
             ui.selectable_value(active, emulator, emulator.name());
@@ -52,8 +55,10 @@ pub fn top_bar(ui: &mut egui::Ui, active: &mut Emulator, gpu: &str) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let color = style::muted(ui);
             ui.label(egui::RichText::new(gpu).small().color(color));
+            self_update::top_bar_controls(ui, updater);
         });
     });
+    self_update::note_line(ui, updater);
 }
 
 #[cfg(test)]
@@ -97,8 +102,14 @@ mod tests {
     fn the_top_bar_draws_the_emulator_tab_and_the_gpu() {
         let ctx = egui::Context::default();
         let mut active = Emulator::default();
+        let mut updater = SelfUpdater::new(std::path::PathBuf::from(r"D:\Tools\emu-launcher.exe"));
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            top_bar(ui, &mut active, "AMD Radeon RX 9070 XT · 16 GB");
+            top_bar(
+                ui,
+                &mut active,
+                "AMD Radeon RX 9070 XT · 16 GB",
+                &mut updater,
+            );
         });
         output.textures_delta.clear();
         let mut texts = Vec::new();

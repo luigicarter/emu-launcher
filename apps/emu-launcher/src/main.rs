@@ -1,6 +1,16 @@
 //! emu launcher: one standalone window for launching emulators, in plain dark
 //! mode. The top bar has a tab per emulator (larp today) and the active GPU;
 //! larp's page has three sub-tabs, Launch, Setup and Settings.
+//!
+//! Two switches run without a window: `--setup-larp` (install or update larp
+//! for this PC) and `--update` (update this exe from its GitHub releases).
+//! The release exe has no console of its own; the headless modes attach to
+//! the one they were started from, and always write their log file.
+
+// The release exe opens no console window (a debug build keeps its console).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::PathBuf;
 
 use eframe::egui;
 
@@ -9,8 +19,92 @@ use emu_launcher::gpu::{ScanState, ScanWatcher};
 use emu_launcher::larp_install;
 use emu_launcher::larp_page::LarpPage;
 use emu_launcher::larp_update;
+use emu_launcher::self_update::{self, SelfUpdater};
 use emu_launcher::settings::{self, Settings};
 use emu_launcher::style;
+
+/// What the command line asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// The window (no arguments, or any argument that is not a switch below).
+    Gui,
+    /// `--setup-larp`: install or update larp for this PC, no window.
+    SetupLarp,
+    /// `--update`: update this exe, no window, no restart.
+    Update,
+}
+
+/// The mode of a command line (without the program name): the first switch
+/// that is known wins; anything else is ignored and starts the window.
+fn parse_mode<I: IntoIterator<Item = String>>(args: I) -> Mode {
+    for arg in args {
+        match arg.as_str() {
+            "--update" => return Mode::Update,
+            "--setup-larp" => return Mode::SetupLarp,
+            _ => {}
+        }
+    }
+    Mode::Gui
+}
+
+/// The release exe has no console: when started from one, writes to it (a
+/// redirected stdout or stderr is left alone). Best effort.
+fn attach_parent_console() {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    // SAFETY: plain console calls; the handle given to `SetStdHandle` belongs
+    // to a file that is deliberately kept open (leaked) for the whole run.
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
+            return;
+        }
+        let unset = |which: STD_HANDLE| match GetStdHandle(which) {
+            Ok(handle) => handle.is_invalid() || handle.0.is_null(),
+            Err(_) => true,
+        };
+        if !(unset(STD_OUTPUT_HANDLE) || unset(STD_ERROR_HANDLE)) {
+            return;
+        }
+        if let Ok(console) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+            let handle = HANDLE(console.as_raw_handle());
+            for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                if unset(which) {
+                    let _ = SetStdHandle(which, handle);
+                }
+            }
+            std::mem::forget(console);
+        }
+    }
+}
+
+/// `emu-launcher --update`: updates this exe from the launcher's GitHub
+/// releases without a window or a restart; exit 0 for updated, up to date or
+/// no releases yet, 1 for a failure. The steps go to stdout and to
+/// `logs\launcher\update-<time>.log`.
+fn update_self() -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            println!("emu launcher: cannot tell where this exe is: {error}");
+            return 1;
+        }
+    };
+    let env = self_update::HeadlessEnv {
+        exe,
+        log_path: settings::logs_dir("launcher").join(larp_update::update_log_name()),
+    };
+    let code = self_update::run_headless_for_real(&env);
+    match std::fs::read_to_string(&env.log_path) {
+        Ok(log) => print!("{log}"),
+        Err(_) => println!("emu launcher: no log was written"),
+    }
+    println!("log: {}", env.log_path.display());
+    code
+}
 
 /// `emu-launcher --setup-larp`: installs, updates or switches larp for this
 /// PC with the saved settings, without a window, and exits with 0 (done or up
@@ -42,8 +136,16 @@ fn setup_larp() -> i32 {
 }
 
 fn main() -> Result<(), eframe::Error> {
-    if std::env::args().skip(1).any(|arg| arg == "--setup-larp") {
-        std::process::exit(setup_larp());
+    match parse_mode(std::env::args().skip(1)) {
+        Mode::SetupLarp => {
+            attach_parent_console();
+            std::process::exit(setup_larp());
+        }
+        Mode::Update => {
+            attach_parent_console();
+            std::process::exit(update_self());
+        }
+        Mode::Gui => {}
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -61,11 +163,19 @@ fn main() -> Result<(), eframe::Error> {
             // First start: the earlier launchers' settings and logs are
             // carried over into the base folder (theirs stay untouched).
             let settings = settings::load_and_migrate();
+            // The exe as this process started (an update renames it aside
+            // while it runs). Old copies from an earlier update go; the
+            // newest release is looked for once, in the background.
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("emu-launcher.exe"));
+            self_update::spawn_cleanup(exe.clone());
+            let mut updater = SelfUpdater::new(exe);
+            updater.start_check(false);
             Ok(Box::new(LauncherApp {
                 watcher: ScanWatcher::new(),
                 settings,
                 emulator: Emulator::default(),
                 larp: LarpPage::new(),
+                updater,
             }))
         }),
     )
@@ -77,6 +187,8 @@ struct LauncherApp {
     /// The emulator tab showing.
     emulator: Emulator,
     larp: LarpPage,
+    /// The launcher's own update (check, button, download, restart).
+    updater: SelfUpdater,
 }
 
 impl LauncherApp {
@@ -110,9 +222,17 @@ impl eframe::App for LauncherApp {
         // Background work of every emulator is collected each frame,
         // whichever tab shows.
         let mut save = self.larp.tick(ui.ctx(), &mut self.settings);
+        if self.updater.tick() && self.updater.restart_into_new() {
+            // The new exe is in place and started: this window is done.
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.updater.busy() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
         let gpu = emulators::gpu_label(&adapters, scanning);
         egui::Panel::top("emulators").show(ui, |ui| {
-            emulators::top_bar(ui, &mut self.emulator, &gpu);
+            emulators::top_bar(ui, &mut self.emulator, &gpu, &mut self.updater);
         });
         match self.emulator {
             Emulator::Larp => {
@@ -121,6 +241,42 @@ impl eframe::App for LauncherApp {
         }
         if save {
             self.persist();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode(args: &[&str]) -> Mode {
+        parse_mode(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn the_switches_pick_the_headless_modes_and_anything_else_the_window() {
+        assert_eq!(mode(&[]), Mode::Gui);
+        assert_eq!(mode(&["--update"]), Mode::Update);
+        assert_eq!(mode(&["--setup-larp"]), Mode::SetupLarp);
+        assert_eq!(
+            mode(&["--setup-larp", "--update"]),
+            Mode::SetupLarp,
+            "the first wins"
+        );
+        assert_eq!(mode(&["--update", "--setup-larp"]), Mode::Update);
+        assert_eq!(mode(&["--verbose", "--update"]), Mode::Update);
+        // Unknown arguments, near misses and case variants start the window.
+        for args in [
+            &["--help"][..],
+            &["update"],
+            &["--updates"],
+            &["--UPDATE"],
+            &["--setup"],
+            &["-update"],
+            &[""],
+            &["--update=1"],
+        ] {
+            assert_eq!(mode(args), Mode::Gui, "{args:?}");
         }
     }
 }

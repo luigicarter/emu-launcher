@@ -1,0 +1,56 @@
+# Publishes emu-launcher.exe when a version tag is pushed (git tag v<version>,
+# where <version> is [workspace.package] version in Cargo.toml). Only GitHub's
+# own actions/checkout and the gh CLI preinstalled on the runner are used.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag matches the workspace version
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $text = Get-Content -Raw Cargo.toml
+          $match = [regex]::Match($text, '(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"')
+          if (-not $match.Success) {
+            throw "no [workspace.package] version in Cargo.toml"
+          }
+          $version = $match.Groups[1].Value
+          if ($env:TAG -ne "v$version") {
+            throw "tag $($env:TAG) does not match Cargo.toml version $version (expected v$version)"
+          }
+          "Releasing v$version"
+
+      # rust-toolchain.toml pins the toolchain; the first cargo call installs
+      # it, and this step makes that explicit in the log.
+      - name: Toolchain
+        shell: pwsh
+        run: rustup show
+
+      - name: Test
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Build
+        shell: pwsh
+        run: cargo build --release --locked -p emu-launcher
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create $env:TAG target/release/emu-launcher.exe --title "emu launcher $($env:TAG)" --generate-notes

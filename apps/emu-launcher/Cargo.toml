@@ -31,6 +31,10 @@ windows = { workspace = true, features = [
     # snapshot (ToolHelp) and the image path of each larp.exe (Threading).
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
+    # The headless modes (--update, --setup-larp) print to the console the
+    # exe was started from, although the release exe has no console of its
+    # own: AttachConsole.
+    "Win32_System_Console",
 ] }
 serde.workspace = true
 toml.workspace = true
