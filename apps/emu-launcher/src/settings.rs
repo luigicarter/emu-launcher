@@ -6,12 +6,14 @@
 //! reads the settings the earlier launchers left (never touching them) and
 //! copies their logs over ([`load`], [`migrate_logs`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::gpu::AdapterInfo;
 
+pub mod larp_flags_tab;
 pub mod larp_ini;
 pub mod larp_settings_tab;
 pub mod larp_ui;
@@ -593,6 +595,13 @@ pub struct Settings {
     /// Look for larp updates by itself (every six hours).
     #[serde(default = "default_true")]
     pub larp_auto_check: bool,
+    /// Flags the user chose not to pass at all (`LARP_*` names), even when the
+    /// launcher or its own environment would (Settings -> Flags). An array, so
+    /// it comes before the tables below in settings.toml.
+    pub larp_flags_off: BTreeSet<String>,
+    /// `LARP_*` values the user set (Settings -> Flags); they replace any
+    /// value the launcher works out or inherits.
+    pub larp_flags: BTreeMap<String, String>,
     /// larp's start-up options.
     pub larp: LarpOptions,
 }
@@ -615,6 +624,8 @@ impl Default for Settings {
             larp_home: None,
             larp_last_check: None,
             larp_auto_check: true,
+            larp_flags_off: BTreeSet::new(),
+            larp_flags: BTreeMap::new(),
             larp: LarpOptions::default(),
         }
     }
@@ -1064,6 +1075,12 @@ mod tests {
             larp_home: Some(PathBuf::from(r"D:\Tools\larp")),
             larp_last_check: Some(1_800_000_000),
             larp_auto_check: false,
+            larp_flags_off: ["LARP_HOST_MAX_WAVE".to_string()].into(),
+            larp_flags: [
+                ("LARP_PIPELINE_WAIT_MS".to_string(), "8".to_string()),
+                ("LARP_CONTROLS".to_string(), "mnk".to_string()),
+            ]
+            .into(),
             larp: LarpOptions {
                 quiet_logs: true,
                 ..Default::default()
@@ -1072,6 +1089,30 @@ mod tests {
         let text = toml::to_string(&settings).expect("serializes");
         let back: Settings = toml::from_str(&text).expect("parses");
         assert_eq!(back, settings);
+        // The flags are written with the other keys, before the tables, and
+        // the [larp] table still follows them.
+        assert!(
+            text.contains("larp_flags_off = [\"LARP_HOST_MAX_WAVE\"]"),
+            "{text}"
+        );
+        assert!(text.contains("[larp_flags]"), "{text}");
+        assert!(text.contains("LARP_PIPELINE_WAIT_MS = \"8\""), "{text}");
+        assert!(text.contains("[larp]"), "{text}");
+        assert!(
+            text.find("larp_auto_check").expect("a key")
+                < text.find("[larp_flags]").expect("a table"),
+            "{text}"
+        );
+        // A file from before the flags existed loads with none.
+        let old = r#"game_dir = 'D:\Games\Example'
+larp_auto_check = true
+
+[larp]
+quiet_logs = true
+"#;
+        let old: Settings = toml::from_str(old).expect("an old file loads");
+        assert!(old.larp_flags.is_empty() && old.larp_flags_off.is_empty());
+        assert!(old.larp.quiet_logs);
         // A file from an earlier launcher (no fields) loads with defaults.
         let empty: Settings = toml::from_str("").expect("parses");
         assert_eq!(empty, Settings::default());

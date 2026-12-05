@@ -95,16 +95,51 @@ page has three sub-tabs.
   resets, and refuses while larp is running or the clone has local changes or
   local commits.
 
-**Settings**
+**Settings** has two inner tabs.
 
-- Every option of larp's own `settings.ini` (the file its in-game F10 menu
-  edits): a "Tested" section and a collapsed "Untested" one, each option with
-  its values, description and when it takes effect, a filter box, and a Reset
-  to defaults button (it asks first and keeps a backup). Changes are saved at
-  once; while larp is running the page is read-only.
-
-The Graphics and Memory rows write the same file, so the two pages always
-agree.
+- *Game settings*: every option of larp's own `settings.ini` (the file its
+  in-game F10 menu edits): a "Tested" section and a collapsed "Untested" one,
+  each option with its values, description and when it takes effect, a filter
+  box, and a Reset to defaults button (it asks first and keeps a backup).
+  Changes are saved at once; while larp is running the page is read-only. The
+  Graphics and Memory rows write the same file, so the two pages always agree.
+- *Flags*: larp's `LARP_*` environment switches, passed to larp when you
+  launch, so you can apply your own fixes and test things. Changes are saved
+  in `settings.toml` at once and apply at the next launch.
+  - The list is larp's own documentation (`docs/environment-variables.md`):
+    from your source clone if you have one, else the copy the launcher saved
+    in larp's home (`.emu-launcher-flags.md`, fetched for the installed release
+    when you install or update, or the first time you open the tab), else a
+    list bundled in the launcher (larp v1.1.2-amd). The page says which one it
+    is showing.
+  - *Set by the launcher* comes first: the switches the launcher works out for
+    you, each with the value it will pass. The AMD face fix
+    `LARP_HOST_MAX_WAVE=32` and the paths of the FSR, DLSS, cache, data and
+    shader folders can be overridden or switched off here. The display mode
+    (`LARP_DISPLAY_MODE`) and the log level (`LARP_LOG`) are shown as pointers
+    to Display and Quiet logs on the Launch tab. The documentation's sections
+    follow, each row with its default and description, a choice box or a text
+    box, and a Reset button once you change it.
+  - *Default* passes nothing for a documented switch (larp's own default
+    applies) and the launcher's automatic value for its own. *Off*, on the
+    launcher's own switches, stops the launcher passing it, even if your own
+    environment sets it. A value you set replaces whatever the launcher or your
+    environment would pass.
+  - A setting is edited in one place only. A switch that larp's `settings.ini`
+    names as the override of one of its options (`LARP_EXPOSURE`,
+    `LARP_TEXTURE_DETAIL`, `LARP_FRAME_RATE` and so on: setting it would lock
+    that option, so Game settings and F10 could not change it) is not a row
+    here: the page shows "Set in Game settings → <option>" with an Open button
+    that jumps to that option. Add a flag refuses those names and says where to
+    change them, and a value stored for one (from an older build or a
+    hand-edited `settings.toml`) is never passed; it is listed under *Your own
+    flags* with a warning and a Remove button.
+  - *Your own flags* holds switches that are not in the list: type a
+    `LARP_NAME` and a value, and remove it later.
+  - *Reset flags to defaults* (it asks first) clears everything you set here,
+    stale entries included; the launcher's automatic flags stay.
+  - The first lines of each launch log name the flags you set (`flags you set:
+    none` when there are none), and the Launch tab notes how many are set.
 
 ## First start
 

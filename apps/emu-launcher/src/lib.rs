@@ -4,6 +4,7 @@
 
 pub mod emulators;
 pub mod gpu;
+pub mod larp_flags;
 pub mod larp_install;
 pub mod larp_page;
 pub mod larp_release;

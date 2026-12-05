@@ -10,6 +10,7 @@ use eframe::egui;
 use crate::gpu::AdapterInfo;
 use crate::larp_setup_tab::{self, SetupState};
 use crate::launch::{self, larp::Preflight};
+use crate::settings::larp_flags_tab::{self, FlagsState};
 use crate::settings::larp_ini::IniSession;
 use crate::settings::larp_settings_tab::{self, TabState};
 use crate::settings::larp_ui::{self, PathAction};
@@ -38,6 +39,28 @@ impl SubTab {
             SubTab::Setup if update_available => "Setup (update)",
             SubTab::Setup => "Setup",
             SubTab::Settings => "Settings",
+        }
+    }
+}
+
+/// The Settings sub-tab's two inner tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    /// larp's own settings.ini.
+    #[default]
+    Game,
+    /// larp's `LARP_*` switches.
+    Flags,
+}
+
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 2] = [SettingsTab::Game, SettingsTab::Flags];
+
+    /// The inner tab's label.
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Game => "Game settings",
+            SettingsTab::Flags => "Flags",
         }
     }
 }
@@ -75,6 +98,10 @@ pub struct LarpPage {
     ini: IniSession,
     /// The Settings sub-tab's own widgets.
     tabs: TabState,
+    /// The inner tab of the Settings sub-tab showing.
+    pub settings_tab: SettingsTab,
+    /// The Flags page's own state.
+    pub flags: FlagsState,
     /// The Setup sub-tab: larp's clone, update checks and the build.
     pub setup: SetupState,
 }
@@ -106,6 +133,8 @@ impl LarpPage {
             browse_target: BrowseTarget::GameDir,
             ini: IniSession::new(),
             tabs: TabState::default(),
+            settings_tab: SettingsTab::default(),
+            flags: FlagsState::default(),
             setup: SetupState::default(),
         }
     }
@@ -315,16 +344,40 @@ impl LarpPage {
             }
             SubTab::Settings => {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        let child_running = self.runner.is_running();
-                        save |= larp_settings_tab::game_settings_tab(
-                            ui,
-                            &mut self.tabs,
-                            settings,
-                            &mut self.ini,
-                            child_running,
-                            false,
-                        );
+                    ui.horizontal(|ui| {
+                        for tab in SettingsTab::ALL {
+                            ui.selectable_value(&mut self.settings_tab, tab, tab.label());
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().show(ui, |ui| match self.settings_tab {
+                        SettingsTab::Game => {
+                            let child_running = self.runner.is_running();
+                            save |= larp_settings_tab::game_settings_tab(
+                                ui,
+                                &mut self.tabs,
+                                settings,
+                                &mut self.ini,
+                                child_running,
+                                false,
+                            );
+                        }
+                        SettingsTab::Flags => {
+                            let ini = self.ini.ini().cloned();
+                            let out = larp_flags_tab::flags_tab(
+                                ui,
+                                &mut self.flags,
+                                settings,
+                                ini.as_ref(),
+                            );
+                            save |= out.save;
+                            // "Open" on a flag that is a Game setting: show
+                            // that option on the Game settings tab.
+                            if let Some(label) = out.open_game_setting {
+                                self.tabs.filter = label;
+                                self.settings_tab = SettingsTab::Game;
+                            }
+                        }
                     });
                 });
             }
@@ -413,6 +466,10 @@ impl LarpPage {
             for (holds, text) in &pre.lines {
                 let tone = if *holds { Tone::Muted } else { Tone::Bad };
                 check_line(ui, *holds, text, tone);
+            }
+            if let Some(note) = crate::larp_flags::launch_note(settings, self.ini.ini()) {
+                let color = style::muted(ui);
+                ui.label(egui::RichText::new(note).small().color(color));
             }
         });
 
@@ -908,5 +965,58 @@ mod tests {
         assert!(text.contains("Reset to defaults"), "{text}");
         assert!(text.contains("Filter settings…"), "{text}");
         assert!(!text.lines().any(|l| l == "LAUNCH"), "{text}");
+    }
+
+    #[test]
+    fn the_settings_sub_tab_has_game_settings_and_flags_inside() {
+        assert_eq!(SettingsTab::default(), SettingsTab::Game);
+        let labels: Vec<&str> = SettingsTab::ALL.iter().map(|t| t.label()).collect();
+        assert_eq!(labels, ["Game settings", "Flags"]);
+        let (_dir, mut settings) = fixture();
+        let mut page = LarpPage::new();
+        let adapters = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        page.sub = SubTab::Settings;
+        // Game settings first, unchanged, with the inner tab bar above it.
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.lines().any(|l| l == "Game settings"), "{text}");
+        assert!(text.lines().any(|l| l == "Flags"), "{text}");
+        assert!(
+            text.contains("Reset to defaults") && text.contains("Filter settings…"),
+            "{text}"
+        );
+        assert!(!text.contains("Filter flags…"), "{text}");
+        // The Flags tab.
+        page.settings_tab = SettingsTab::Flags;
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.contains("Filter flags…"), "{text}");
+        assert!(
+            text.contains(crate::settings::larp_flags_tab::INTRO),
+            "{text}"
+        );
+        assert!(text.lines().any(|l| l == "Set by the launcher"), "{text}");
+        assert!(!text.contains("Filter settings…"), "{text}");
+    }
+
+    #[test]
+    fn the_launch_tab_notes_the_flags_the_user_set() {
+        let (_dir, mut settings) = fixture();
+        let mut page = LarpPage::new();
+        let adapters = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(!text.contains("set in Settings"), "{text}");
+        crate::larp_flags::set_state(
+            &mut settings,
+            "LARP_PIPELINE_WAIT_MS",
+            crate::larp_flags::FlagState::Value("8".into()),
+        );
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.contains("1 flag set in Settings → Flags"), "{text}");
+        crate::larp_flags::set_state(
+            &mut settings,
+            "LARP_HOST_MAX_WAVE",
+            crate::larp_flags::FlagState::Off,
+        );
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.contains("2 flags set in Settings → Flags"), "{text}");
     }
 }

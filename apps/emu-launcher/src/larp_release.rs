@@ -1003,6 +1003,9 @@ pub fn run_setup(
     }
     progress.set_stage(Stage::Done);
     let tag = latest.tag;
+    // The Flags page lists larp's own switches for this release; failing to
+    // save that list changes nothing about the install.
+    crate::larp_flags::refresh_saved_doc(&request.home, &tag, log);
     Ok(match action {
         Action::Update => Outcome::Updated { from, tag, report },
         Action::Switch => Outcome::Switched { from, tag, report },

@@ -4,7 +4,7 @@
 //! ([`larp`] for larp.exe).
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -22,6 +22,12 @@ pub struct LaunchSpec {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    /// Variables the child must not have, even when this process has them
+    /// (the user's "off" flags). Never also in `env`.
+    pub env_remove: Vec<String>,
+    /// Lines the launcher writes at the top of the launch log (the flags the
+    /// user set, for bug reports).
+    pub log_header: Vec<String>,
 }
 
 /// A timestamped log line: seconds since the launch began.
@@ -80,6 +86,9 @@ fn build_command(spec: &LaunchSpec, streams: Streams) -> anyhow::Result<Command>
     command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     for (key, value) in &spec.env {
         command.env(key, value);
+    }
+    for key in &spec.env_remove {
+        command.env_remove(key);
     }
     Ok(command)
 }
@@ -236,8 +245,13 @@ impl Launched {
 /// own hidden console and process group, no pipe of ours): closing the
 /// launcher never ends it, and its output never meets a closed pipe.
 pub fn spawn_logged(spec: &LaunchSpec, logs: &Path) -> anyhow::Result<Launched> {
-    let (log, file) = create_log_named(logs, &log_stem_now())?;
+    let (log, mut file) = create_log_named(logs, &log_stem_now())?;
     prune_launch_logs(logs, LOG_KEEP);
+    // The launcher's own first lines (best effort): the clones made below
+    // share this position, so the child's output follows them.
+    for line in &spec.log_header {
+        let _ = writeln!(file, "emu launcher: {line}");
+    }
     let spawned = file
         .try_clone()
         .map_err(anyhow::Error::from)
@@ -482,6 +496,8 @@ mod tests {
             ],
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             env: Vec::new(),
+            env_remove: Vec::new(),
+            log_header: Vec::new(),
         };
         let began = std::time::Instant::now();
         start_detached(&spec).expect("the detached child spawns and is dropped");
@@ -499,6 +515,8 @@ mod tests {
             args: args.iter().map(|arg| arg.to_string()).collect(),
             cwd: dir.to_path_buf(),
             env: Vec::new(),
+            env_remove: Vec::new(),
+            log_header: Vec::new(),
         }
     }
 
@@ -673,6 +691,34 @@ mod tests {
         assert!(text.contains("hello") && text.contains("oops"), "{text:?}");
     }
 
+    /// The launcher's own header lines come first in the launch log, ahead
+    /// of whatever the child writes.
+    #[test]
+    fn the_log_starts_with_the_headers_the_spec_names() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let logs = dir.path().join("logs");
+        let mut spec = cmd_spec(dir.path(), &["/C", "echo", "from-the-child"]);
+        spec.log_header = vec!["flags you set: LARP_X=1, LARP_Y off".to_string()];
+        let mut launched = spawn_logged(&spec, &logs).expect("starts");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while launched.outcome(SURVIVAL_WINDOW) == LaunchOutcome::Pending
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let text = std::fs::read_to_string(launched.log()).expect("the log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.first().copied(),
+            Some("emu launcher: flags you set: LARP_X=1, LARP_Y off"),
+            "{text:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("from-the-child")),
+            "{text:?}"
+        );
+    }
+
     /// A launch that ends at once is reported with its exit code and the
     /// log's path — what the close-on-launch windows show instead of
     /// closing.
@@ -771,6 +817,8 @@ mod tests {
             args: Vec::new(),
             cwd: dir.path().to_path_buf(),
             env: Vec::new(),
+            env_remove: Vec::new(),
+            log_header: Vec::new(),
         };
         assert!(spawn_logged(&spec, &logs).is_err());
         let left = std::fs::read_dir(&logs)

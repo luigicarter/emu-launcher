@@ -103,6 +103,13 @@ pub fn larp_host_max_wave(
     ))
 }
 
+/// larp's own settings file as it is now, when there is one.
+fn larp_file_ini(settings: &Settings, data_dir: Option<&Path>) -> Option<LarpIni> {
+    let game = settings.resolved_game_exe()?;
+    let path = larp_settings_path_in(&game, data_dir?)?;
+    Some(LarpIni::parse(&std::fs::read_to_string(path).ok()?))
+}
+
 /// The texture choice larp's own settings file holds: its `texture_detail`
 /// (one or two levels down is [`LarpTextures::Optimized`]). `None` while
 /// there is no file, or when the value is not one larp lists.
@@ -153,6 +160,7 @@ fn spec_in(settings: &Settings, data_dir: Option<&Path>) -> anyhow::Result<Launc
     if let Some(textures) = larp_file_textures(&settings, data_dir) {
         settings.larp.textures = textures;
     }
+    let ini = larp_file_ini(&settings, data_dir);
     let shader = std::env::var_os("LARP_SHADER_REPLACE");
     let fsr = std::env::var_os("LARP_FSR_PATH");
     let max_wave = std::env::var_os("LARP_HOST_MAX_WAVE");
@@ -170,6 +178,7 @@ fn spec_in(settings: &Settings, data_dir: Option<&Path>) -> anyhow::Result<Launc
             dlss: dlss.as_deref(),
             cache_dir: cache_dir.as_deref(),
             data_dir: data_dir.as_deref(),
+            ini: ini.as_ref(),
         },
     )
 }
@@ -207,6 +216,9 @@ struct Inherited<'a> {
     dlss: Option<&'a OsStr>,
     cache_dir: Option<&'a OsStr>,
     data_dir: Option<&'a OsStr>,
+    /// larp's settings.ini as read, for the variables its options name (they
+    /// are not flags: see [`crate::larp_flags::owner_of`]).
+    ini: Option<&'a LarpIni>,
 }
 
 fn is_set(value: Option<&OsStr>) -> bool {
@@ -226,12 +238,6 @@ pub fn larp_dlss_path(larp_exe: &Path, inherited: Option<&OsStr>) -> Option<Path
 
 /// [`spec_with`] with every inherited variable given.
 fn spec_full(settings: &Settings, inherited: &Inherited<'_>) -> anyhow::Result<LaunchSpec> {
-    let (inherited_shader, inherited_fsr, inherited_max_wave, inherited_wave) = (
-        inherited.shader,
-        inherited.fsr,
-        inherited.max_wave,
-        inherited.wave,
-    );
     let program = settings
         .resolved_larp_exe()
         .ok_or_else(|| anyhow::anyhow!(LARP_MISSING))?;
@@ -247,40 +253,11 @@ fn spec_full(settings: &Settings, inherited: &Inherited<'_>) -> anyhow::Result<L
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."))
     });
-    // The shader folder when larp would not find it (first), the FidelityFX
-    // folder beside larp.exe when it is there (second), the AMD face fix
-    // unless the user chose a wave size (third), then the launcher's own
-    // options (display mode, quiet logs).
-    let mut env: Vec<(String, String)> = larp_shader_replace(&program, inherited_shader)
-        .map(|folder| {
-            vec![(
-                "LARP_SHADER_REPLACE".to_string(),
-                folder.display().to_string(),
-            )]
-        })
-        .unwrap_or_default();
-    if let Some(folder) = larp_fsr_path(&program, inherited_fsr) {
-        env.push(("LARP_FSR_PATH".to_string(), folder.display().to_string()));
-    }
-    if let Some(folder) = larp_dlss_path(&program, inherited.dlss) {
-        env.push(("LARP_DLSS_PATH".to_string(), folder.display().to_string()));
-    }
-    if let Some(root) = &package {
-        if !is_set(inherited.cache_dir) {
-            env.push((
-                "LARP_CACHE_DIR".to_string(),
-                root.join("cache").display().to_string(),
-            ));
-        }
-        if !is_set(inherited.data_dir) {
-            env.push((
-                "LARP_DATA_DIR".to_string(),
-                root.join("data").display().to_string(),
-            ));
-        }
-    }
-    env.extend(larp_host_max_wave(inherited_max_wave, inherited_wave));
-    env.extend(settings.larp.to_env());
+    let mut env = auto_env(settings, Some(&program), inherited);
+    // The user's own flags (Settings -> Flags) have the last word: "off"
+    // ones are not passed at all (not even from the launcher's environment),
+    // the others replace whatever was computed.
+    let env_remove = apply_user_flags(&mut env, settings, inherited.ini);
     let mut args = vec![
         "run".to_string(),
         game.display().to_string(),
@@ -292,7 +269,122 @@ fn spec_full(settings: &Settings, inherited: &Inherited<'_>) -> anyhow::Result<L
         args,
         cwd,
         env,
+        env_remove,
+        log_header: vec![crate::larp_flags::flags_line(settings, inherited.ini)],
     })
+}
+
+/// The environment a launch adds on its own, before the user's flags: the
+/// shader folder when larp would not find it (first), the FidelityFX and
+/// DLSS folders beside larp.exe when they are there, a package install's
+/// cache and data folders, the AMD face fix unless the user chose a wave
+/// size, then the launcher's own options (display mode, quiet logs). The
+/// path entries need `program` (larp.exe); without one there are none.
+fn auto_env(
+    settings: &Settings,
+    program: Option<&Path>,
+    inherited: &Inherited<'_>,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    if let Some(program) = program {
+        let package = package_root(program);
+        if let Some(folder) = larp_shader_replace(program, inherited.shader) {
+            env.push((
+                "LARP_SHADER_REPLACE".to_string(),
+                folder.display().to_string(),
+            ));
+        }
+        if let Some(folder) = larp_fsr_path(program, inherited.fsr) {
+            env.push(("LARP_FSR_PATH".to_string(), folder.display().to_string()));
+        }
+        if let Some(folder) = larp_dlss_path(program, inherited.dlss) {
+            env.push(("LARP_DLSS_PATH".to_string(), folder.display().to_string()));
+        }
+        if let Some(root) = &package {
+            if !is_set(inherited.cache_dir) {
+                env.push((
+                    "LARP_CACHE_DIR".to_string(),
+                    root.join("cache").display().to_string(),
+                ));
+            }
+            if !is_set(inherited.data_dir) {
+                env.push((
+                    "LARP_DATA_DIR".to_string(),
+                    root.join("data").display().to_string(),
+                ));
+            }
+        }
+    }
+    env.extend(larp_host_max_wave(inherited.max_wave, inherited.wave));
+    env.extend(settings.larp.to_env());
+    env
+}
+
+/// What the launcher would pass on its own right now (the user's flags not
+/// applied), for the Flags page: the real environment, the settings' larp.exe.
+/// ("Applied" below: names that are another setting are left out of the
+/// user's flags, and the log names only the applied ones.)
+pub fn automatic_env(settings: &Settings) -> Vec<(String, String)> {
+    let var = |name: &str| std::env::var_os(name);
+    let (shader, fsr, max_wave, wave, dlss, cache_dir, data_dir) = (
+        var("LARP_SHADER_REPLACE"),
+        var("LARP_FSR_PATH"),
+        var("LARP_HOST_MAX_WAVE"),
+        var("LARP_HOST_WAVE"),
+        var("LARP_DLSS_PATH"),
+        var("LARP_CACHE_DIR"),
+        var("LARP_DATA_DIR"),
+    );
+    auto_env(
+        settings,
+        settings.resolved_larp_exe().as_deref(),
+        &Inherited {
+            shader: shader.as_deref(),
+            fsr: fsr.as_deref(),
+            max_wave: max_wave.as_deref(),
+            wave: wave.as_deref(),
+            dlss: dlss.as_deref(),
+            cache_dir: cache_dir.as_deref(),
+            data_dir: data_dir.as_deref(),
+            ini: None,
+        },
+    )
+}
+
+/// Applies the user's flags to a computed environment: every flag that is
+/// off is taken out of it (and named in the returned list, so an inherited
+/// value is removed from the child too), every value replaces any automatic
+/// one. A flag that is both off and valued is off. Names that are not
+/// `LARP_*` names and empty values are ignored. With no flags nothing
+/// changes.
+fn apply_user_flags(
+    env: &mut Vec<(String, String)>,
+    settings: &Settings,
+    ini: Option<&LarpIni>,
+) -> Vec<String> {
+    // A name that is really another setting (a settings.ini option's variable,
+    // the Launch tab's display mode and log level) is never applied here: it
+    // would lock that setting behind the user's back.
+    let applied = |name: &str| {
+        crate::larp_flags::valid_name(name) && crate::larp_flags::owner_of(name, ini).is_none()
+    };
+    let mut remove = Vec::new();
+    for name in &settings.larp_flags_off {
+        if !applied(name) {
+            continue;
+        }
+        env.retain(|(key, _)| key != name);
+        remove.push(name.clone());
+    }
+    for (name, value) in &settings.larp_flags {
+        let value = value.trim();
+        if !applied(name) || value.is_empty() || settings.larp_flags_off.contains(name) {
+            continue;
+        }
+        env.retain(|(key, _)| key != name);
+        env.push((name.clone(), value.to_string()));
+    }
+    remove
 }
 
 /// The "Game files" preflight line: larp mounts the game exe's folder as the
@@ -1752,6 +1844,267 @@ mod tests {
                 .any(|w| w == ["--stream-budget", "3000"]),
             "{:?}",
             made.args
+        );
+    }
+
+    // -- the user's own flags (Settings -> Flags) ----------------------------
+
+    fn flag_settings() -> (tempfile::TempDir, Settings, PathBuf) {
+        package_fixture()
+    }
+
+    fn value_of(spec: &LaunchSpec, key: &str) -> Option<String> {
+        spec.env
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    }
+
+    #[test]
+    fn no_user_flags_leave_the_spec_exactly_as_it_was() {
+        let (_dir, settings, root) = flag_settings();
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert!(made.env_remove.is_empty());
+        assert_eq!(
+            made.env,
+            [
+                pair("LARP_FSR_PATH", &root.join("bin").join("fsr")),
+                pair("LARP_DLSS_PATH", &root.join("bin").join("dlss")),
+                pair("LARP_CACHE_DIR", &root.join("cache")),
+                pair("LARP_DATA_DIR", &root.join("data")),
+                ("LARP_HOST_MAX_WAVE".to_string(), "32".to_string()),
+                ("LARP_DISPLAY_MODE".to_string(), "borderless".to_string()),
+            ]
+        );
+        assert_eq!(made.log_header, ["flags you set: none"]);
+        // The environment the page shows is the same list.
+        assert_eq!(automatic_env(&settings), made.env);
+    }
+
+    #[test]
+    fn a_value_replaces_an_automatic_or_an_inherited_value_and_adds_new_ones() {
+        let (_dir, mut settings, _root) = flag_settings();
+        settings
+            .larp_flags
+            .insert("LARP_HOST_MAX_WAVE".into(), "64".into());
+        settings
+            .larp_flags
+            .insert("LARP_PIPELINE_WAIT_MS".into(), " 8 ".into());
+        settings
+            .larp_flags
+            .insert("LARP_CONTROLS".into(), "mnk".into());
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert_eq!(value_of(&made, "LARP_HOST_MAX_WAVE").as_deref(), Some("64"));
+        assert_eq!(
+            made.env
+                .iter()
+                .filter(|(key, _)| key == "LARP_HOST_MAX_WAVE")
+                .count(),
+            1,
+            "replaced, not doubled"
+        );
+        assert_eq!(
+            value_of(&made, "LARP_PIPELINE_WAIT_MS").as_deref(),
+            Some("8"),
+            "trimmed"
+        );
+        assert_eq!(value_of(&made, "LARP_CONTROLS").as_deref(), Some("mnk"));
+        assert_eq!(
+            value_of(&made, "LARP_DISPLAY_MODE").as_deref(),
+            Some("borderless"),
+            "the Launch tab's own value stays"
+        );
+        assert!(made.env_remove.is_empty());
+        assert_eq!(
+            made.log_header,
+            ["flags you set: LARP_CONTROLS=mnk, LARP_HOST_MAX_WAVE=64, LARP_PIPELINE_WAIT_MS=8"]
+        );
+        // A value for something the user's environment has: the flag wins
+        // over what would be inherited (the launcher passes it explicitly).
+        let inherited = Inherited {
+            cache_dir: Some(OsStr::new("from-environment")),
+            ..Default::default()
+        };
+        settings
+            .larp_flags
+            .insert("LARP_CACHE_DIR".into(), "mine".into());
+        let made = spec_full(&settings, &inherited).expect("a spec");
+        assert_eq!(value_of(&made, "LARP_CACHE_DIR").as_deref(), Some("mine"));
+        let command = build_command(&made, Streams::Null).expect("a command");
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, set)| name == "LARP_CACHE_DIR" && set == Some(OsStr::new("mine")))
+        );
+    }
+
+    #[test]
+    fn an_off_flag_is_removed_and_named_so_an_inherited_value_goes_too() {
+        let (_dir, mut settings, _root) = flag_settings();
+        settings.larp_flags_off.insert("LARP_HOST_MAX_WAVE".into());
+        settings.larp_flags_off.insert("LARP_FSR_PATH".into());
+        // One that only the launcher's own environment has.
+        settings.larp_flags_off.insert("LARP_NO_MODS".into());
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert!(value_of(&made, "LARP_HOST_MAX_WAVE").is_none());
+        assert!(value_of(&made, "LARP_FSR_PATH").is_none());
+        assert_eq!(
+            made.env_remove,
+            ["LARP_FSR_PATH", "LARP_HOST_MAX_WAVE", "LARP_NO_MODS"]
+        );
+        assert!(
+            value_of(&made, "LARP_DLSS_PATH").is_some(),
+            "the others stay"
+        );
+        assert_eq!(
+            made.log_header,
+            ["flags you set: LARP_FSR_PATH off, LARP_HOST_MAX_WAVE off, LARP_NO_MODS off"]
+        );
+        // Off and valued: off wins, and the value is not passed.
+        settings
+            .larp_flags
+            .insert("LARP_NO_MODS".into(), "1".into());
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert!(value_of(&made, "LARP_NO_MODS").is_none());
+        assert!(
+            made.env
+                .iter()
+                .all(|(key, _)| !made.env_remove.contains(key))
+        );
+    }
+
+    #[test]
+    fn bad_names_and_empty_values_in_the_file_are_ignored() {
+        let (_dir, mut settings, _root) = flag_settings();
+        let plain = spec_full(&settings, &Inherited::default()).expect("a spec");
+        for (name, value) in [
+            ("PATH", "x"),
+            ("larp_x", "1"),
+            ("LARP_", "1"),
+            ("LARP_OK", "  "),
+        ] {
+            settings.larp_flags.insert(name.into(), value.into());
+        }
+        settings.larp_flags_off.insert("PATH".into());
+        settings.larp_flags_off.insert("LARP_lower".into());
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert_eq!(made.env, plain.env);
+        assert!(made.env_remove.is_empty(), "{:?}", made.env_remove);
+    }
+
+    #[test]
+    fn the_command_removes_an_off_flag_from_the_inherited_environment() {
+        let (_dir, mut settings, _root) = flag_settings();
+        settings.larp_flags_off.insert("LARP_NO_MODS".into());
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        let command = build_command(&made, Streams::Null).expect("a command");
+        // `env_remove` shows up as a variable set to nothing.
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, set)| name == "LARP_NO_MODS" && set.is_none()),
+            "{:?}",
+            command.get_envs().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_stored_flag_that_is_really_another_setting_is_not_applied() {
+        let (_dir, mut settings, _root) = flag_settings();
+        let plain = spec_full(&settings, &Inherited::default()).expect("a spec");
+        // A settings.ini option's variable, the launcher's own display mode
+        // and log level, stored as values and as "off".
+        for (name, value) in [
+            ("LARP_TEXTURE_DETAIL", "full"),
+            ("LARP_EXPOSURE", "1.5"),
+            ("LARP_DISPLAY_MODE", "windowed"),
+            ("LARP_LOG", "debug"),
+        ] {
+            settings.larp_flags.insert(name.into(), value.into());
+        }
+        settings.larp_flags_off.insert("LARP_FRAME_RATE".into());
+        settings.larp_flags_off.insert("LARP_DISPLAY_MODE".into());
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert_eq!(made.env, plain.env, "nothing was applied");
+        assert!(made.env_remove.is_empty(), "{:?}", made.env_remove);
+        assert_eq!(
+            made.log_header,
+            ["flags you set: none"],
+            "and the log says so"
+        );
+        // An applied flag beside them still works.
+        settings
+            .larp_flags
+            .insert("LARP_CONTROLS".into(), "pad".into());
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert_eq!(value_of(&made, "LARP_CONTROLS").as_deref(), Some("pad"));
+        assert!(value_of(&made, "LARP_TEXTURE_DETAIL").is_none());
+        assert_eq!(made.log_header, ["flags you set: LARP_CONTROLS=pad"]);
+    }
+
+    #[test]
+    fn the_names_come_from_the_loaded_settings_ini_when_there_is_one() {
+        let (_dir, mut settings, _root) = flag_settings();
+        let ini = LarpIni::parse(&format!(
+            "{}\n; Future thing. A later option.\n; Values: default, on. Takes effect at once. LARP_FUTURE_THING wins over it.\nfuture = default\n",
+            crate::settings::larp_ini::tests::fixture("\n")
+        ));
+        for name in ["LARP_FUTURE_THING", "LARP_SHARPENING"] {
+            settings.larp_flags.insert(name.into(), "1".into());
+        }
+        // With the file: its own name is skipped, the fallback-only one applies.
+        let with = Inherited {
+            ini: Some(&ini),
+            ..Default::default()
+        };
+        let made = spec_full(&settings, &with).expect("a spec");
+        assert!(value_of(&made, "LARP_FUTURE_THING").is_none());
+        assert_eq!(value_of(&made, "LARP_SHARPENING").as_deref(), Some("1"));
+        assert_eq!(made.log_header, ["flags you set: LARP_SHARPENING=1"]);
+        // Without one: the fallback list decides.
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert_eq!(value_of(&made, "LARP_FUTURE_THING").as_deref(), Some("1"));
+        assert!(value_of(&made, "LARP_SHARPENING").is_none());
+    }
+
+    #[test]
+    fn spec_reads_the_real_settings_ini_for_the_names() {
+        let (_dir, mut settings, root) = flag_settings();
+        // The package's data folder holds the game's settings.ini.
+        let data = root.join("data");
+        let title = data.join("7952987A");
+        std::fs::create_dir_all(&title).expect("title");
+        std::fs::write(
+            settings
+                .game_dir
+                .as_ref()
+                .expect("a game")
+                .join("MicrosoftGame.Config"),
+            "<Game><TitleId>7952987A</TitleId></Game>",
+        )
+        .expect("config");
+        std::fs::write(
+            title.join("settings.ini"),
+            "[picture]\n\n; Future thing. A later option.\n; Values: default, on. Takes effect at once. LARP_FUTURE_THING wins over it.\nfuture = default\n",
+        )
+        .expect("ini");
+        settings
+            .larp_flags
+            .insert("LARP_FUTURE_THING".into(), "on".into());
+        settings
+            .larp_flags
+            .insert("LARP_EXPOSURE".into(), "1".into());
+        let made =
+            spec_in(&settings, larp_data_dir_for_settings(&settings).as_deref()).expect("a spec");
+        assert!(
+            value_of(&made, "LARP_FUTURE_THING").is_none(),
+            "the file names it"
+        );
+        assert_eq!(
+            value_of(&made, "LARP_EXPOSURE").as_deref(),
+            Some("1"),
+            "this file does not, so it is a flag here"
         );
     }
 }
