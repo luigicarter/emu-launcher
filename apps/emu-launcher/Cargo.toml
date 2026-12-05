@@ -1,0 +1,43 @@
+[package]
+name = "emu-launcher"
+description = "emu launcher: one standalone egui launcher for emulators, larp first."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Glow: its GL surface reconfigures cleanly across mixed-DPI monitors on
+# Windows, where the Wgpu (DX12) swapchain stalls and snaps back.
+eframe = { version = "0.38.0", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "accesskit",
+] }
+# Native file dialogs (game-exe picking arrives with the launch milestone).
+rfd = "0.18.0"
+windows = { workspace = true, features = [
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Direct3D",
+    # The settings file lives in the Documents folder: SHGetKnownFolderPath
+    # (Shell) and CoTaskMemFree for its string (Com).
+    "Win32_UI_Shell",
+    "Win32_System_Com",
+    # Launch log file names carry the local time: GetLocalTime.
+    "Win32_System_SystemInformation",
+    # larp's settings file is not written while larp.exe runs: a process
+    # snapshot (ToolHelp) and the image path of each larp.exe (Threading).
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
+serde.workspace = true
+toml.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

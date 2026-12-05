@@ -1,0 +1,1947 @@
+//! The launcher's typed settings, persisted as TOML in the base folder
+//! (`<Documents>\emu-launcher\settings.toml`): the game's place, larp's
+//! place and options, and what the launcher itself does.
+//!
+//! The base folder also holds the logs (`logs\<emulator>\`). A first start
+//! reads the settings the earlier launchers left (never touching them) and
+//! copies their logs over ([`load`], [`migrate_logs`]).
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::gpu::AdapterInfo;
+
+pub mod larp_ini;
+pub mod larp_settings_tab;
+pub mod larp_ui;
+
+/// Which GPU the launch is for (it picks the vendor's Graphics options).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum Adapter {
+    /// The launcher's own pick (its high-performance SM 6.6 preference).
+    #[default]
+    Auto,
+    /// A launcher-detected adapter, by LUID.
+    Luid(u64),
+}
+
+/// How larp's window starts (`LARP_DISPLAY_MODE`). Always passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LarpDisplay {
+    #[default]
+    Borderless,
+    /// Exclusive fullscreen; larp falls back to borderless where it cannot.
+    Fullscreen,
+    Windowed,
+}
+
+impl LarpDisplay {
+    pub const ALL: [LarpDisplay; 3] = [
+        LarpDisplay::Borderless,
+        LarpDisplay::Fullscreen,
+        LarpDisplay::Windowed,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LarpDisplay::Borderless => "Borderless",
+            LarpDisplay::Fullscreen => "Fullscreen",
+            LarpDisplay::Windowed => "Windowed",
+        }
+    }
+}
+
+/// larp's frame-rate cap (`LARP_FRAME_RATE`); the game's own offers 30, 40
+/// and 60.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LarpFpsCap {
+    /// Nothing is passed: larp's own menu (F10) decides.
+    #[default]
+    GameDefault,
+    Fps30,
+    Fps40,
+    Fps60,
+}
+
+impl LarpFpsCap {
+    /// The value in larp's settings.ini (`frame_rate`).
+    pub fn ini_value(self) -> &'static str {
+        match self {
+            LarpFpsCap::GameDefault => "default",
+            LarpFpsCap::Fps30 => "30",
+            LarpFpsCap::Fps40 => "40",
+            LarpFpsCap::Fps60 => "60",
+        }
+    }
+
+    /// The choice a settings.ini value is.
+    pub fn from_ini(value: &str) -> Option<LarpFpsCap> {
+        LarpFpsCap::ALL
+            .into_iter()
+            .find(|choice| choice.ini_value().eq_ignore_ascii_case(value))
+    }
+
+    pub const ALL: [LarpFpsCap; 4] = [
+        LarpFpsCap::GameDefault,
+        LarpFpsCap::Fps30,
+        LarpFpsCap::Fps40,
+        LarpFpsCap::Fps60,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LarpFpsCap::GameDefault => "Game default",
+            LarpFpsCap::Fps30 => "30",
+            LarpFpsCap::Fps40 => "40",
+            LarpFpsCap::Fps60 => "60",
+        }
+    }
+}
+
+/// larp's upscaler (`LARP_UPSCALER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LarpUpscaler {
+    /// Nothing is passed: larp picks DLSS where the card has it, else FSR.
+    #[default]
+    GameDefault,
+    Fsr,
+    /// NVIDIA only (larp falls back to the title's own upscaler elsewhere).
+    Dlss,
+    Off,
+}
+
+impl LarpUpscaler {
+    /// The value in larp's settings.ini (`upscaler`).
+    pub fn ini_value(self) -> &'static str {
+        match self {
+            LarpUpscaler::GameDefault => "default",
+            LarpUpscaler::Fsr => "fsr",
+            LarpUpscaler::Dlss => "dlss",
+            LarpUpscaler::Off => "off",
+        }
+    }
+
+    /// The choice a settings.ini value is.
+    pub fn from_ini(value: &str) -> Option<LarpUpscaler> {
+        LarpUpscaler::ALL
+            .into_iter()
+            .find(|choice| choice.ini_value().eq_ignore_ascii_case(value))
+    }
+
+    pub const ALL: [LarpUpscaler; 4] = [
+        LarpUpscaler::GameDefault,
+        LarpUpscaler::Fsr,
+        LarpUpscaler::Dlss,
+        LarpUpscaler::Off,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LarpUpscaler::GameDefault => "Auto (DLSS on NVIDIA, else FSR)",
+            LarpUpscaler::Fsr => "FSR",
+            LarpUpscaler::Dlss => "DLSS",
+            LarpUpscaler::Off => "Off",
+        }
+    }
+
+    pub fn needs_nvidia(self) -> bool {
+        self == LarpUpscaler::Dlss
+    }
+
+    /// The label on a card of `vendor` (`None`: not known yet): the Auto
+    /// entry says what Auto does there.
+    pub fn label_on(self, vendor: Option<GpuVendor>) -> &'static str {
+        match (self, vendor) {
+            (LarpUpscaler::GameDefault, Some(GpuVendor::Amd)) => "Auto (FSR)",
+            (LarpUpscaler::GameDefault, Some(GpuVendor::Nvidia)) => "Auto (DLSS)",
+            _ => self.label(),
+        }
+    }
+}
+
+/// larp's upscaler quality, as the render scale larp reads
+/// (`LARP_UPSCALER_SCALE`, a number in 0.33..=1.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LarpUpscalerQuality {
+    /// Nothing is passed: larp's own default (performance, 0.5).
+    #[default]
+    GameDefault,
+    Quality,
+    Balanced,
+    Performance,
+    UltraPerformance,
+}
+
+impl LarpUpscalerQuality {
+    /// The value in larp's settings.ini (`upscaler_mode`).
+    pub fn ini_value(self) -> &'static str {
+        match self {
+            LarpUpscalerQuality::GameDefault => "default",
+            LarpUpscalerQuality::Quality => "quality",
+            LarpUpscalerQuality::Balanced => "balanced",
+            LarpUpscalerQuality::Performance => "performance",
+            LarpUpscalerQuality::UltraPerformance => "ultra performance",
+        }
+    }
+
+    /// The choice a settings.ini value is.
+    pub fn from_ini(value: &str) -> Option<LarpUpscalerQuality> {
+        LarpUpscalerQuality::ALL
+            .into_iter()
+            .find(|choice| choice.ini_value().eq_ignore_ascii_case(value))
+    }
+
+    pub const ALL: [LarpUpscalerQuality; 5] = [
+        LarpUpscalerQuality::GameDefault,
+        LarpUpscalerQuality::Quality,
+        LarpUpscalerQuality::Balanced,
+        LarpUpscalerQuality::Performance,
+        LarpUpscalerQuality::UltraPerformance,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LarpUpscalerQuality::GameDefault => "Game default (performance)",
+            LarpUpscalerQuality::Quality => "Quality",
+            LarpUpscalerQuality::Balanced => "Balanced",
+            LarpUpscalerQuality::Performance => "Performance",
+            LarpUpscalerQuality::UltraPerformance => "Ultra performance",
+        }
+    }
+}
+
+/// larp's frame generation (`LARP_FRAME_GENERATION`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LarpFrameGen {
+    /// Nothing is passed: larp's own menu (F10) decides.
+    #[default]
+    GameDefault,
+    Off,
+    X2,
+    /// NVIDIA only: FSR makes one picture, so 3x needs DLSS.
+    X3,
+    /// NVIDIA only, like 3x.
+    X4,
+}
+
+impl LarpFrameGen {
+    /// The value in larp's settings.ini (`frame_generation`).
+    pub fn ini_value(self) -> &'static str {
+        match self {
+            LarpFrameGen::GameDefault => "default",
+            LarpFrameGen::Off => "off",
+            LarpFrameGen::X2 => "2x",
+            LarpFrameGen::X3 => "3x",
+            LarpFrameGen::X4 => "4x",
+        }
+    }
+
+    /// The choice a settings.ini value is.
+    pub fn from_ini(value: &str) -> Option<LarpFrameGen> {
+        LarpFrameGen::ALL
+            .into_iter()
+            .find(|choice| choice.ini_value().eq_ignore_ascii_case(value))
+    }
+
+    pub const ALL: [LarpFrameGen; 5] = [
+        LarpFrameGen::GameDefault,
+        LarpFrameGen::Off,
+        LarpFrameGen::X2,
+        LarpFrameGen::X3,
+        LarpFrameGen::X4,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LarpFrameGen::GameDefault => "Game default",
+            LarpFrameGen::Off => "Off",
+            LarpFrameGen::X2 => "2x",
+            LarpFrameGen::X3 => "3x",
+            LarpFrameGen::X4 => "4x",
+        }
+    }
+
+    pub fn needs_nvidia(self) -> bool {
+        matches!(self, LarpFrameGen::X3 | LarpFrameGen::X4)
+    }
+}
+
+/// NVIDIA Reflex (`LARP_REFLEX`, read by larp by the choice's text). NVIDIA
+/// cards only: a launch on any other card never passes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LarpReflex {
+    /// Nothing is passed: larp's own menu (F10) decides.
+    #[default]
+    GameDefault,
+    Off,
+    On,
+    Boost,
+}
+
+impl LarpReflex {
+    /// The value in larp's settings.ini (`reflex`).
+    pub fn ini_value(self) -> &'static str {
+        match self {
+            LarpReflex::GameDefault => "default",
+            LarpReflex::Off => "off",
+            LarpReflex::On => "on",
+            LarpReflex::Boost => "boost",
+        }
+    }
+
+    /// The choice a settings.ini value is.
+    pub fn from_ini(value: &str) -> Option<LarpReflex> {
+        LarpReflex::ALL
+            .into_iter()
+            .find(|choice| choice.ini_value().eq_ignore_ascii_case(value))
+    }
+
+    pub const ALL: [LarpReflex; 4] = [
+        LarpReflex::GameDefault,
+        LarpReflex::Off,
+        LarpReflex::On,
+        LarpReflex::Boost,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LarpReflex::GameDefault => "Game default",
+            LarpReflex::Off => "Off",
+            LarpReflex::On => "On",
+            LarpReflex::Boost => "Boost",
+        }
+    }
+}
+
+/// larp's console profile (`larp run … --console series-x|series-s`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LarpProfile {
+    /// larp's own default: 4K output (FSR from 1080p at Performance).
+    #[default]
+    SeriesX,
+    /// 1080p output and much lower memory use.
+    SeriesS,
+}
+
+impl LarpProfile {
+    pub const ALL: [LarpProfile; 2] = [LarpProfile::SeriesX, LarpProfile::SeriesS];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LarpProfile::SeriesX => "Series X (4K output)",
+            LarpProfile::SeriesS => "Series S (1080p, less VRAM)",
+        }
+    }
+}
+
+/// The texture memory choice. `Optimized` is larp's lower-VRAM preset:
+/// `--stream-budget 3000` (3000 MB is its docs' Series X budget for cards
+/// that run out of memory) and `LARP_TEXTURE_DETAIL=1` (one level down cuts
+/// about three quarters off the nearest textures' memory). `Quality` passes
+/// neither: larp's own budget and its menu (F10) decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LarpTextures {
+    #[default]
+    Quality,
+    Optimized,
+}
+
+impl LarpTextures {
+    /// The value in larp's settings.ini (`texture_detail`): Quality leaves
+    /// it at `default`, Optimized is one level down.
+    pub fn ini_value(self) -> &'static str {
+        match self {
+            LarpTextures::Quality => "default",
+            LarpTextures::Optimized => "1 level down",
+        }
+    }
+
+    /// The choice a settings.ini `texture_detail` value shows as: one or two
+    /// levels down is Optimized; `default` and `full` are Quality. Anything
+    /// else (not a value larp lists) is `None`.
+    pub fn from_ini(value: &str) -> Option<LarpTextures> {
+        match value.to_ascii_lowercase().as_str() {
+            "default" | "full" => Some(LarpTextures::Quality),
+            "1 level down" | "2 levels down" => Some(LarpTextures::Optimized),
+            _ => None,
+        }
+    }
+
+    pub const ALL: [LarpTextures; 2] = [LarpTextures::Quality, LarpTextures::Optimized];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LarpTextures::Quality => "Quality textures",
+            LarpTextures::Optimized => "Optimized textures (less VRAM)",
+        }
+    }
+}
+
+/// The launcher's larp options. Display, the profile and quiet logs are the
+/// launcher's own (environment and arguments of the launch). The frame rate,
+/// upscaler, its quality, frame generation, Reflex and textures are larp's
+/// own settings (`settings.ini`, see `larp_ini`); their fields here are only
+/// a migration source: values saved by an earlier launcher are written into
+/// that file once and these fields go back to their defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LarpOptions {
+    pub display: LarpDisplay,
+    pub fps_cap: LarpFpsCap,
+    pub upscaler: LarpUpscaler,
+    pub upscaler_quality: LarpUpscalerQuality,
+    pub frame_generation: LarpFrameGen,
+    /// NVIDIA Reflex, NVIDIA cards only (migration source).
+    #[serde(default)]
+    pub reflex: LarpReflex,
+    /// The console profile (`--console`).
+    #[serde(default)]
+    pub profile: LarpProfile,
+    /// The texture memory preset (migration source; the launch reads the
+    /// file's `texture_detail`, and passes `--stream-budget 3000` with the
+    /// optimized preset).
+    #[serde(default)]
+    pub textures: LarpTextures,
+    /// Only warnings and errors in the log (`LARP_LOG=warn`).
+    #[serde(default)]
+    pub quiet_logs: bool,
+}
+
+impl LarpOptions {
+    /// The arguments after `run <exe> --execute` these options ask for:
+    /// `--console series-s` for the Series S profile (Series X is larp's
+    /// default and passes nothing), then `--stream-budget 3000` with the
+    /// optimized textures.
+    pub fn to_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.profile == LarpProfile::SeriesS {
+            args.push("--console".to_string());
+            args.push("series-s".to_string());
+        }
+        if self.textures == LarpTextures::Optimized {
+            args.push("--stream-budget".to_string());
+            args.push("3000".to_string());
+        }
+        args
+    }
+
+    /// The `LARP_*` environment these options ask for, in a fixed order: the
+    /// display mode (always), then `LARP_LOG=warn` with quiet logs. The
+    /// frame rate, upscaler, its quality, frame generation, Reflex and
+    /// texture detail are not here: they live in larp's own `settings.ini`
+    /// (`larp_ini`), so the F10 menu stays free to change them.
+    pub fn to_env(&self) -> Vec<(String, String)> {
+        let mut env: Vec<(String, String)> = Vec::new();
+        let mut set = |key: &str, value: &str| env.push((key.to_string(), value.to_string()));
+        set(
+            "LARP_DISPLAY_MODE",
+            match self.display {
+                LarpDisplay::Borderless => "borderless",
+                LarpDisplay::Fullscreen => "fullscreen",
+                LarpDisplay::Windowed => "windowed",
+            },
+        );
+        if self.quiet_logs {
+            set("LARP_LOG", "warn");
+        }
+        env
+    }
+}
+
+/// The make of a graphics card, as far as the Graphics settings care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuVendor {
+    Amd,
+    Nvidia,
+    Other,
+}
+
+impl GpuVendor {
+    /// The vendor of a PCI vendor ID (0x1002 AMD, 0x10DE NVIDIA).
+    pub fn from_vendor_id(vendor_id: u32) -> GpuVendor {
+        match vendor_id {
+            0x1002 => GpuVendor::Amd,
+            0x10DE => GpuVendor::Nvidia,
+            _ => GpuVendor::Other,
+        }
+    }
+}
+
+/// The adapter a launch would use: the one chosen by LUID in the settings
+/// (when it is still detected), else the launcher's recommended one
+/// ([`crate::gpu::pick_recommended`]), else the first hardware adapter.
+/// `None` with no adapter at all (the scan is running or found nothing).
+pub fn active_adapter<'a>(
+    settings: &Settings,
+    adapters: &'a [AdapterInfo],
+) -> Option<&'a AdapterInfo> {
+    if let Adapter::Luid(luid) = settings.adapter
+        && let Some(chosen) = adapters.iter().find(|adapter| adapter.luid == luid)
+    {
+        return Some(chosen);
+    }
+    crate::gpu::pick_recommended(adapters)
+        .and_then(|index| adapters.get(index))
+        .or_else(|| adapters.iter().find(|adapter| adapter.is_hardware))
+}
+
+/// The make of [`active_adapter`]; `None` with no adapter.
+pub fn active_vendor(settings: &Settings, adapters: &[AdapterInfo]) -> Option<GpuVendor> {
+    active_adapter(settings, adapters).map(|adapter| GpuVendor::from_vendor_id(adapter.vendor_id))
+}
+
+/// Whether a detected hardware adapter is an NVIDIA one (DLSS, and frame
+/// generation beyond 2x, need one).
+pub fn has_nvidia_adapter(adapters: &[AdapterInfo]) -> bool {
+    adapters
+        .iter()
+        .any(|adapter| adapter.is_hardware && adapter.vendor_id == 0x10DE)
+}
+
+/// A cheap settings check: `Warn` — the launch still happens; `Block` —
+/// the launch would fail.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Issue {
+    pub field: &'static str,
+    pub message: String,
+    pub severity: Severity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Warn,
+    Block,
+}
+
+/// The launcher's settings. All fields default, so a file from an older
+/// or newer launcher loads (keys that are no longer there are ignored).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The folder the game lives in; the executable inside is found by
+    /// [`resolve_game_exe`] (the title's own name first, then `Files\`,
+    /// then the largest non-runtime `.exe`).
+    pub game_dir: Option<PathBuf>,
+    /// A direct override of the game executable.
+    pub game_exe: Option<PathBuf>,
+    /// Which GPU the launch is for; the vendor decides which Graphics
+    /// options show.
+    pub adapter: Adapter,
+    /// End the launcher once the game is up: its video memory goes back
+    /// to the card for the game. The launch writes its output to a log file;
+    /// the window stays open for the first 10 s (a launch that ends in that
+    /// time is explained instead of lost), then closes and leaves the game
+    /// running (no live log, no Stop button).
+    #[serde(default = "default_true")]
+    pub close_on_launch: bool,
+    /// Where `larp.exe` is. `None`: inside larp's home,
+    /// `<Documents>\emu-launcher\larp` (`bin\larp.exe`, else
+    /// `target\release\larp.exe`).
+    pub larp_exe: Option<PathBuf>,
+    /// larp's git clone, for updating it. `None`: found from larp.exe (its
+    /// repo root), else larp's home when that is a clone.
+    pub larp_repo: Option<PathBuf>,
+    /// When the last update check ran (unix seconds).
+    pub larp_last_check: Option<u64>,
+    /// Look for larp updates by itself (every six hours).
+    #[serde(default = "default_true")]
+    pub larp_auto_check: bool,
+    /// larp's start-up options.
+    pub larp: LarpOptions,
+}
+
+/// The serde default for the fields that start on.
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            game_dir: None,
+            game_exe: None,
+            adapter: Adapter::default(),
+            close_on_launch: true,
+            larp_exe: None,
+            larp_repo: None,
+            larp_last_check: None,
+            larp_auto_check: true,
+            larp: LarpOptions::default(),
+        }
+    }
+}
+
+/// The user's Documents folder: the one Windows says (a OneDrive-redirected
+/// Documents included), else `%USERPROFILE%\Documents`, else the working
+/// directory.
+pub fn documents_dir() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+    // SAFETY: `SHGetKnownFolderPath` hands back a NUL-terminated wide string
+    // allocated by COM's task allocator; it is copied out once and freed
+    // with `CoTaskMemFree`. On failure nothing is returned and nothing is
+    // freed.
+    let known = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None)
+            .ok()
+            .map(|raw| {
+                let dir = std::ffi::OsString::from_wide(raw.as_wide());
+                CoTaskMemFree(Some(raw.0 as *const std::ffi::c_void));
+                PathBuf::from(dir)
+            })
+    };
+    known
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .or_else(|| {
+            std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Documents"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The base folder's name inside Documents.
+pub const BASE_DIR_NAME: &str = "emu-launcher";
+
+/// The base folder inside a Documents folder: `<documents>\emu-launcher`.
+fn base_dir_in(documents: &Path) -> PathBuf {
+    documents.join(BASE_DIR_NAME)
+}
+
+/// The launcher's base folder, `<Documents>\emu-launcher` (Documents as
+/// Windows reports it, a OneDrive redirection included). Looked up once.
+pub fn base_dir() -> PathBuf {
+    static BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| base_dir_in(&documents_dir())).clone()
+}
+
+/// The settings file in a base folder.
+fn settings_file_in(base: &Path) -> PathBuf {
+    base.join("settings.toml")
+}
+
+/// The logs folder of one emulator in a base folder: `<base>\logs\<emulator>`.
+fn logs_dir_in(base: &Path, emulator: &str) -> PathBuf {
+    base.join("logs").join(emulator)
+}
+
+/// Where the settings live: `<Documents>\emu-launcher\settings.toml`.
+pub fn path() -> PathBuf {
+    settings_file_in(&base_dir())
+}
+
+/// Where an emulator's launch and update logs go:
+/// `<Documents>\emu-launcher\logs\<emulator>` (`larp` for larp).
+pub fn logs_dir(emulator: &str) -> PathBuf {
+    logs_dir_in(&base_dir(), emulator)
+}
+
+/// The folder the earlier launcher (`larp-launcher`) used inside Documents.
+fn old_base_in(documents: &Path) -> PathBuf {
+    documents.join("larp-launcher")
+}
+
+/// Where the earlier larp-launcher's settings are in a Documents folder.
+fn old_settings_in(documents: &Path) -> PathBuf {
+    settings_file_in(&old_base_in(documents))
+}
+
+/// The file [`load`] reads: the first of `places` that is there (the base
+/// folder's own, then the earlier launchers'), else none.
+fn pick_settings_file(places: &[PathBuf]) -> Option<PathBuf> {
+    places.iter().find(|path| path.is_file()).cloned()
+}
+
+/// The game executable inside `dir`: the title's own name first, then
+/// `Files\`, then the largest `.exe` whose name is not an installer's or a
+/// crash reporter's. `None` when nothing fits.
+pub fn resolve_game_exe(dir: &Path) -> Option<PathBuf> {
+    let own = dir.join(TITLE_EXE);
+    if own.is_file() {
+        return Some(own);
+    }
+    let files = dir.join("Files").join(TITLE_EXE);
+    if files.is_file() {
+        return Some(files);
+    }
+    let mut candidates: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        })
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            !(name.starts_with("unins") || name.starts_with("crash"))
+        })
+        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.len(), path)))
+        .collect();
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    candidates.into_iter().next().map(|(_, path)| path)
+}
+
+/// Whether `path` lies inside `dir` (or is it), comparing component by
+/// component without regard to case — Windows paths do not care.
+fn path_is_inside(path: &Path, dir: &Path) -> bool {
+    let key = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    let (path, dir) = (key(path), key(dir));
+    path.len() >= dir.len() && path[..dir.len()] == dir[..]
+}
+
+/// The title's own executable name.
+const TITLE_EXE: &str = "game_scarlett_master.exe";
+
+/// larp's home: `<Documents>\emu-launcher\larp`. Where larp is installed or
+/// cloned unless a path is chosen.
+pub fn larp_home() -> PathBuf {
+    // The unit tests must never look at (or depend on) a real larp home.
+    if cfg!(test) {
+        return std::env::temp_dir()
+            .join("emu-launcher-test-home-that-is-never-created")
+            .join("larp");
+    }
+    base_dir().join("larp")
+}
+
+/// The `larp.exe` inside a larp home: `bin\larp.exe` (the layout of larp's
+/// release package), else `target\release\larp.exe` (a source clone built in
+/// place). `None` when neither is a file.
+pub fn larp_exe_in_home(home: &Path) -> Option<PathBuf> {
+    [
+        home.join("bin").join("larp.exe"),
+        home.join("target").join("release").join("larp.exe"),
+    ]
+    .into_iter()
+    .find(|exe| exe.is_file())
+}
+
+impl Settings {
+    /// The `larp.exe` a larp launch runs: the chosen file when it exists,
+    /// else the one in larp's home ([`larp_home`], [`larp_exe_in_home`]).
+    pub fn resolved_larp_exe(&self) -> Option<PathBuf> {
+        self.resolved_larp_exe_in(&larp_home())
+    }
+
+    /// [`Self::resolved_larp_exe`] with larp's home given.
+    pub fn resolved_larp_exe_in(&self, home: &Path) -> Option<PathBuf> {
+        if let Some(exe) = &self.larp_exe
+            && exe.is_file()
+        {
+            return Some(exe.clone());
+        }
+        larp_exe_in_home(home)
+    }
+
+    /// larp's git clone: the chosen folder when it is a larp repository
+    /// (a git repo with `.larp-root`), else the repo root above the resolved
+    /// larp.exe, else larp's home when that is one
+    /// ([`crate::larp_update::locate_repo`]).
+    pub fn resolved_larp_repo(&self) -> Option<PathBuf> {
+        self.resolved_larp_repo_in(&larp_home())
+    }
+
+    /// [`Self::resolved_larp_repo`] with larp's home given.
+    pub fn resolved_larp_repo_in(&self, home: &Path) -> Option<PathBuf> {
+        crate::larp_update::locate_repo(
+            self.larp_repo.as_deref(),
+            self.resolved_larp_exe_in(home).as_deref(),
+            home,
+        )
+    }
+
+    /// The game executable a launch runs: the explicitly chosen one when it
+    /// is a file, else the one found in the game folder ([`Self::auto_game_exe`]).
+    pub fn resolved_game_exe(&self) -> Option<PathBuf> {
+        self.game_exe
+            .as_ref()
+            .filter(|exe| exe.is_file())
+            .cloned()
+            .or_else(|| self.auto_game_exe())
+    }
+
+    /// The game executable found in the game folder ([`resolve_game_exe`]),
+    /// whatever `game_exe` says.
+    pub fn auto_game_exe(&self) -> Option<PathBuf> {
+        self.game_dir.as_deref().and_then(resolve_game_exe)
+    }
+
+    /// Picks the game folder. The explicit exe stays only when it lies
+    /// inside the new folder (compared without regard to case); an exe from
+    /// elsewhere would no longer belong to the choice, so it is cleared.
+    pub fn set_game_dir(&mut self, dir: PathBuf) {
+        if self
+            .game_exe
+            .as_deref()
+            .is_some_and(|exe| !path_is_inside(exe, &dir))
+        {
+            self.game_exe = None;
+        }
+        self.game_dir = Some(dir);
+    }
+}
+
+/// Loads the settings from `<Documents>\emu-launcher\settings.toml` or, until
+/// the first save writes it there, from what the earlier launchers left:
+/// `<Documents>\larp-launcher\settings.toml`. That one stays untouched.
+/// Defaults when there is no file, and defaults with the unreadable file kept
+/// as `settings.toml.bak` (next to the file that was read) when it does not
+/// parse — the user's edits are never destroyed.
+pub fn load() -> Settings {
+    let documents = documents_dir();
+    load_from(&[
+        settings_file_in(&base_dir_in(&documents)),
+        old_settings_in(&documents),
+    ])
+    .0
+}
+
+/// [`load`] over explicit places, first one found wins. Also says whether
+/// the file read was not the first place (so the settings should be written
+/// to the base folder).
+fn load_from(places: &[PathBuf]) -> (Settings, bool) {
+    let Some(path) = pick_settings_file(places) else {
+        return (Settings::default(), false);
+    };
+    let from_older = places.first() != Some(&path);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return (Settings::default(), false);
+    };
+    match toml::from_str(&text) {
+        Ok(settings) => (settings, from_older),
+        Err(err) => {
+            eprintln!(
+                "emu launcher: {}: not settings ({err}); keeping it as settings.toml.bak",
+                path.display()
+            );
+            let bak = path.with_extension("toml.bak");
+            let _ = std::fs::copy(&path, &bak);
+            (Settings::default(), false)
+        }
+    }
+}
+
+/// The first-start migration: [`load`], and when the settings came from an
+/// earlier launcher's file, writes them to the base folder at once (the old
+/// file is left as it is). Then copies the earlier launcher's logs
+/// ([`migrate_logs`]), and finally organises the base folder
+/// ([`prepare_base_dir`]).
+pub fn load_and_migrate() -> Settings {
+    let documents = documents_dir();
+    let base = base_dir_in(&documents);
+    let places = [settings_file_in(&base), old_settings_in(&documents)];
+    let (settings, from_older) = load_from(&places);
+    if from_older && let Err(err) = settings.save() {
+        eprintln!("emu launcher: writing the base folder's settings failed: {err:#}");
+    }
+    migrate_logs(
+        &old_base_in(&documents).join("logs"),
+        &logs_dir_in(&base, "larp"),
+    );
+    if let Err(err) = prepare_base_dir(&base) {
+        eprintln!("emu launcher: preparing {} failed: {err}", base.display());
+    }
+    settings
+}
+
+/// Organises a base folder on the first start: creates it and its `logs`
+/// folder, and writes the default `settings.toml` when there is none. An
+/// existing `settings.toml` is never touched. Returns whether the default
+/// file was written.
+pub fn prepare_base_dir(base: &Path) -> std::io::Result<bool> {
+    std::fs::create_dir_all(base.join("logs"))?;
+    let file = settings_file_in(base);
+    if file.exists() {
+        return Ok(false);
+    }
+    let text = toml::to_string(&Settings::default()).map_err(std::io::Error::other)?;
+    std::fs::write(&file, text)?;
+    Ok(true)
+}
+
+/// Copies the earlier launcher's launch and update logs from `old` into
+/// `new`, once: only when `new` does not exist yet, and never over a file
+/// that is there. The old files stay. Returns how many were copied.
+pub fn migrate_logs(old: &Path, new: &Path) -> usize {
+    if new.exists() || !old.is_dir() {
+        return 0;
+    }
+    if std::fs::create_dir_all(new).is_err() {
+        return 0;
+    }
+    let mut copied = 0;
+    let Ok(entries) = std::fs::read_dir(old) else {
+        return 0;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_log =
+            (name.starts_with("launch-") || name.starts_with("update-")) && name.ends_with(".log");
+        let target = new.join(&name);
+        if is_log
+            && entry.path().is_file()
+            && !target.exists()
+            && std::fs::copy(entry.path(), &target).is_ok()
+        {
+            copied += 1;
+        }
+    }
+    copied
+}
+
+impl Settings {
+    /// Writes the settings back, creating the folder if needed.
+    pub fn save(&self) -> anyhow::Result<()> {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, toml::to_string(self)?)?;
+        Ok(())
+    }
+
+    /// Cheap checks over the settings, no I/O beyond `is_file`.
+    pub fn validate(&self, adapters: &[AdapterInfo]) -> Vec<Issue> {
+        let mut issues = Vec::new();
+        match self.resolved_game_exe() {
+            None if self.game_dir.is_some() => issues.push(Issue {
+                field: "game_dir",
+                message: format!(
+                    "No game executable found in {}.",
+                    self.game_dir
+                        .as_ref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default()
+                ),
+                severity: Severity::Block,
+            }),
+            None => issues.push(Issue {
+                field: "game_dir",
+                message: "No game folder selected.".into(),
+                severity: Severity::Block,
+            }),
+            Some(_) => {}
+        }
+        if let Adapter::Luid(luid) = self.adapter
+            && !adapters.iter().any(|a| a.luid == luid)
+        {
+            issues.push(Issue {
+                field: "adapter",
+                message: "The chosen GPU was not detected; the launcher picks one itself.".into(),
+                severity: Severity::Warn,
+            });
+        }
+        issues
+    }
+}
+
+/// A path shortened for one line, keeping its start and its end.
+pub fn truncate_middle(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let Some(keep) = max.checked_sub(1) else {
+        return "…".into();
+    };
+    let head = keep / 2;
+    let tail = keep - head;
+    let chars: Vec<char> = text.chars().collect();
+    format!(
+        "{}…{}",
+        chars[..head].iter().collect::<String>(),
+        chars[chars.len() - tail..].iter().collect::<String>()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter(name: &str, luid: u64, vram: u64) -> AdapterInfo {
+        AdapterInfo {
+            name: name.into(),
+            vendor_id: 0x1002,
+            device_id: 0x7550,
+            dedicated_vram_bytes: vram,
+            luid,
+            is_hardware: true,
+            sm66: true,
+            mesh_shaders: true,
+            note: String::new(),
+        }
+    }
+
+    fn adapters() -> Vec<AdapterInfo> {
+        vec![
+            adapter(
+                "AMD Radeon RX 9070 XT",
+                0x1002_0001,
+                16 * 1024 * 1024 * 1024,
+            ),
+            adapter(
+                "AMD Radeon(TM) Graphics",
+                0x1002_0002,
+                2 * 1024 * 1024 * 1024,
+            ),
+        ]
+    }
+
+    /// The settings round-trip through TOML, the persistence format.
+    #[test]
+    fn the_settings_round_trip_through_toml() {
+        let settings = Settings {
+            game_dir: Some(PathBuf::from(r"D:\Games\Example")),
+            game_exe: Some(PathBuf::from(r"C:\Games\game.exe")),
+            adapter: Adapter::Luid(0x1002_0002),
+            close_on_launch: false,
+            larp_exe: Some(PathBuf::from(r"D:\tools\larp\larp.exe")),
+            larp_repo: Some(PathBuf::from(r"D:\src\larp")),
+            larp_last_check: Some(1_800_000_000),
+            larp_auto_check: false,
+            larp: LarpOptions {
+                quiet_logs: true,
+                ..Default::default()
+            },
+        };
+        let text = toml::to_string(&settings).expect("serializes");
+        let back: Settings = toml::from_str(&text).expect("parses");
+        assert_eq!(back, settings);
+        // A file from an earlier launcher (no fields) loads with defaults.
+        let empty: Settings = toml::from_str("").expect("parses");
+        assert_eq!(empty, Settings::default());
+        assert!(empty.close_on_launch && empty.larp_auto_check);
+    }
+
+    /// The settings file of the earlier larp-launcher, as it was on disk
+    /// (with keys that no longer exist): it loads, the
+    /// removed keys are ignored, and every value larp needs is kept.
+    #[test]
+    fn the_current_larp_launcher_settings_file_loads() {
+        let text = r#"game_dir = 'D:\Games\Example'
+console = "SeriesX"
+ray_tracing = false
+safe_mode = false
+build = "Diag"
+resolution = "Auto"
+upscaler = "TitleOwn"
+frame_cap = "Native30"
+dred = "Faults"
+map_threads = 8
+fullscreen = true
+caption_meter = true
+adapter = "Auto"
+extra_env = []
+launch_target = "Larp"
+window_mode = "Borderless"
+community_res = "R4k"
+fsr_level = "Performance"
+frame_gen = false
+clean_mode = true
+preload = false
+close_on_launch = true
+larp_last_check = 1796502981
+larp_auto_check = true
+
+[larp]
+display = "Borderless"
+fps_cap = "GameDefault"
+upscaler = "GameDefault"
+upscaler_quality = "GameDefault"
+frame_generation = "GameDefault"
+reflex = "GameDefault"
+profile = "SeriesX"
+textures = "Quality"
+quiet_logs = false
+"#;
+        let settings: Settings = toml::from_str(text).expect("the file still parses");
+        assert_eq!(settings.game_dir, Some(PathBuf::from(r"D:\Games\Example")));
+        assert!(settings.close_on_launch);
+        assert_eq!(settings.larp_last_check, Some(1_796_502_981));
+        assert!(settings.larp_auto_check);
+        assert_eq!(settings.adapter, Adapter::Auto);
+        assert_eq!(settings.larp, LarpOptions::default());
+        // Other emulators' or older launchers' leftovers: still fine.
+        let odd: Settings =
+            toml::from_str("launch_target = 'Community'\ncommunity_res = 'R4k'\nfsr_level = 'X'\n")
+                .expect("unknown keys are ignored");
+        assert_eq!(odd, Settings::default());
+    }
+
+    /// The base folder is `emu-launcher` inside Documents; the settings and
+    /// the per-emulator logs sit in it.
+    #[test]
+    fn the_base_folder_holds_the_settings_and_the_logs_per_emulator() {
+        let documents = Path::new(r"D:\Redirected\Documents");
+        let base = base_dir_in(documents);
+        assert_eq!(base, PathBuf::from(r"D:\Redirected\Documents\emu-launcher"));
+        assert_eq!(
+            settings_file_in(&base),
+            PathBuf::from(r"D:\Redirected\Documents\emu-launcher\settings.toml")
+        );
+        assert_eq!(
+            logs_dir_in(&base, "larp"),
+            PathBuf::from(r"D:\Redirected\Documents\emu-launcher\logs\larp")
+        );
+        assert_eq!(
+            logs_dir_in(&base, "other"),
+            PathBuf::from(r"D:\Redirected\Documents\emu-launcher\logs\other")
+        );
+        // The earlier launcher's places.
+        assert_eq!(
+            old_settings_in(documents),
+            PathBuf::from(r"D:\Redirected\Documents\larp-launcher\settings.toml")
+        );
+        // The real thing follows Documents as Windows reports it (nothing
+        // is written here).
+        let documents = documents_dir();
+        assert!(documents.is_absolute(), "{}", documents.display());
+        assert_eq!(base_dir(), documents.join("emu-launcher"));
+        assert_eq!(path(), documents.join("emu-launcher").join("settings.toml"));
+        assert_eq!(
+            logs_dir("larp"),
+            documents.join("emu-launcher").join("logs").join("larp")
+        );
+    }
+
+    /// The first start makes the base folder and its logs folder and writes
+    /// the default settings; a settings file that is there is left byte for
+    /// byte.
+    #[test]
+    fn the_first_start_organises_the_base_folder_and_never_overwrites() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let base = dir.path().join("Documents").join("emu-launcher");
+        // Nothing there: the folders and the default file appear.
+        assert!(prepare_base_dir(&base).expect("prepared"));
+        assert!(base.join("logs").is_dir());
+        let file = base.join("settings.toml");
+        let written = std::fs::read_to_string(&file).expect("the default file");
+        let loaded: Settings = toml::from_str(&written).expect("it parses");
+        assert_eq!(loaded, Settings::default());
+        // A second start leaves it as it is.
+        assert!(!prepare_base_dir(&base).expect("prepared"));
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), written);
+        // The user's own file is kept byte for byte, odd formatting and all.
+        let mine = "game_dir =   'D:\\Games\\Example'   # mine\nclose_on_launch = false\n";
+        std::fs::write(&file, mine).expect("the user's file");
+        assert!(!prepare_base_dir(&base).expect("prepared"));
+        assert_eq!(std::fs::read(&file).expect("read"), mine.as_bytes());
+        // A base folder that is there without a logs folder gets one.
+        let half = dir.path().join("half");
+        std::fs::create_dir_all(&half).expect("a bare base");
+        assert!(prepare_base_dir(&half).expect("prepared"));
+        assert!(half.join("logs").is_dir() && half.join("settings.toml").is_file());
+        // The base folder's logs\<emulator> folders are made later, by the
+        // launches; nothing of larp's is created here.
+        assert!(!base.join("larp").exists() && !base.join("logs").join("larp").exists());
+    }
+
+    /// The file to read is the first place that has one: the base folder's,
+    /// then the earlier launchers'; with none there is nothing to read.
+    #[test]
+    fn the_settings_file_falls_back_through_the_older_launchers_places() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let new = dir.path().join("emu").join("settings.toml");
+        let old = dir.path().join("larp-launcher").join("settings.toml");
+        let older = dir.path().join("local").join("settings.toml");
+        let places = [new.clone(), old.clone(), older.clone()];
+        assert_eq!(pick_settings_file(&places), None, "none is there");
+        std::fs::create_dir_all(older.parent().expect("a parent")).expect("folder");
+        std::fs::write(&older, "").expect("the oldest file");
+        assert_eq!(pick_settings_file(&places), Some(older.clone()));
+        std::fs::create_dir_all(old.parent().expect("a parent")).expect("folder");
+        std::fs::write(&old, "").expect("the earlier file");
+        assert_eq!(pick_settings_file(&places), Some(old.clone()));
+        // A folder where the new file would be is not a file to read.
+        std::fs::create_dir_all(&new).expect("a folder named like the file");
+        assert_eq!(pick_settings_file(&places), Some(old));
+        std::fs::remove_dir(&new).expect("removed");
+        std::fs::create_dir_all(new.parent().expect("a parent")).expect("folder");
+        std::fs::write(&new, "").expect("the new file");
+        assert_eq!(pick_settings_file(&places), Some(new));
+    }
+
+    /// The user's choices carry over from the earlier launcher's file, which
+    /// is read and left exactly as it was; once the base folder's file exists
+    /// it wins.
+    #[test]
+    fn load_reads_the_old_file_and_leaves_it_alone() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let new = dir.path().join("emu").join("settings.toml");
+        let old = dir.path().join("larp-launcher").join("settings.toml");
+        let places = [new.clone(), old.clone()];
+        std::fs::create_dir_all(old.parent().expect("a parent")).expect("old folder");
+        let text = r"game_dir = 'D:\Games\Example'
+launch_target = 'Larp'
+close_on_launch = false
+larp_auto_check = false
+";
+        std::fs::write(&old, text).expect("the old file");
+        let (loaded, from_older) = load_from(&places);
+        assert!(from_older, "the caller writes it to the base folder");
+        assert_eq!(loaded.game_dir, Some(PathBuf::from(r"D:\Games\Example")));
+        assert!(!loaded.close_on_launch && !loaded.larp_auto_check);
+        assert_eq!(std::fs::read_to_string(&old).expect("old"), text);
+        assert!(!new.exists(), "loading writes nothing");
+        // The new file, once there, is the one read.
+        std::fs::create_dir_all(new.parent().expect("a parent")).expect("new folder");
+        std::fs::write(&new, "close_on_launch = true\n").expect("the new file");
+        let (loaded, from_older) = load_from(&places);
+        assert!(!from_older);
+        assert!(loaded.close_on_launch);
+        assert_eq!(loaded.game_dir, None, "the old file is no longer read");
+        assert_eq!(std::fs::read_to_string(&old).expect("old"), text);
+        // Nothing anywhere: defaults, nothing to write.
+        let (none, from_older) = load_from(&[dir.path().join("nope.toml")]);
+        assert_eq!(none, Settings::default());
+        assert!(!from_older);
+    }
+
+    /// A file that does not parse is kept as `.toml.bak` beside the file
+    /// that was read, and defaults load.
+    #[test]
+    fn an_unparsable_file_is_kept_beside_the_file_that_was_read() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let new = dir.path().join("emu").join("settings.toml");
+        let old = dir.path().join("larp-launcher").join("settings.toml");
+        let places = [new.clone(), old.clone()];
+        std::fs::create_dir_all(old.parent().expect("a parent")).expect("old folder");
+        std::fs::write(&old, "this is = not [settings\n").expect("a bad old file");
+        assert_eq!(load_from(&places).0, Settings::default());
+        assert!(old.with_extension("toml.bak").is_file());
+        assert!(!new.with_extension("toml.bak").exists());
+        std::fs::create_dir_all(new.parent().expect("a parent")).expect("new folder");
+        std::fs::write(&new, "close_on_launch = 'maybe'\n").expect("a bad new file");
+        assert_eq!(load_from(&places).0, Settings::default());
+        assert!(new.with_extension("toml.bak").is_file());
+    }
+
+    /// The earlier launcher's launch and update logs are copied into the
+    /// emulator's logs folder once; the old ones stay, nothing is
+    /// overwritten, and a second start copies nothing.
+    #[test]
+    fn the_old_logs_are_copied_once_and_left_in_place() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let old = dir.path().join("larp-launcher").join("logs");
+        let new = dir.path().join("emu-launcher").join("logs").join("larp");
+        std::fs::create_dir_all(&old).expect("old logs");
+        for name in [
+            "launch-20261205-132856.log",
+            "launch-20261205-133504.log",
+            "update-20261205-150000.log",
+            "notes.txt",
+        ] {
+            std::fs::write(old.join(name), name).expect("a file");
+        }
+        // Nothing to copy from a folder that is not there.
+        assert_eq!(migrate_logs(&dir.path().join("missing"), &new), 0);
+        assert!(!new.exists());
+        assert_eq!(migrate_logs(&old, &new), 3);
+        let mut copied: Vec<String> = std::fs::read_dir(&new)
+            .expect("new logs")
+            .map(|e| {
+                e.expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        copied.sort();
+        assert_eq!(
+            copied,
+            [
+                "launch-20261205-132856.log",
+                "launch-20261205-133504.log",
+                "update-20261205-150000.log"
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(new.join("launch-20261205-132856.log")).expect("copy"),
+            "launch-20261205-132856.log"
+        );
+        // The old ones are all still there.
+        assert_eq!(std::fs::read_dir(&old).expect("old").count(), 4);
+        // A second start: the folder exists, so nothing is copied, and a log
+        // made since is not touched.
+        std::fs::write(new.join("launch-20261205-132856.log"), "newer").expect("edit");
+        std::fs::write(old.join("launch-20261206-000000.log"), "later").expect("a later log");
+        assert_eq!(migrate_logs(&old, &new), 0);
+        assert!(!new.join("launch-20261206-000000.log").exists());
+        assert_eq!(
+            std::fs::read_to_string(new.join("launch-20261205-132856.log")).expect("kept"),
+            "newer"
+        );
+    }
+
+    #[test]
+    fn validation_blocks_a_bad_game_and_warns_about_a_missing_gpu() {
+        let adapters = adapters();
+        let settings = Settings {
+            game_exe: Some(PathBuf::from(r"C:\missing\game.exe")),
+            adapter: Adapter::Luid(0xdead_beef),
+            ..Default::default()
+        };
+        let issues = settings.validate(&adapters);
+        assert_eq!(
+            issues
+                .iter()
+                .filter(|i| i.severity == Severity::Block)
+                .count(),
+            1
+        );
+        assert_eq!(
+            issues
+                .iter()
+                .filter(|i| i.severity == Severity::Warn)
+                .count(),
+            1
+        );
+        assert!(
+            issues
+                .iter()
+                .all(|i| i.field != "game_exe" || i.severity == Severity::Block)
+        );
+    }
+
+    #[test]
+    fn a_good_game_and_selection_raise_nothing() {
+        let settings = Settings {
+            // A file that exists and is an .exe: this very test binary.
+            game_exe: std::env::current_exe().ok(),
+            adapter: Adapter::Luid(0x1002_0001),
+            ..Default::default()
+        };
+        assert!(settings.validate(&adapters()).is_empty());
+    }
+
+    /// larp.exe: a chosen file that exists wins; one that does not (or a
+    /// folder) is ignored; then `bin\larp.exe` of larp's home (the release
+    /// package), then `target\release\larp.exe` (a clone built in place);
+    /// else none. Always a temp home, never a real folder.
+    #[test]
+    fn resolved_larp_exe_follows_the_choice_then_the_homes_bin_then_its_build() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("home");
+        let touch = |path: &Path| {
+            std::fs::create_dir_all(path.parent().expect("a dir")).expect("dirs");
+            std::fs::write(path, b"MZ").expect("a file");
+        };
+        let chosen = dir.path().join("mine").join("larp.exe");
+        let bin = home.join("bin").join("larp.exe");
+        let built = home.join("target").join("release").join("larp.exe");
+        let mut settings = Settings::default();
+        // Nothing anywhere: none.
+        assert_eq!(settings.resolved_larp_exe_in(&home), None);
+        assert_eq!(larp_exe_in_home(&home), None);
+        // A clone built in place.
+        touch(&built);
+        assert_eq!(settings.resolved_larp_exe_in(&home), Some(built.clone()));
+        // The release package's bin\ wins over the build.
+        touch(&bin);
+        assert_eq!(settings.resolved_larp_exe_in(&home), Some(bin.clone()));
+        assert_eq!(larp_exe_in_home(&home), Some(bin.clone()));
+        // A chosen file that exists wins over both.
+        touch(&chosen);
+        settings.larp_exe = Some(chosen.clone());
+        assert_eq!(settings.resolved_larp_exe_in(&home), Some(chosen));
+        // A chosen file that is missing, or a folder, falls through.
+        settings.larp_exe = Some(dir.path().join("missing").join("larp.exe"));
+        assert_eq!(settings.resolved_larp_exe_in(&home), Some(bin.clone()));
+        settings.larp_exe = Some(dir.path().to_path_buf());
+        assert_eq!(settings.resolved_larp_exe_in(&home), Some(bin.clone()));
+        // Without the package's exe, the build is used.
+        std::fs::remove_file(&bin).expect("removed");
+        assert_eq!(settings.resolved_larp_exe_in(&home), Some(built.clone()));
+        std::fs::remove_file(&built).expect("removed");
+        assert_eq!(settings.resolved_larp_exe_in(&home), None);
+        // The real home is `<Documents>\emu-launcher\larp` (tests get a temp
+        // path that is never created).
+        assert!(larp_home().ends_with("larp"));
+        assert_eq!(Settings::default().resolved_larp_exe(), None);
+    }
+
+    /// larp's real home is a folder named `larp` in the base folder.
+    #[test]
+    fn larp_home_is_the_larp_folder_of_the_base_folder() {
+        // Outside the tests it is `base_dir().join("larp")`.
+        assert_eq!(
+            base_dir_in(Path::new(r"D:\Docs")).join("larp"),
+            PathBuf::from(r"D:\Docs\emu-launcher\larp")
+        );
+    }
+
+    /// The game executable discovery: the title's own name, then
+    /// `Files\`, then the largest non-runtime `.exe`.
+    #[test]
+    fn resolve_game_exe_finds_the_title() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        assert_eq!(
+            resolve_game_exe(dir.path()),
+            None,
+            "an empty folder finds nothing"
+        );
+        let own = dir.path().join(TITLE_EXE);
+        std::fs::write(&own, b"MZ").expect("the title");
+        assert_eq!(resolve_game_exe(dir.path()), Some(own.clone()));
+        // A `Files\` copy is found when the top level has none.
+        std::fs::remove_file(&own).expect("removed");
+        let files = dir.path().join("Files").join(TITLE_EXE);
+        std::fs::create_dir_all(files.parent().expect("a files parent")).expect("Files");
+        std::fs::write(&files, b"MZ").expect("the title in Files");
+        assert_eq!(resolve_game_exe(dir.path()), Some(files.clone()));
+        // Installers and crash reporters never win the scan.
+        std::fs::remove_file(&files).expect("removed");
+        for name in ["unins000.exe", "crash-report.exe"] {
+            std::fs::write(dir.path().join(name), b"MZ").expect(name);
+        }
+        assert_eq!(
+            resolve_game_exe(dir.path()),
+            None,
+            "only installer and crash exes"
+        );
+        let game = dir.path().join("BigGame.exe");
+        std::fs::write(&game, b"MZ").expect("a game");
+        std::fs::write(dir.path().join("SmallGame.exe"), b"M").expect("a smaller game");
+        assert_eq!(resolve_game_exe(dir.path()), Some(game), "the largest wins");
+    }
+
+    /// An explicit `game_exe` that is a file wins over the exe found in
+    /// the game folder; with none (or a missing file) the folder's exe is
+    /// the game, and with neither there is no game.
+    #[test]
+    fn an_explicit_exe_wins_over_the_game_folder() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let folder = dir.path().join("folder");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&folder).expect("the folder");
+        std::fs::create_dir_all(&elsewhere).expect("the other folder");
+        let in_folder = folder.join(TITLE_EXE);
+        std::fs::write(&in_folder, b"MZ").expect("the title in the folder");
+        let picked = elsewhere.join("picked.exe");
+        std::fs::write(&picked, b"MZ").expect("the picked exe");
+
+        // No folder: the picked exe is the game.
+        let mut settings = Settings {
+            game_dir: None,
+            game_exe: Some(picked.clone()),
+            ..Default::default()
+        };
+        assert_eq!(settings.resolved_game_exe(), Some(picked.clone()));
+        // Both set: the explicit exe wins, the folder's is only the auto one.
+        settings.game_dir = Some(folder.clone());
+        assert_eq!(settings.resolved_game_exe(), Some(picked.clone()));
+        assert_eq!(settings.auto_game_exe(), Some(in_folder.clone()));
+        // The exe cleared ("Auto"): the folder's exe is the game.
+        settings.game_exe = None;
+        assert_eq!(settings.resolved_game_exe(), Some(in_folder.clone()));
+        // An explicit exe that is gone is not a game: back to the folder's.
+        settings.game_exe = Some(elsewhere.join("gone.exe"));
+        assert_eq!(settings.resolved_game_exe(), Some(in_folder));
+        // Neither: nothing.
+        settings.game_dir = None;
+        assert_eq!(settings.resolved_game_exe(), None);
+        assert_eq!(settings.auto_game_exe(), None);
+    }
+
+    /// Picking a game folder keeps the explicit exe only when it lies
+    /// inside the new folder (case does not matter); any other exe goes.
+    #[test]
+    fn a_folder_pick_keeps_only_an_exe_inside_it() {
+        let mut settings = Settings {
+            game_exe: Some(PathBuf::from(r"D:\Games\Title\Files\title.exe")),
+            ..Default::default()
+        };
+        settings.set_game_dir(PathBuf::from(r"D:\Games\Title"));
+        assert_eq!(settings.game_dir, Some(PathBuf::from(r"D:\Games\Title")));
+        assert_eq!(
+            settings.game_exe,
+            Some(PathBuf::from(r"D:\Games\Title\Files\title.exe")),
+            "inside the new folder: kept"
+        );
+        settings.set_game_dir(PathBuf::from(r"d:\games\TITLE\"));
+        assert!(
+            settings.game_exe.is_some(),
+            "case and a trailing slash do not matter"
+        );
+        settings.set_game_dir(PathBuf::from(r"D:\Games\Title\Files"));
+        assert!(settings.game_exe.is_some(), "the exe's own folder: kept");
+        settings.set_game_dir(PathBuf::from(r"D:\Games\Other"));
+        assert_eq!(settings.game_dir, Some(PathBuf::from(r"D:\Games\Other")));
+        assert_eq!(settings.game_exe, None, "from elsewhere: cleared");
+        // A folder that only starts with the same letters is not the parent.
+        settings.game_exe = Some(PathBuf::from(r"D:\Games\Title2\title.exe"));
+        settings.set_game_dir(PathBuf::from(r"D:\Games\Title"));
+        assert_eq!(settings.game_exe, None);
+        // No exe, nothing to clear.
+        settings.set_game_dir(PathBuf::from(r"D:\Games\Third"));
+        assert_eq!(settings.game_dir, Some(PathBuf::from(r"D:\Games\Third")));
+    }
+
+    /// The larp update settings default to automatic (no chosen clone, never
+    /// checked, checking on) and survive TOML; an older file loads with them.
+    #[test]
+    fn the_larp_update_settings_default_and_round_trip() {
+        let old: Settings = toml::from_str(
+            "launch_target = 'Larp'
+",
+        )
+        .expect("parses");
+        assert_eq!(old.larp_repo, None);
+        assert_eq!(old.larp_last_check, None);
+        assert!(old.larp_auto_check);
+        let defaults = Settings::default();
+        assert_eq!(
+            (
+                defaults.larp_repo.clone(),
+                defaults.larp_last_check,
+                defaults.larp_auto_check
+            ),
+            (None, None, true)
+        );
+        let settings = Settings {
+            larp_repo: Some(PathBuf::from(r"D:\src\larp")),
+            larp_last_check: Some(1_800_000_000),
+            larp_auto_check: false,
+            ..Default::default()
+        };
+        let text = toml::to_string(&settings).expect("serializes");
+        let back: Settings = toml::from_str(&text).expect("parses");
+        assert_eq!(back, settings);
+    }
+
+    /// The clone is the chosen folder, else the one above larp.exe, else
+    /// larp's home when that is a clone (a temp home, never a real folder).
+    #[test]
+    fn the_larp_repo_is_found_from_the_choice_larp_exe_or_the_home() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("home");
+        let repo = dir.path().join("larp");
+        std::fs::create_dir_all(repo.join(".git")).expect("a .git");
+        std::fs::write(repo.join(".larp-root"), "").expect("a marker");
+        let exe = repo.join("target").join("release").join("larp.exe");
+        std::fs::create_dir_all(exe.parent().expect("a dir")).expect("dirs");
+        std::fs::write(&exe, b"MZ").expect("an exe");
+        let mut settings = Settings {
+            larp_exe: Some(exe),
+            ..Default::default()
+        };
+        assert_eq!(settings.resolved_larp_repo_in(&home), Some(repo.clone()));
+        // A chosen folder wins when it is a larp repo...
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(other.join(".git")).expect("a .git");
+        std::fs::write(other.join(".larp-root"), "").expect("a marker");
+        settings.larp_repo = Some(other.clone());
+        assert_eq!(settings.resolved_larp_repo_in(&home), Some(other));
+        // ...and is skipped when it is not.
+        settings.larp_repo = Some(dir.path().to_path_buf());
+        assert_eq!(settings.resolved_larp_repo_in(&home), Some(repo));
+        // With no larp.exe and no choice: the home, when it is a clone.
+        let bare = Settings::default();
+        assert_eq!(bare.resolved_larp_repo_in(&home), None);
+        std::fs::create_dir_all(home.join(".git")).expect("a .git");
+        assert_eq!(bare.resolved_larp_repo_in(&home), None, "no marker yet");
+        std::fs::write(home.join(".larp-root"), "").expect("a marker");
+        assert_eq!(bare.resolved_larp_repo_in(&home), Some(home.clone()));
+        // A release package (bin\larp.exe, no .git) is not a clone.
+        let package = dir.path().join("package");
+        std::fs::create_dir_all(package.join("bin")).expect("bin");
+        std::fs::write(package.join("bin").join("larp.exe"), b"MZ").expect("an exe");
+        assert_eq!(bare.resolved_larp_repo_in(&package), None);
+    }
+
+    /// The exact environment of the larp options, in order: the display mode
+    /// always, then `LARP_LOG=warn` with quiet logs. The six options that
+    /// live in larp's settings.ini pass no environment at all.
+    #[test]
+    fn the_larp_options_env_is_exact() {
+        let of = |items: &[(&str, &str)]| -> Vec<(String, String)> {
+            items
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        // Defaults: only the display mode.
+        assert_eq!(
+            LarpOptions::default().to_env(),
+            of(&[("LARP_DISPLAY_MODE", "borderless")])
+        );
+        // Every value of the display mode.
+        for (display, text) in [
+            (LarpDisplay::Borderless, "borderless"),
+            (LarpDisplay::Fullscreen, "fullscreen"),
+            (LarpDisplay::Windowed, "windowed"),
+        ] {
+            let options = LarpOptions {
+                display,
+                ..Default::default()
+            };
+            assert_eq!(options.to_env(), of(&[("LARP_DISPLAY_MODE", text)]));
+        }
+        // Quiet logs.
+        let quiet = LarpOptions {
+            quiet_logs: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            quiet.to_env(),
+            of(&[("LARP_DISPLAY_MODE", "borderless"), ("LARP_LOG", "warn")])
+        );
+        // Everything chosen: the settings.ini options add nothing.
+        let all = LarpOptions {
+            display: LarpDisplay::Fullscreen,
+            fps_cap: LarpFpsCap::Fps40,
+            upscaler: LarpUpscaler::Dlss,
+            upscaler_quality: LarpUpscalerQuality::UltraPerformance,
+            frame_generation: LarpFrameGen::X3,
+            reflex: LarpReflex::Boost,
+            profile: LarpProfile::SeriesS,
+            textures: LarpTextures::Optimized,
+            quiet_logs: true,
+        };
+        assert_eq!(
+            all.to_env(),
+            of(&[("LARP_DISPLAY_MODE", "fullscreen"), ("LARP_LOG", "warn")])
+        );
+        // The face fix is not an option: the launch adds it (launch.rs).
+        assert!(all.to_env().iter().all(|(key, _)| !matches!(
+            key.as_str(),
+            "LARP_HOST_MAX_WAVE"
+                | "LARP_FRAME_RATE"
+                | "LARP_UPSCALER"
+                | "LARP_UPSCALER_SCALE"
+                | "LARP_FRAME_GENERATION"
+                | "LARP_REFLEX"
+                | "LARP_TEXTURE_DETAIL"
+        )));
+    }
+
+    /// The settings.ini value of every launcher choice, and back.
+    #[test]
+    fn the_choices_map_to_settings_ini_values_and_back() {
+        fn round<T: Copy + PartialEq + std::fmt::Debug>(
+            all: &[T],
+            to: fn(T) -> &'static str,
+            from: fn(&str) -> Option<T>,
+            expected: &[&str],
+        ) {
+            let texts: Vec<&str> = all.iter().map(|choice| to(*choice)).collect();
+            assert_eq!(texts, expected);
+            for choice in all {
+                assert_eq!(from(to(*choice)), Some(*choice));
+                assert_eq!(from(&to(*choice).to_uppercase()), Some(*choice));
+            }
+            assert_eq!(from("no such value"), None);
+        }
+        round(
+            &LarpFpsCap::ALL,
+            LarpFpsCap::ini_value,
+            LarpFpsCap::from_ini,
+            &["default", "30", "40", "60"],
+        );
+        round(
+            &LarpUpscaler::ALL,
+            LarpUpscaler::ini_value,
+            LarpUpscaler::from_ini,
+            &["default", "fsr", "dlss", "off"],
+        );
+        round(
+            &LarpUpscalerQuality::ALL,
+            LarpUpscalerQuality::ini_value,
+            LarpUpscalerQuality::from_ini,
+            &[
+                "default",
+                "quality",
+                "balanced",
+                "performance",
+                "ultra performance",
+            ],
+        );
+        round(
+            &LarpFrameGen::ALL,
+            LarpFrameGen::ini_value,
+            LarpFrameGen::from_ini,
+            &["default", "off", "2x", "3x", "4x"],
+        );
+        round(
+            &LarpReflex::ALL,
+            LarpReflex::ini_value,
+            LarpReflex::from_ini,
+            &["default", "off", "on", "boost"],
+        );
+        // Textures: Quality is `default`, Optimized one level down; the
+        // file's other values show as the nearer choice.
+        assert_eq!(LarpTextures::Quality.ini_value(), "default");
+        assert_eq!(LarpTextures::Optimized.ini_value(), "1 level down");
+        assert_eq!(
+            LarpTextures::from_ini("default"),
+            Some(LarpTextures::Quality)
+        );
+        assert_eq!(LarpTextures::from_ini("full"), Some(LarpTextures::Quality));
+        assert_eq!(
+            LarpTextures::from_ini("1 level down"),
+            Some(LarpTextures::Optimized)
+        );
+        assert_eq!(
+            LarpTextures::from_ini("2 levels down"),
+            Some(LarpTextures::Optimized)
+        );
+        assert_eq!(LarpTextures::from_ini("3 levels down"), None);
+    }
+
+    /// The exact arguments of the larp options: nothing by default, the
+    /// Series S profile as `--console series-s` first, then
+    /// `--stream-budget 3000` with the optimized textures.
+    #[test]
+    fn the_larp_options_args_are_exact() {
+        let args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(LarpOptions::default().to_args(), Vec::<String>::new());
+        for profile in LarpProfile::ALL {
+            let options = LarpOptions {
+                profile,
+                ..Default::default()
+            };
+            let expected = match profile {
+                LarpProfile::SeriesX => args(&[]),
+                LarpProfile::SeriesS => args(&["--console", "series-s"]),
+            };
+            assert_eq!(options.to_args(), expected);
+        }
+        let quality = LarpOptions {
+            textures: LarpTextures::Quality,
+            ..Default::default()
+        };
+        assert!(quality.to_args().is_empty());
+        let optimized = LarpOptions {
+            textures: LarpTextures::Optimized,
+            ..Default::default()
+        };
+        assert_eq!(optimized.to_args(), args(&["--stream-budget", "3000"]));
+        let both = LarpOptions {
+            profile: LarpProfile::SeriesS,
+            textures: LarpTextures::Optimized,
+            ..Default::default()
+        };
+        assert_eq!(
+            both.to_args(),
+            args(&["--console", "series-s", "--stream-budget", "3000"])
+        );
+        // A switch that is environment only adds no argument.
+        let env_only = LarpOptions {
+            quiet_logs: true,
+            ..Default::default()
+        };
+        assert!(env_only.to_args().is_empty());
+        // The labels the window shows.
+        assert_eq!(LarpProfile::SeriesX.label(), "Series X (4K output)");
+        assert_eq!(LarpProfile::SeriesS.label(), "Series S (1080p, less VRAM)");
+        assert_eq!(
+            LarpTextures::ALL.map(LarpTextures::label),
+            ["Quality textures", "Optimized textures (less VRAM)"]
+        );
+    }
+
+    /// The larp options survive TOML (as a `[larp]` table), and a file
+    /// written before they existed — or with only some of them — loads with
+    /// the defaults (the user's real file has none).
+    #[test]
+    fn the_larp_options_round_trip_and_old_files_get_defaults() {
+        let settings = Settings {
+            larp: LarpOptions {
+                display: LarpDisplay::Windowed,
+                fps_cap: LarpFpsCap::Fps60,
+                upscaler: LarpUpscaler::Fsr,
+                upscaler_quality: LarpUpscalerQuality::Balanced,
+                frame_generation: LarpFrameGen::X2,
+                reflex: LarpReflex::Boost,
+                profile: LarpProfile::SeriesS,
+                textures: LarpTextures::Optimized,
+                quiet_logs: true,
+            },
+            ..Default::default()
+        };
+        let text = toml::to_string(&settings).expect("serializes");
+        assert!(text.contains("[larp]"), "{text}");
+        let back: Settings = toml::from_str(&text).expect("parses");
+        assert_eq!(back, settings);
+        // No `larp` at all.
+        let old: Settings =
+            toml::from_str("launch_target = \"Larp\"\nconsole = 'SeriesS'\n").expect("parses");
+        assert_eq!(old.larp, LarpOptions::default());
+        assert_eq!(old.larp.display, LarpDisplay::Borderless);
+        assert_eq!(old.larp.fps_cap, LarpFpsCap::GameDefault);
+        assert_eq!(old.larp.upscaler, LarpUpscaler::GameDefault);
+        assert_eq!(old.larp.upscaler_quality, LarpUpscalerQuality::GameDefault);
+        assert_eq!(old.larp.frame_generation, LarpFrameGen::GameDefault);
+        assert_eq!(old.larp.reflex, LarpReflex::GameDefault);
+        assert_eq!(old.larp.profile, LarpProfile::SeriesX);
+        assert_eq!(old.larp.textures, LarpTextures::Quality);
+        assert!(!old.larp.quiet_logs);
+        // Only some of them.
+        let some: Settings = toml::from_str("[larp]\nfps_cap = 'Fps30'\n").expect("parses");
+        assert_eq!(some.larp.fps_cap, LarpFpsCap::Fps30);
+        assert_eq!(some.larp.display, LarpDisplay::Borderless);
+        // An old `[larp]` table (the five options before the Memory ones)
+        // keeps its values and gets the Memory defaults.
+        let table: Settings = toml::from_str(
+            "[larp]\ndisplay = 'Borderless'\nfps_cap = 'Fps60'\nupscaler = 'Fsr'\n\
+             upscaler_quality = 'GameDefault'\nframe_generation = 'GameDefault'\n",
+        )
+        .expect("parses");
+        assert_eq!(table.larp.fps_cap, LarpFpsCap::Fps60);
+        assert_eq!(table.larp.upscaler, LarpUpscaler::Fsr);
+        assert_eq!(table.larp.profile, LarpProfile::SeriesX);
+        assert_eq!(table.larp.textures, LarpTextures::Quality);
+        assert!(!table.larp.quiet_logs);
+    }
+
+    /// A key the settings no longer have (the AMD face fix was never a
+    /// shipped option, but a file may carry it) is ignored, not an error.
+    #[test]
+    fn unknown_larp_keys_in_a_settings_file_are_ignored() {
+        let file: Settings =
+            toml::from_str("[larp]\namd_face_fix = true\nquiet_logs = true\nfps_cap = 'Fps40'\n")
+                .expect("parses");
+        assert!(file.larp.quiet_logs);
+        assert_eq!(file.larp.fps_cap, LarpFpsCap::Fps40);
+    }
+
+    /// The two keys the Textures choice replaced (`stream_budget`,
+    /// `texture_detail`, from the previous build) are ignored: the file loads
+    /// with Quality textures and keeps its other options.
+    #[test]
+    fn the_replaced_texture_keys_in_an_old_larp_table_are_ignored() {
+        let file: Settings = toml::from_str(
+            "[larp]\nfps_cap = 'Fps60'\nprofile = 'SeriesS'\nstream_budget = 'Mb3000'\n\
+             texture_detail = 'OneDown'\nquiet_logs = true\n",
+        )
+        .expect("parses");
+        assert_eq!(file.larp.textures, LarpTextures::Quality);
+        assert_eq!(file.larp.fps_cap, LarpFpsCap::Fps60);
+        assert_eq!(file.larp.profile, LarpProfile::SeriesS);
+        assert!(file.larp.quiet_logs);
+        assert!(file.larp.to_args().contains(&"series-s".to_string()));
+        assert!(!file.larp.to_args().contains(&"--stream-budget".to_string()));
+        assert!(
+            file.larp
+                .to_env()
+                .iter()
+                .all(|(key, _)| key != "LARP_TEXTURE_DETAIL")
+        );
+    }
+
+    /// The Reflex labels and the Auto upscaler's label on each make of card.
+    #[test]
+    fn reflex_and_vendor_labels() {
+        assert_eq!(
+            LarpReflex::ALL.map(LarpReflex::label),
+            ["Game default", "Off", "On", "Boost"]
+        );
+        let auto = LarpUpscaler::GameDefault;
+        assert_eq!(auto.label_on(Some(GpuVendor::Amd)), "Auto (FSR)");
+        assert_eq!(auto.label_on(Some(GpuVendor::Nvidia)), "Auto (DLSS)");
+        assert_eq!(auto.label_on(Some(GpuVendor::Other)), auto.label());
+        assert_eq!(auto.label_on(None), auto.label());
+        assert_eq!(LarpUpscaler::Dlss.label_on(Some(GpuVendor::Amd)), "DLSS");
+    }
+
+    fn vendor_adapter(name: &str, vendor_id: u32, luid: u64) -> AdapterInfo {
+        let mut card = adapter(name, luid, 16 << 30);
+        card.vendor_id = vendor_id;
+        card
+    }
+
+    /// The vendor follows the adapter the launch would use: the chosen LUID,
+    /// else the recommended one, else the first hardware adapter.
+    #[test]
+    fn the_active_vendor_follows_the_adapter_the_launch_uses() {
+        assert_eq!(GpuVendor::from_vendor_id(0x1002), GpuVendor::Amd);
+        assert_eq!(GpuVendor::from_vendor_id(0x10DE), GpuVendor::Nvidia);
+        assert_eq!(GpuVendor::from_vendor_id(0x8086), GpuVendor::Other);
+        let amd = vendor_adapter("AMD Radeon RX 9070 XT", 0x1002, 1);
+        let nvidia = vendor_adapter("NVIDIA GeForce RTX 4080", 0x10DE, 2);
+        let mut settings = Settings::default();
+        // No adapters (scan running or nothing found): no vendor.
+        assert_eq!(active_vendor(&settings, &[]), None);
+        assert!(active_adapter(&settings, &[]).is_none());
+        // Auto: the first SM 6.6 hardware adapter (DXGI's order).
+        let both = [amd.clone(), nvidia.clone()];
+        assert_eq!(active_vendor(&settings, &both), Some(GpuVendor::Amd));
+        assert_eq!(
+            active_vendor(&settings, &[nvidia.clone(), amd.clone()]),
+            Some(GpuVendor::Nvidia)
+        );
+        // A chosen LUID wins, whatever the order.
+        settings.adapter = Adapter::Luid(2);
+        assert_eq!(active_vendor(&settings, &both), Some(GpuVendor::Nvidia));
+        assert_eq!(
+            active_adapter(&settings, &both).map(|card| card.name.as_str()),
+            Some("NVIDIA GeForce RTX 4080")
+        );
+        // A chosen LUID that is no longer there falls back to the pick.
+        settings.adapter = Adapter::Luid(99);
+        assert_eq!(active_vendor(&settings, &both), Some(GpuVendor::Amd));
+        // Software adapters are skipped while a hardware one exists.
+        settings.adapter = Adapter::Auto;
+        let mut software = vendor_adapter("Microsoft Basic Render Driver", 0x1414, 3);
+        software.is_hardware = false;
+        assert_eq!(
+            active_vendor(&settings, &[software.clone(), nvidia.clone()]),
+            Some(GpuVendor::Nvidia)
+        );
+        // Without SM 6.6 the hardware adapter with the most VRAM, which
+        // `pick_recommended` already chooses.
+        let mut old = nvidia.clone();
+        old.sm66 = false;
+        assert_eq!(
+            active_vendor(&settings, &[software, old]),
+            Some(GpuVendor::Nvidia)
+        );
+        // Another make is `Other`.
+        let intel = vendor_adapter("Intel Arc A770", 0x8086, 4);
+        assert_eq!(active_vendor(&settings, &[intel]), Some(GpuVendor::Other));
+    }
+
+    /// DLSS and frame generation beyond 2x are NVIDIA's; the check wants a
+    /// hardware adapter from NVIDIA (vendor 0x10DE).
+    #[test]
+    fn nvidia_choices_need_an_nvidia_hardware_adapter() {
+        assert!(!has_nvidia_adapter(&[]));
+        assert!(!has_nvidia_adapter(&adapters()), "the fixtures are AMD");
+        let mut nvidia = adapter("NVIDIA GeForce RTX 4080", 0x10DE_0001, 16 << 30);
+        nvidia.vendor_id = 0x10DE;
+        assert!(has_nvidia_adapter(&[
+            adapter("AMD", 1, 1 << 30),
+            nvidia.clone()
+        ]));
+        nvidia.is_hardware = false;
+        assert!(
+            !has_nvidia_adapter(&[nvidia]),
+            "a software adapter does not count"
+        );
+        assert!(LarpUpscaler::Dlss.needs_nvidia());
+        assert!(!LarpUpscaler::Fsr.needs_nvidia() && !LarpUpscaler::Off.needs_nvidia());
+        assert!(LarpFrameGen::X3.needs_nvidia() && LarpFrameGen::X4.needs_nvidia());
+        assert!(!LarpFrameGen::X2.needs_nvidia() && !LarpFrameGen::Off.needs_nvidia());
+    }
+
+    #[test]
+    fn long_paths_keep_their_ends() {
+        let path = r"C:\Games\A Very Long Games Folder Name\title.exe";
+        let short = truncate_middle(path, 40);
+        assert!(short.starts_with(r"C:\Games\A V"));
+        assert!(short.ends_with(r"title.exe"));
+        assert!(short.chars().count() <= 41);
+        assert_eq!(truncate_middle("short.exe", 40), "short.exe");
+    }
+}

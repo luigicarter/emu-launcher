@@ -1,0 +1,844 @@
+//! larp's page: three sub-tabs, Launch, Setup and Settings. Launch holds the
+//! game and graphics settings in a scrolling area and, pinned at the bottom of
+//! the window, the status line and the LAUNCH button; Setup is
+//! [`crate::larp_setup_tab`]; Settings is [`crate::settings::larp_settings_tab`].
+
+use std::path::PathBuf;
+
+use eframe::egui;
+
+use crate::gpu::AdapterInfo;
+use crate::larp_setup_tab::{self, SetupState};
+use crate::launch::{self, larp::Preflight};
+use crate::settings::larp_ini::IniSession;
+use crate::settings::larp_settings_tab::{self, TabState};
+use crate::settings::larp_ui::{self, PathAction};
+use crate::settings::{self, Issue, Settings, Severity};
+use crate::style::{self, Tone};
+
+/// larp's sub-tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubTab {
+    /// The game, the graphics options and the launch.
+    #[default]
+    Launch,
+    /// Where larp's source is, updates and the build.
+    Setup,
+    /// Every option of larp's settings.ini.
+    Settings,
+}
+
+impl SubTab {
+    pub const ALL: [SubTab; 3] = [SubTab::Launch, SubTab::Setup, SubTab::Settings];
+
+    /// The tab's label; Setup says so while a larp update is waiting.
+    pub fn label(self, update_available: bool) -> &'static str {
+        match self {
+            SubTab::Launch => "Launch",
+            SubTab::Setup if update_available => "Setup (update)",
+            SubTab::Setup => "Setup",
+            SubTab::Settings => "Settings",
+        }
+    }
+}
+
+/// Which settings field a running dialog's result goes to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BrowseTarget {
+    /// The game folder (`game_dir`, clearing the direct override).
+    GameDir,
+    /// A direct game executable (`game_exe`).
+    GameExe,
+    /// The larp runtime (`larp_exe`).
+    LarpExe,
+}
+
+/// What the launcher keeps for larp: the sub-tab, the running launch, its
+/// log, the settings.ini session and the Setup state.
+pub struct LarpPage {
+    pub sub: SubTab,
+    runner: launch::Runner,
+    /// A close-on-launch launch inside its survival window: the window
+    /// stays open until it has either ended (and is explained) or run long
+    /// enough to be left alone.
+    launching: Option<launch::Launched>,
+    /// The log as rendered: everything taken from the runner, newest last.
+    log_view: Vec<String>,
+    autoscroll: bool,
+    /// Why the last Launch click did not start anything.
+    launch_error: Option<String>,
+    /// The folder/exe dialog running on its own thread (its result).
+    browse: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    browse_target: BrowseTarget,
+    /// larp's own settings file (settings.ini) behind the Graphics rows and
+    /// the Settings sub-tab.
+    ini: IniSession,
+    /// The Settings sub-tab's own widgets.
+    tabs: TabState,
+    /// The Setup sub-tab: larp's clone, update checks and the build.
+    pub setup: SetupState,
+}
+
+impl Default for LarpPage {
+    fn default() -> Self {
+        LarpPage::new()
+    }
+}
+
+/// Writes the settings back; a failed write is not fatal, the run goes on
+/// with what is in memory.
+fn persist(settings: &Settings) {
+    if let Err(err) = settings.save() {
+        eprintln!("emu launcher: saving the settings failed: {err:#}");
+    }
+}
+
+impl LarpPage {
+    pub fn new() -> LarpPage {
+        LarpPage {
+            sub: SubTab::Launch,
+            runner: launch::Runner::new(),
+            launching: None,
+            log_view: Vec::new(),
+            autoscroll: true,
+            launch_error: None,
+            browse: None,
+            browse_target: BrowseTarget::GameDir,
+            ini: IniSession::new(),
+            tabs: TabState::default(),
+            setup: SetupState::default(),
+        }
+    }
+
+    /// Closing the window while larp is being built stops the build (its
+    /// whole process tree), so no cargo is left running behind it.
+    pub fn on_exit(&mut self) {
+        self.setup.cancel_run();
+    }
+
+    /// Whether the Setup tab is marked with an update.
+    pub fn update_available(&self) -> bool {
+        self.setup.badge().is_some()
+    }
+
+    /// Once a frame, whichever sub-tab shows: advances the launch (exit,
+    /// new log lines, the survival window) and the Setup state's background
+    /// work, and collects a finished dialog. Returns whether the settings
+    /// have to be saved.
+    pub fn tick(&mut self, ctx: &egui::Context, settings: &mut Settings) -> bool {
+        let mut save = false;
+        self.runner_poll(ctx);
+        self.launch_poll(ctx);
+        let larp_repo = settings.resolved_larp_repo();
+        save |= self.setup.tick(
+            ctx,
+            larp_repo,
+            settings,
+            larp_setup_tab::Clock::now(),
+            &crate::settings::larp_ini::running_larp_images,
+        );
+        save |= self.browse_poll(settings);
+        save
+    }
+
+    /// Advances the launch: notices an exit and takes the new log lines (it
+    /// keeps repaints going while running).
+    fn runner_poll(&mut self, ctx: &egui::Context) {
+        let running = self.runner.is_running();
+        self.log_view.extend(self.runner.take_new_lines());
+        if self.log_view.len() > 2000 {
+            let drop = self.log_view.len() - 2000;
+            self.log_view.drain(..drop);
+        }
+        if running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    /// Follows a close-on-launch launch through its survival window. It
+    /// ended inside the window: the window stays open, says why and shows
+    /// the log's last lines. Still running after it: the child is let go of
+    /// (never killed) and the window closes.
+    fn launch_poll(&mut self, ctx: &egui::Context) {
+        let Some(launched) = self.launching.as_mut() else {
+            return;
+        };
+        match launched.outcome(launch::SURVIVAL_WINDOW) {
+            launch::LaunchOutcome::Pending => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            launch::LaunchOutcome::Exited { message, .. } => {
+                self.log_view = launch::read_log_tail(launched.log(), 200);
+                self.launch_error = Some(message);
+                self.launching = None;
+            }
+            launch::LaunchOutcome::Survived => {
+                self.launching = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// Collects the dialog running on its own thread, when done. The result
+    /// goes to the field its Browse button asked for. Returns whether the
+    /// settings changed.
+    fn browse_poll(&mut self, settings: &mut Settings) -> bool {
+        let Some(rx) = &self.browse else {
+            return false;
+        };
+        let target = self.browse_target;
+        match rx.try_recv() {
+            Ok(Some(picked)) => {
+                match target {
+                    // A new folder drops an explicit exe from elsewhere; one
+                    // inside it stays.
+                    BrowseTarget::GameDir if picked.is_dir() => settings.set_game_dir(picked),
+                    // An explicit exe wins over the folder's own; the folder
+                    // stays (it is what Auto falls back to).
+                    BrowseTarget::GameExe if picked.is_file() => {
+                        settings.game_exe = Some(picked);
+                    }
+                    BrowseTarget::LarpExe if picked.is_file() => {
+                        settings.larp_exe = Some(picked);
+                    }
+                    _ => {}
+                }
+                self.browse = None;
+                true
+            }
+            Ok(None) => {
+                self.browse = None;
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.browse = None;
+                false
+            }
+        }
+    }
+
+    /// Spawns the folder or .exe dialog on a thread of its own (a fresh
+    /// thread has a fresh COM apartment; the event loop's thread has shown
+    /// itself unwilling).
+    fn start_browse(&mut self, target: BrowseTarget, settings: &Settings) {
+        if self.browse.is_some() {
+            return;
+        }
+        let folder = target == BrowseTarget::GameDir;
+        // The game exe dialog starts in the game folder, where it lives.
+        let start_dir = (target == BrowseTarget::GameExe)
+            .then(|| settings.game_dir.clone())
+            .flatten();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _handle = std::thread::Builder::new()
+            .name("emu-browse".into())
+            .spawn(move || {
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                let picked = if folder {
+                    dialog.pick_folder()
+                } else {
+                    dialog.add_filter("Game executable", &["exe"]).pick_file()
+                };
+                let _ = tx.send(picked);
+            });
+        self.browse_target = target;
+        self.browse = Some(rx);
+    }
+
+    /// Draws the page: the sub-tab bar, then the sub-tab's content (Launch
+    /// also pins its bottom panel). `adapters` are the detected GPUs and
+    /// `scanned` whether the scan is done. Returns whether the settings have
+    /// to be saved.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        adapters: &[AdapterInfo],
+        scanned: bool,
+    ) -> bool {
+        let mut save = false;
+        egui::Panel::top("larp-sub-tabs").show(ui, |ui| {
+            let update = self.update_available();
+            ui.horizontal(|ui| {
+                for sub in SubTab::ALL {
+                    let mut text = egui::RichText::new(sub.label(update));
+                    if sub == SubTab::Setup && update {
+                        text = text.color(style::accent(ui));
+                    }
+                    ui.selectable_value(&mut self.sub, sub, text);
+                }
+            });
+        });
+        match self.sub {
+            SubTab::Launch => {
+                let pre = launch::larp::preflight(settings, adapters);
+                egui::Panel::bottom("larp-launch-bar").show(ui, |ui| {
+                    save |= self.bottom_panel(ui, settings, &pre);
+                });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        save |= self.launch_content(ui, settings, adapters, scanned, &pre);
+                    });
+                });
+            }
+            SubTab::Setup => {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        save |= larp_setup_tab::setup_tab(
+                            ui,
+                            &mut self.setup,
+                            settings,
+                            crate::larp_update::unix_now(),
+                            false,
+                        );
+                    });
+                });
+            }
+            SubTab::Settings => {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let child_running = self.runner.is_running();
+                        save |= larp_settings_tab::game_settings_tab(
+                            ui,
+                            &mut self.tabs,
+                            settings,
+                            &mut self.ini,
+                            child_running,
+                            false,
+                        );
+                    });
+                });
+            }
+        }
+        save
+    }
+
+    /// What a click in the larp path rows asks for: a dialog, or forgetting
+    /// an explicit choice ("Auto"). Returns whether the settings changed.
+    fn path_action(&mut self, action: PathAction, settings: &mut Settings) -> bool {
+        match action {
+            PathAction::BrowseGameDir => self.start_browse(BrowseTarget::GameDir, settings),
+            PathAction::BrowseGameExe => self.start_browse(BrowseTarget::GameExe, settings),
+            PathAction::BrowseLarpExe => self.start_browse(BrowseTarget::LarpExe, settings),
+            PathAction::ClearGameExe => {
+                settings.game_exe = None;
+                return true;
+            }
+            PathAction::ClearLarpExe => {
+                settings.larp_exe = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The Launch sub-tab's scrolling content: the Game, Graphics, Memory,
+    /// Checks and Log groups.
+    fn launch_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        adapters: &[AdapterInfo],
+        scanned: bool,
+        pre: &Preflight,
+    ) -> bool {
+        let mut save = false;
+        let issues = settings.validate(adapters);
+        // `None` while the GPUs are still being detected.
+        let nvidia = scanned.then(|| settings::has_nvidia_adapter(adapters));
+        // The card the launch uses: nothing vendor-specific while scanning.
+        let card = if scanned {
+            settings::active_adapter(settings, adapters)
+        } else {
+            None
+        };
+        let vendor = card.map(|card| settings::GpuVendor::from_vendor_id(card.vendor_id));
+        let child_running = self.runner.is_running();
+
+        style::group(ui, |ui| {
+            ui.label(egui::RichText::new("Game").strong());
+            if let Some(action) = larp_ui::path_rows(ui, settings, false) {
+                save |= self.path_action(action, settings);
+            }
+            game_status(ui, settings, &issues);
+        });
+
+        style::group(ui, |ui| {
+            ui.label(egui::RichText::new(larp_ui::graphics_heading(card)).strong());
+            save |= larp_ui::graphics_options(
+                ui,
+                settings,
+                &mut self.ini,
+                child_running,
+                vendor,
+                nvidia,
+                larp_ui::Part::Graphics,
+            );
+        });
+
+        style::group(ui, |ui| {
+            ui.label(egui::RichText::new("Memory").strong());
+            save |= larp_ui::graphics_options(
+                ui,
+                settings,
+                &mut self.ini,
+                child_running,
+                vendor,
+                nvidia,
+                larp_ui::Part::Memory,
+            );
+        });
+
+        style::group(ui, |ui| {
+            ui.label(egui::RichText::new("Checks").strong());
+            for (holds, text) in &pre.lines {
+                let tone = if *holds { Tone::Muted } else { Tone::Bad };
+                check_line(ui, *holds, text, tone);
+            }
+        });
+
+        egui::CollapsingHeader::new("Log")
+            .id_salt("larp-log")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.checkbox(&mut self.autoscroll, "autoscroll");
+                egui::ScrollArea::vertical()
+                    .id_salt("larp-log-lines")
+                    .max_height(220.0)
+                    .stick_to_bottom(self.autoscroll)
+                    .show(ui, |ui| {
+                        let skip = self.log_view.len().saturating_sub(200);
+                        for line in &self.log_view[skip..] {
+                            let lower = line.to_lowercase();
+                            let tone = if lower.contains("error") || lower.contains("failed") {
+                                Tone::Warn
+                            } else {
+                                Tone::Normal
+                            };
+                            let color = tone.color(ui);
+                            ui.label(
+                                egui::RichText::new(line)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(color),
+                            );
+                        }
+                        if self.log_view.is_empty() {
+                            ui.label("Nothing launched yet.");
+                        }
+                    });
+            });
+        save
+    }
+
+    /// The pinned bottom panel: the status line, the close-on-launch
+    /// checkbox, LAUNCH (and Stop), the launch error, the update line and the
+    /// build note. Returns whether the settings changed.
+    fn bottom_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        pre: &Preflight,
+    ) -> bool {
+        let mut save = false;
+        let building = self.setup.building();
+        let blocked = larp_setup_tab::launch_blocked_note(building);
+        let running = self.runner.is_running();
+        let starting = self
+            .launching
+            .as_ref()
+            .map(|launched| launched.began().elapsed().as_secs());
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(status_text(
+                starting,
+                running,
+                self.runner.began().map(|began| began.elapsed().as_secs()),
+                self.runner.exited(),
+            ))
+            .color(style::muted(ui)),
+        );
+        if let Some(line) = larp_setup_tab::play_update_line(self.setup.status.as_ref()) {
+            let color = style::accent(ui);
+            ui.label(egui::RichText::new(line).small().color(color));
+        }
+        if let Some(note) = blocked {
+            let color = style::warn(ui);
+            ui.label(egui::RichText::new(note).small().color(color));
+        }
+        if ui
+            .checkbox(
+                &mut settings.close_on_launch,
+                "Close launcher on launch (frees its video memory for the game)",
+            )
+            .changed()
+        {
+            save = true;
+        }
+        ui.horizontal(|ui| {
+            let enabled = pre.ok && !running && self.launching.is_none() && blocked.is_none();
+            let width = if running {
+                ui.available_width() - 70.0
+            } else {
+                ui.available_width()
+            };
+            let button = egui::Button::new(egui::RichText::new("LAUNCH").strong().size(16.0))
+                .min_size(egui::vec2(width, 34.0));
+            if ui.add_enabled(enabled, button).clicked() {
+                self.launch_error = None;
+                // What is launched is what the next start reopens with
+                // (close-on-launch ends this window once it is up).
+                persist(settings);
+                match launch::larp::spec(settings) {
+                    Ok(spec) => {
+                        if settings.close_on_launch {
+                            // The window stays until the launch has
+                            // survived a few seconds ([`Self::launch_poll`]);
+                            // a quick failure is shown, not lost.
+                            match launch::spawn_logged(&spec, &settings::logs_dir("larp")) {
+                                Ok(launched) => {
+                                    self.log_view.clear();
+                                    self.launching = Some(launched);
+                                }
+                                Err(err) => self.launch_error = Some(format!("{err:#}")),
+                            }
+                        } else if let Err(err) =
+                            self.runner.start_in(&spec, &settings::logs_dir("larp"))
+                        {
+                            self.launch_error = Some(format!("{err:#}"));
+                        }
+                    }
+                    Err(err) => self.launch_error = Some(format!("{err:#}")),
+                }
+            }
+            if running && ui.button("Stop").clicked() {
+                self.runner.stop();
+            }
+        });
+        if let Some(err) = &self.launch_error {
+            let color = style::error(ui);
+            ui.label(egui::RichText::new(err).small().color(color));
+        }
+        ui.add_space(4.0);
+        save
+    }
+}
+
+/// The status line over LAUNCH: not running, starting (with the survival
+/// window), running, or how the last run ended. `starting` is the seconds
+/// since a close-on-launch launch began, `began` the seconds since an
+/// attached run began, `exited` its (code, seconds).
+pub fn status_text(
+    starting: Option<u64>,
+    running: bool,
+    began: Option<u64>,
+    exited: Option<(i32, u64)>,
+) -> String {
+    if let Some(secs) = starting {
+        return format!(
+            "Starting… {secs}s — this window closes once it has run for {}s",
+            launch::SURVIVAL_WINDOW.as_secs()
+        );
+    }
+    match (running, exited) {
+        (true, _) => {
+            let secs = began.unwrap_or(0);
+            format!(
+                "Running for {}:{:02} — changes apply to the next launch",
+                secs / 60,
+                secs % 60
+            )
+        }
+        (false, Some((code, secs))) => format!("Exited with code {code} after {secs}s"),
+        (false, None) => "Not running".to_string(),
+    }
+}
+
+/// A check line: OK or NO (plain words that render in egui's default fonts),
+/// then the text.
+fn check_line(ui: &mut egui::Ui, holds: bool, text: &str, tone: Tone) {
+    ui.horizontal_wrapped(|ui| {
+        // Words, not check marks: egui's default fonts have no glyph for them.
+        let (symbol, symbol_tone) = if holds {
+            ("OK", Tone::Good)
+        } else {
+            ("NO", Tone::Bad)
+        };
+        let symbol_color = symbol_tone.color(ui);
+        let color = tone.color(ui);
+        ui.label(
+            egui::RichText::new(symbol)
+                .monospace()
+                .small()
+                .color(symbol_color),
+        );
+        ui.label(egui::RichText::new(text).small().color(color));
+    });
+}
+
+/// The Game group's status line under the path rows, and its validation
+/// issues.
+fn game_status(ui: &mut egui::Ui, settings: &Settings, issues: &[Issue]) {
+    let found = settings.resolved_game_exe();
+    match &found {
+        Some(exe)
+            if exe
+                .file_name()
+                .is_some_and(|n| n == "game_scarlett_master.exe") =>
+        {
+            check_line(ui, true, "Found game_scarlett_master.exe", Tone::Good);
+        }
+        Some(exe) => {
+            let name = exe
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            check_line(ui, true, &format!("Using {name}"), Tone::Good);
+        }
+        None if settings.game_dir.is_some() => {
+            check_line(ui, false, "No game executable found in folder", Tone::Bad);
+        }
+        None => {
+            let color = style::muted(ui);
+            ui.label(
+                egui::RichText::new(
+                    "Pick the folder the game lives in — its executable is found for you.",
+                )
+                .small()
+                .color(color),
+            );
+        }
+    }
+    for issue in issues.iter().filter(|issue| issue.field == "game_dir") {
+        let tone = match issue.severity {
+            Severity::Block => Tone::Bad,
+            Severity::Warn => Tone::Warn,
+        };
+        let color = tone.color(ui);
+        let tag = match issue.severity {
+            Severity::Block => "BLOCK",
+            Severity::Warn => "WARN",
+        };
+        ui.label(
+            egui::RichText::new(format!("{tag} {}", issue.message))
+                .small()
+                .color(color),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::larp_update::{RepoState, UpdateStatus};
+    use std::time::SystemTime;
+
+    /// Every text a headless pass of the page draws, one per line.
+    fn drawn(page: &mut LarpPage, settings: &mut Settings, adapters: &[AdapterInfo]) -> String {
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_string()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| collect(shape, out))
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut output = egui::FullOutput::default();
+        // Three passes: egui lays panels and new areas out before painting.
+        for _ in 0..3 {
+            output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                page.show(ui, settings, adapters, true);
+            });
+            output.textures_delta.clear();
+        }
+        let mut lines = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut lines);
+        }
+        lines.join("\n")
+    }
+
+    fn card(name: &str, vendor_id: u32) -> AdapterInfo {
+        AdapterInfo {
+            name: name.into(),
+            vendor_id,
+            device_id: 1,
+            dedicated_vram_bytes: 16 << 30,
+            luid: 1,
+            is_hardware: true,
+            sm66: true,
+            mesh_shaders: true,
+            note: String::new(),
+        }
+    }
+
+    /// A temp tree with a fake game and a fake larp.exe, as the settings
+    /// the page draws (so no real file of the machine is looked at).
+    fn fixture() -> (tempfile::TempDir, Settings) {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(dir.path().join("larp.exe"), b"MZ").expect("a larp");
+        std::fs::write(dir.path().join("game_scarlett_master.exe"), b"MZ").expect("a game");
+        let settings = Settings {
+            larp_exe: Some(dir.path().join("larp.exe")),
+            game_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        (dir, settings)
+    }
+
+    fn update_status() -> UpdateStatus {
+        UpdateStatus {
+            checked_at: SystemTime::now(),
+            behind: 34,
+            ahead: 0,
+            commits: Vec::new(),
+            new_tags: vec!["v1.1.0-amd".into()],
+            error: None,
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn the_sub_tabs_are_launch_setup_settings_and_setup_carries_the_badge() {
+        assert_eq!(SubTab::default(), SubTab::Launch, "it opens on Launch");
+        let labels: Vec<&str> = SubTab::ALL.iter().map(|s| s.label(false)).collect();
+        assert_eq!(labels, ["Launch", "Setup", "Settings"]);
+        assert_eq!(SubTab::Setup.label(true), "Setup (update)");
+        assert_eq!(SubTab::Launch.label(true), "Launch");
+        assert_eq!(SubTab::Settings.label(true), "Settings");
+        let (_dir, mut settings) = fixture();
+        let mut page = LarpPage::new();
+        let adapters = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        let text = drawn(&mut page, &mut settings, &adapters);
+        for label in ["Launch", "Setup", "Settings"] {
+            assert!(text.lines().any(|l| l == label), "{label}: {text}");
+        }
+        assert!(!text.contains("Setup (update)"), "{text}");
+        // An update waiting marks the Setup tab.
+        page.setup.status = Some(update_status());
+        assert!(page.update_available());
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.lines().any(|l| l == "Setup (update)"), "{text}");
+    }
+
+    #[test]
+    fn the_launch_tab_has_its_groups_and_a_pinned_launch_bar() {
+        let (_dir, mut settings) = fixture();
+        let mut page = LarpPage::new();
+        let adapters = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        let text = drawn(&mut page, &mut settings, &adapters);
+        // The scrolling groups.
+        for heading in [
+            "Game",
+            "Graphics — AMD Radeon RX 9070 XT",
+            "Memory",
+            "Checks",
+            "Log",
+        ] {
+            assert!(text.lines().any(|l| l == heading), "{heading}: {text}");
+        }
+        assert!(
+            text.contains("Profile") && text.contains("Textures"),
+            "{text}"
+        );
+        assert!(text.contains("Quiet logs"), "{text}");
+        assert!(text.contains("Found game_scarlett_master.exe"), "{text}");
+        assert!(text.lines().any(|l| l == "OK"), "{text}");
+        // The pinned bar.
+        assert!(text.lines().any(|l| l == "LAUNCH"), "{text}");
+        assert!(text.contains("Not running"), "{text}");
+        assert!(
+            text.contains("Close launcher on launch (frees its video memory for the game)"),
+            "{text}"
+        );
+        assert!(!text.contains("Stop"), "{text}");
+        // The other sub-tabs' content is not drawn.
+        assert!(
+            !text.contains("Reset to defaults") && !text.contains("Updates"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_bar_shows_the_update_line_and_the_build_block_note() {
+        let (_dir, mut settings) = fixture();
+        let mut page = LarpPage::new();
+        page.setup.status = Some(update_status());
+        let text = drawn(&mut page, &mut settings, &[]);
+        assert!(
+            text.contains("larp update available (v1.1.0-amd) — see Setup"),
+            "{text}"
+        );
+        assert!(!text.contains("larp is being built"), "{text}");
+        page.setup.run_state = Some(crate::larp_update::RunState::Running {
+            step: 1,
+            total: 2,
+            label: "Build larp".into(),
+        });
+        let text = drawn(&mut page, &mut settings, &[]);
+        assert!(
+            text.contains("larp is being built — wait for the Setup tab to finish"),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|l| l == "LAUNCH"),
+            "the button stays, disabled: {text}"
+        );
+    }
+
+    #[test]
+    fn the_status_line_follows_the_launch() {
+        assert_eq!(status_text(None, false, None, None), "Not running");
+        assert_eq!(
+            status_text(Some(3), false, None, None),
+            "Starting… 3s — this window closes once it has run for 10s"
+        );
+        assert_eq!(
+            status_text(None, true, Some(125), None),
+            "Running for 2:05 — changes apply to the next launch"
+        );
+        assert_eq!(
+            status_text(None, false, None, Some((3, 7))),
+            "Exited with code 3 after 7s"
+        );
+        // Starting wins over everything else.
+        assert!(status_text(Some(0), true, Some(9), Some((1, 1))).starts_with("Starting"));
+    }
+
+    #[test]
+    fn the_setup_and_settings_sub_tabs_draw_their_own_content() {
+        let (_dir, mut settings) = fixture();
+        let mut page = LarpPage::new();
+        let adapters = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        page.sub = SubTab::Setup;
+        page.setup.repo = Some(PathBuf::from(r"D:\larp"));
+        page.setup.repo_state = Some(RepoState {
+            branch: Some("amd-test".into()),
+            head: "88f6950".into(),
+            head_subject: "AMD: fix".into(),
+            head_tag: Some("v1.0.11-amd".into()),
+            upstream: Some("origin/amd-test".into()),
+            dirty: false,
+            changes: Vec::new(),
+            exe_built: None,
+        });
+        page.setup.status = Some(update_status());
+        let text = drawn(&mut page, &mut settings, &adapters);
+        for heading in ["larp", "Updates", "Build"] {
+            assert!(text.lines().any(|l| l == heading), "{heading}: {text}");
+        }
+        assert!(text.contains("Update available: 34 new commits"), "{text}");
+        assert!(!text.lines().any(|l| l == "LAUNCH"), "{text}");
+        page.sub = SubTab::Settings;
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.contains("Reset to defaults"), "{text}");
+        assert!(text.contains("Filter settings…"), "{text}");
+        assert!(!text.lines().any(|l| l == "LAUNCH"), "{text}");
+    }
+}

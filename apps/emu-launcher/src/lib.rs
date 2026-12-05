@@ -1,0 +1,12 @@
+//! emu launcher: the emulator tabs, GPU detection, the settings and the base
+//! folder, the launch pipeline, and larp's pages (launch, setup and updates,
+//! settings.ini).
+
+pub mod emulators;
+pub mod gpu;
+pub mod larp_page;
+pub mod larp_setup_tab;
+pub mod larp_update;
+pub mod launch;
+pub mod settings;
+pub mod style;
