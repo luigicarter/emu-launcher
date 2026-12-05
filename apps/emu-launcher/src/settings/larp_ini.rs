@@ -376,6 +376,42 @@ pub fn larp_data_dir_from(
     }
 }
 
+/// larp's data folder for a launch of `exe`: `LARP_DATA_DIR` when set and
+/// not empty (the launcher's own environment wins); else `<root>\data` when
+/// `exe` is the `bin\larp.exe` of a package install; else
+/// `%LOCALAPPDATA%\larp\data`.
+pub fn larp_data_dir_for(
+    exe: Option<&Path>,
+    data_dir: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = data_dir.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(root) = exe.and_then(crate::larp_release::package_root) {
+        return Some(root.join("data"));
+    }
+    larp_data_dir_from(None, local_app_data)
+}
+
+/// [`larp_data_dir_for`] with the real environment and the larp.exe the
+/// settings resolve to. (The unit tests see no environment.)
+pub fn larp_data_dir_for_settings(settings: &Settings) -> Option<PathBuf> {
+    let (data_dir, local) = if cfg!(test) {
+        (None, None)
+    } else {
+        (
+            std::env::var_os("LARP_DATA_DIR"),
+            std::env::var_os("LOCALAPPDATA"),
+        )
+    };
+    larp_data_dir_for(
+        settings.resolved_larp_exe().as_deref(),
+        data_dir.as_deref(),
+        local.as_deref(),
+    )
+}
+
 /// The title id in a `MicrosoftGame.Config`: the text of `<TitleId>`, read as
 /// hexadecimal and written as eight hex digits (as larp names the folder).
 pub fn title_id_from_config(text: &str) -> Option<String> {
@@ -567,8 +603,12 @@ pub const POLL_EVERY: Duration = Duration::from_secs(1);
 /// one backup per session.
 #[derive(Debug, Default)]
 pub struct IniSession {
-    /// Where to look for the file instead of larp's own data folder (tests).
+    /// Where larp's data folder is: set by the caller ([`Self::with_data_dir`])
+    /// or, otherwise, followed from the settings at each tick (a package
+    /// install has it in its own folder).
     data_dir: Option<PathBuf>,
+    /// `data_dir` was given and is not followed.
+    fixed_dir: bool,
     path: Option<PathBuf>,
     ini: Option<LarpIni>,
     stamp: Option<(SystemTime, u64)>,
@@ -589,6 +629,7 @@ impl IniSession {
     pub fn with_data_dir(data_dir: PathBuf) -> IniSession {
         IniSession {
             data_dir: Some(data_dir),
+            fixed_dir: true,
             ..IniSession::default()
         }
     }
@@ -617,9 +658,10 @@ impl IniSession {
     /// whether the model changed.
     fn refresh(&mut self, game_exe: Option<&Path>) -> bool {
         if self.path.is_none() {
-            self.path = game_exe.and_then(|exe| match &self.data_dir {
-                Some(dir) => larp_settings_path_in(exe, dir),
-                None => larp_settings_path(exe),
+            self.path = game_exe.and_then(|exe| {
+                self.data_dir
+                    .as_ref()
+                    .and_then(|dir| larp_settings_path_in(exe, dir))
             });
         }
         let Some(path) = self.path.clone() else {
@@ -663,6 +705,18 @@ impl IniSession {
             return false;
         }
         self.checked = Some(now);
+        if !self.fixed_dir {
+            // larp's data folder follows the larp.exe in use: a new install
+            // or a changed larp.exe means another settings file.
+            let wanted = larp_data_dir_for_settings(settings);
+            if wanted != self.data_dir {
+                self.data_dir = wanted;
+                self.path = None;
+                self.ini = None;
+                self.stamp = None;
+                self.backed_up = false;
+            }
+        }
         let game_exe = settings.resolved_game_exe();
         self.refresh(game_exe.as_deref());
         let larp_exe = settings.resolved_larp_exe();
@@ -1520,5 +1574,134 @@ pub(crate) mod tests {
         assert_eq!(ini.sections().len(), 2);
         assert_eq!(ini.to_text(), text);
         assert!(ini.options().iter().all(|o| o.values.len() >= 2));
+    }
+
+    // -- the data folder of a package install ------------------------------
+
+    /// A package install (BUILD.txt beside `bin\larp.exe`) with a settings
+    /// file in its own data folder, and a game folder with its config.
+    fn package_world() -> (tempfile::TempDir, Settings, PathBuf) {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().join("larp");
+        std::fs::create_dir_all(root.join("bin")).expect("bin");
+        std::fs::write(root.join("bin").join("larp.exe"), b"MZ").expect("exe");
+        std::fs::write(
+            root.join("BUILD.txt"),
+            "larp v1.1.2 [NVIDIA] - x
+",
+        )
+        .expect("build");
+        let title = root.join("data").join("7952987A");
+        std::fs::create_dir_all(&title).expect("title");
+        std::fs::write(
+            title.join("settings.ini"),
+            fixture(
+                "
+",
+            ),
+        )
+        .expect("ini");
+        let game = dir.path().join("Game");
+        std::fs::create_dir_all(&game).expect("game");
+        std::fs::write(game.join("game_scarlett_master.exe"), b"MZ").expect("exe");
+        std::fs::write(
+            game.join("MicrosoftGame.Config"),
+            "<Game><TitleId>7952987A</TitleId></Game>",
+        )
+        .expect("config");
+        let settings = Settings {
+            larp_home: Some(root.clone()),
+            game_dir: Some(game),
+            ..Default::default()
+        };
+        (dir, settings, root)
+    }
+
+    #[test]
+    fn the_data_dir_is_the_packages_own_unless_the_environment_sets_it() {
+        use std::ffi::OsStr;
+        let (_dir, settings, root) = package_world();
+        let exe = root.join("bin").join("larp.exe");
+        let local = OsStr::new(r"C:\Users\x\AppData\Local");
+        // A package install: its data folder.
+        assert_eq!(
+            larp_data_dir_for(Some(&exe), None, Some(local)),
+            Some(root.join("data"))
+        );
+        // The launcher's own LARP_DATA_DIR still wins; blank is no choice.
+        assert_eq!(
+            larp_data_dir_for(Some(&exe), Some(OsStr::new(r"D:\mine")), Some(local)),
+            Some(PathBuf::from(r"D:\mine"))
+        );
+        assert_eq!(
+            larp_data_dir_for(Some(&exe), Some(OsStr::new("")), Some(local)),
+            Some(root.join("data"))
+        );
+        // Not a package (no BUILD.txt, or not in a bin folder): larp's default.
+        let source = root.join("target").join("release").join("larp.exe");
+        let default = PathBuf::from(r"C:\Users\x\AppData\Local")
+            .join("larp")
+            .join("data");
+        assert_eq!(
+            larp_data_dir_for(Some(&source), None, Some(local)),
+            Some(default.clone())
+        );
+        assert_eq!(larp_data_dir_for(None, None, Some(local)), Some(default));
+        assert_eq!(larp_data_dir_for(None, None, None), None);
+        std::fs::remove_file(root.join("BUILD.txt")).expect("removed");
+        assert_eq!(
+            larp_data_dir_for(Some(&exe), None, None),
+            None,
+            r"a bin\larp.exe without BUILD.txt or the marker is no package"
+        );
+        // The marker alone makes a package too.
+        std::fs::write(root.join(crate::larp_release::MARKER_NAME), "").expect("marker");
+        assert_eq!(
+            larp_data_dir_for(Some(&exe), None, None),
+            Some(root.join("data"))
+        );
+        // From the settings (tests see no environment).
+        assert_eq!(
+            larp_data_dir_for_settings(&settings),
+            Some(root.join("data"))
+        );
+    }
+
+    #[test]
+    fn a_session_follows_the_larp_exe_to_its_data_folder() {
+        let (_dir, mut settings, root) = package_world();
+        let mut session = IniSession::new();
+        let none = || Vec::new();
+        let t0 = Instant::now();
+        session.tick(t0, &mut settings, false, &none);
+        assert!(
+            session.ini().is_some(),
+            "found in the package's data folder"
+        );
+        assert_eq!(
+            session.path(),
+            Some(
+                root.join("data")
+                    .join("7952987A")
+                    .join("settings.ini")
+                    .as_path()
+            )
+        );
+        // Another larp.exe (a source build, whose data is elsewhere): the
+        // session lets go of the package's file.
+        let other = root
+            .join("source")
+            .join("target")
+            .join("release")
+            .join("larp.exe");
+        std::fs::create_dir_all(other.parent().expect("a dir")).expect("dirs");
+        std::fs::write(&other, b"MZ").expect("exe");
+        settings.larp_exe = Some(other);
+        session.tick(t0 + Duration::from_secs(2), &mut settings, false, &none);
+        assert!(session.ini().is_none());
+        // Back to the package: found again.
+        settings.larp_exe = None;
+        session.tick(t0 + Duration::from_secs(4), &mut settings, false, &none);
+        assert!(session.ini().is_some());
     }
 }

@@ -117,8 +117,22 @@ impl LarpPage {
     }
 
     /// Whether the Setup tab is marked with an update.
-    pub fn update_available(&self) -> bool {
-        self.setup.badge().is_some()
+    pub fn update_available(&self, settings: &Settings) -> bool {
+        self.setup.badge(settings).is_some()
+    }
+
+    /// Tells the Setup state which GPU the launch would use (the automatic
+    /// build choice follows it) and whether the scan is done.
+    fn note_gpu(&mut self, settings: &Settings, adapters: &[AdapterInfo], scanned: bool) {
+        let card = if scanned {
+            settings::active_adapter(settings, adapters)
+        } else {
+            None
+        };
+        let install = &mut self.setup.install;
+        install.scanned = scanned;
+        install.vendor = card.map(|card| settings::GpuVendor::from_vendor_id(card.vendor_id));
+        install.gpu_name = card.map(|card| card.name.clone());
     }
 
     /// Once a frame, whichever sub-tab shows: advances the launch (exit,
@@ -261,8 +275,9 @@ impl LarpPage {
         scanned: bool,
     ) -> bool {
         let mut save = false;
+        self.note_gpu(settings, adapters, scanned);
         egui::Panel::top("larp-sub-tabs").show(ui, |ui| {
-            let update = self.update_available();
+            let update = self.update_available(settings);
             ui.horizontal(|ui| {
                 for sub in SubTab::ALL {
                     let mut text = egui::RichText::new(sub.label(update));
@@ -462,7 +477,7 @@ impl LarpPage {
             ))
             .color(style::muted(ui)),
         );
-        if let Some(line) = larp_setup_tab::play_update_line(self.setup.status.as_ref()) {
+        if let Some(line) = self.setup.play_line(settings) {
             let color = style::accent(ui);
             ui.label(egui::RichText::new(line).small().color(color));
         }
@@ -722,9 +737,61 @@ mod tests {
         assert!(!text.contains("Setup (update)"), "{text}");
         // An update waiting marks the Setup tab.
         page.setup.status = Some(update_status());
-        assert!(page.update_available());
+        assert!(page.update_available(&settings));
         let text = drawn(&mut page, &mut settings, &adapters);
         assert!(text.lines().any(|l| l == "Setup (update)"), "{text}");
+    }
+
+    #[test]
+    fn a_release_update_marks_the_setup_tab_and_wins_over_the_clone() {
+        use crate::larp_release::{Flavor, Installed, ReleaseInfo};
+        let (_dir, mut settings) = fixture();
+        let mut page = LarpPage::new();
+        let adapters = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        page.setup.status = Some(update_status());
+        page.setup.install.installed = Some(Installed {
+            tag: "v1.0.11-amd".into(),
+            build: Flavor::Amd,
+            asset: String::new(),
+            sha256: String::new(),
+            installed_at: 0,
+        });
+        page.setup.install.latest = Some(ReleaseInfo {
+            tag: "v1.1.2-amd".into(),
+            name: String::new(),
+            flavor: Flavor::Amd,
+            prerelease: false,
+            published_at: "2026-12-05T00:00:00Z".into(),
+            html_url: String::new(),
+            asset_name: String::new(),
+            size: 1,
+            url: String::new(),
+            sha256: String::new(),
+        });
+        let text = drawn(&mut page, &mut settings, &adapters);
+        // The GPU the page saw made the automatic build the AMD one.
+        assert_eq!(page.setup.install.vendor, Some(settings::GpuVendor::Amd));
+        assert_eq!(page.setup.badge(&settings).as_deref(), Some("v1.1.2-amd"));
+        assert!(
+            text.contains("larp update available (v1.1.2-amd) — see Setup"),
+            "{text}"
+        );
+        assert!(text.lines().any(|l| l == "Setup (update)"), "{text}");
+    }
+
+    #[test]
+    fn the_setup_tab_leads_with_larp_for_this_pc_and_folds_the_clone_flow_away() {
+        let (_dir, mut settings) = fixture();
+        let mut page = LarpPage::new();
+        let adapters = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        page.sub = SubTab::Setup;
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.lines().any(|l| l == "larp for this PC"), "{text}");
+        assert!(text.contains("GPU: AMD Radeon RX 9070 XT"), "{text}");
+        assert!(text.contains("Build from source (advanced)"), "{text}");
+        // Collapsed: the clone cards are not drawn.
+        assert!(!text.lines().any(|l| l == "Updates"), "{text}");
+        assert!(!text.lines().any(|l| l == "Build"), "{text}");
     }
 
     #[test]
@@ -829,6 +896,7 @@ mod tests {
             exe_built: None,
         });
         page.setup.status = Some(update_status());
+        page.setup.advanced_open = true;
         let text = drawn(&mut page, &mut settings, &adapters);
         for heading in ["larp", "Updates", "Build"] {
             assert!(text.lines().any(|l| l == heading), "{heading}: {text}");

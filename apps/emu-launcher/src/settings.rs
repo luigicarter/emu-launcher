@@ -514,6 +514,47 @@ pub enum Severity {
     Block,
 }
 
+/// Which build of larp to install from its releases: the AMD one (made for
+/// AMD Radeon cards) or the standard one (NVIDIA, Intel and everything else).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LarpBuild {
+    /// The AMD build on an AMD card, else the standard one.
+    #[default]
+    Auto,
+    Amd,
+    Standard,
+}
+
+impl LarpBuild {
+    pub const ALL: [LarpBuild; 3] = [LarpBuild::Auto, LarpBuild::Amd, LarpBuild::Standard];
+
+    /// The choice's label (`Auto` says what it resolves to elsewhere).
+    pub fn label(self) -> &'static str {
+        match self {
+            LarpBuild::Auto => "Automatic",
+            LarpBuild::Amd => "AMD",
+            LarpBuild::Standard => "Standard (NVIDIA, Intel and others)",
+        }
+    }
+
+    /// The build this choice means for a GPU of `vendor` (`None`: not known
+    /// yet, which is the standard build).
+    pub fn resolve(self, vendor: Option<GpuVendor>) -> crate::larp_release::Flavor {
+        use crate::larp_release::Flavor;
+        match self {
+            LarpBuild::Amd => Flavor::Amd,
+            LarpBuild::Standard => Flavor::Standard,
+            LarpBuild::Auto => {
+                if vendor == Some(GpuVendor::Amd) {
+                    Flavor::Amd
+                } else {
+                    Flavor::Standard
+                }
+            }
+        }
+    }
+}
+
 /// The launcher's settings. All fields default, so a file from an older
 /// or newer launcher loads (keys that are no longer there are ignored).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -542,6 +583,11 @@ pub struct Settings {
     /// larp's git clone, for updating it. `None`: found from larp.exe (its
     /// repo root), else larp's home when that is a clone.
     pub larp_repo: Option<PathBuf>,
+    /// Which release build of larp to install.
+    pub larp_build: LarpBuild,
+    /// Where larp is installed. `None`: `<Documents>\emu-launcher\larp`
+    /// ([`larp_home`]).
+    pub larp_home: Option<PathBuf>,
     /// When the last update check ran (unix seconds).
     pub larp_last_check: Option<u64>,
     /// Look for larp updates by itself (every six hours).
@@ -565,6 +611,8 @@ impl Default for Settings {
             close_on_launch: true,
             larp_exe: None,
             larp_repo: None,
+            larp_build: LarpBuild::default(),
+            larp_home: None,
             larp_last_check: None,
             larp_auto_check: true,
             larp: LarpOptions::default(),
@@ -731,7 +779,12 @@ impl Settings {
     /// The `larp.exe` a larp launch runs: the chosen file when it exists,
     /// else the one in larp's home ([`larp_home`], [`larp_exe_in_home`]).
     pub fn resolved_larp_exe(&self) -> Option<PathBuf> {
-        self.resolved_larp_exe_in(&larp_home())
+        self.resolved_larp_exe_in(&self.larp_home_dir())
+    }
+
+    /// larp's home: the chosen install folder, else [`larp_home`].
+    pub fn larp_home_dir(&self) -> PathBuf {
+        self.larp_home.clone().unwrap_or_else(larp_home)
     }
 
     /// [`Self::resolved_larp_exe`] with larp's home given.
@@ -749,7 +802,7 @@ impl Settings {
     /// larp.exe, else larp's home when that is one
     /// ([`crate::larp_update::locate_repo`]).
     pub fn resolved_larp_repo(&self) -> Option<PathBuf> {
-        self.resolved_larp_repo_in(&larp_home())
+        self.resolved_larp_repo_in(&self.larp_home_dir())
     }
 
     /// [`Self::resolved_larp_repo`] with larp's home given.
@@ -1007,6 +1060,8 @@ mod tests {
             close_on_launch: false,
             larp_exe: Some(PathBuf::from(r"D:\tools\larp\larp.exe")),
             larp_repo: Some(PathBuf::from(r"D:\src\larp")),
+            larp_build: LarpBuild::Amd,
+            larp_home: Some(PathBuf::from(r"D:\Tools\larp")),
             larp_last_check: Some(1_800_000_000),
             larp_auto_check: false,
             larp: LarpOptions {

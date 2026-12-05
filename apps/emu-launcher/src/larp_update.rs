@@ -864,6 +864,11 @@ pub fn update_log_name() -> String {
     )
 }
 
+/// `setup-YYYYMMDD-HHMMSS.log`, local time (the log of `--setup-larp`).
+pub fn setup_log_name() -> String {
+    update_log_name().replacen("update-", "setup-", 1)
+}
+
 /// The runtime files of `repo`'s build that exist now.
 fn runtime_present(repo: &Path) -> Vec<&'static str> {
     let release = repo.join("target").join("release");
@@ -1978,6 +1983,19 @@ mod tests {
         );
         // The tail keeps the latest lines.
         assert_eq!(run.tail().last().map(String::as_str), Some("== done"));
+    }
+
+    #[test]
+    fn the_setup_log_is_named_like_the_update_log() {
+        let name = setup_log_name();
+        assert!(
+            name.starts_with("setup-") && name.ends_with(".log"),
+            "{name}"
+        );
+        assert_eq!(
+            name.trim_start_matches("setup-").len(),
+            update_log_name().trim_start_matches("update-").len()
+        );
     }
 
     #[test]

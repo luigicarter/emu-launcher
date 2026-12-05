@@ -6,11 +6,45 @@ use eframe::egui;
 
 use emu_launcher::emulators::{self, Emulator};
 use emu_launcher::gpu::{ScanState, ScanWatcher};
+use emu_launcher::larp_install;
 use emu_launcher::larp_page::LarpPage;
+use emu_launcher::larp_update;
 use emu_launcher::settings::{self, Settings};
 use emu_launcher::style;
 
+/// `emu-launcher --setup-larp`: installs, updates or switches larp for this
+/// PC with the saved settings, without a window, and exits with 0 (done or up
+/// to date) or 1 (failed). Its steps go to stdout and to
+/// `logs\larp\setup-<time>.log`.
+fn setup_larp() -> i32 {
+    let settings = settings::load();
+    let adapters = emu_launcher::gpu::scan();
+    let vendor = settings::active_adapter(&settings, &adapters)
+        .map(|card| settings::GpuVendor::from_vendor_id(card.vendor_id));
+    let env = larp_install::HeadlessEnv {
+        downloads: settings::base_dir().join("downloads"),
+        log_path: settings::logs_dir("larp").join(larp_update::setup_log_name()),
+        data_source: larp_install::earlier_data_dir(),
+    };
+    let code = larp_install::run_headless(
+        &settings,
+        vendor,
+        &env,
+        None,
+        &settings::larp_ini::running_larp_images,
+    );
+    match std::fs::read_to_string(&env.log_path) {
+        Ok(log) => print!("{log}"),
+        Err(_) => println!("emu launcher: no log was written"),
+    }
+    println!("log: {}", env.log_path.display());
+    code
+}
+
 fn main() -> Result<(), eframe::Error> {
+    if std::env::args().skip(1).any(|arg| arg == "--setup-larp") {
+        std::process::exit(setup_larp());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("emu launcher")

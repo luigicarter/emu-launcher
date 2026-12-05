@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::larp_install::{self, InstallState};
 use crate::larp_update::{
     self as update, AUTO_CHECK_INTERVAL, Plan, RepoState, RunState, ToolReport, UpdateRun,
     UpdateStatus, Verification,
@@ -181,6 +182,13 @@ pub struct SetupState {
     status_from_check: bool,
     auto_tried: bool,
     last_probe: Option<Instant>,
+    /// larp for this PC: the release check and the one-click install.
+    pub install: InstallState,
+    /// The automatic release check was decided this session.
+    install_auto_tried: bool,
+    /// Draws "Build from source (advanced)" open (the tests read its
+    /// content; the window leaves it to the user, collapsed at first).
+    pub advanced_open: bool,
 }
 
 /// Now, for the state's bookkeeping: a monotonic instant and unix seconds.
@@ -210,9 +218,18 @@ impl SetupState {
         self.checking.is_some()
     }
 
-    /// The update badge of the last status.
-    pub fn badge(&self) -> Option<String> {
-        update_badge(self.status.as_ref())
+    /// The update badge: an update of the installed release package when
+    /// there is one, else the source clone's.
+    pub fn badge(&self, settings: &Settings) -> Option<String> {
+        self.install
+            .available(settings)
+            .or_else(|| update_badge(self.status.as_ref()))
+    }
+
+    /// The muted line on the Launch tab, when an update is waiting.
+    pub fn play_line(&self, settings: &Settings) -> Option<String> {
+        self.badge(settings)
+            .map(|badge| format!("larp update available ({badge}) — see Setup"))
     }
 
     /// The plan, once everything it needs is read.
@@ -442,7 +459,20 @@ impl SetupState {
             }
             self.run_state = Some(state);
         }
-        // The automatic check: once per session, when due.
+        // larp for this PC: its background work, and the automatic release
+        // check (once per session, after the GPU scan, when due).
+        let release_due = settings.larp_auto_check
+            && self.install.scanned
+            && !self.install_auto_tried
+            && update::due(clock.unix, settings.larp_last_check, AUTO_CHECK_INTERVAL);
+        save |= self.install.tick(settings, clock.unix);
+        if self.install.scanned {
+            self.install_auto_tried = true;
+        }
+        if release_due {
+            self.install.start_check(settings);
+        }
+        // The automatic check of a source clone: once per session, when due.
         let has_repo = self.repo.is_some();
         if should_auto_check(
             settings.larp_auto_check,
@@ -456,7 +486,11 @@ impl SetupState {
         if has_repo {
             self.auto_tried = true;
         }
-        if self.building() || self.checking.is_some() || self.loading.is_some() {
+        if self.building()
+            || self.checking.is_some()
+            || self.loading.is_some()
+            || self.install.busy()
+        {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else {
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -923,15 +957,22 @@ pub fn setup_tab(
     now: u64,
     compact: bool,
 ) -> bool {
-    larp_card(ui, state, settings, now, compact);
+    let mut save = larp_install::install_section(ui, &mut state.install, settings);
     ui.add_space(8.0);
-    let found = state.repo.is_some();
-    let mut save = false;
-    ui.add_enabled_ui(found, |ui| {
-        save = updates_card(ui, state, settings, now, compact);
-        ui.add_space(8.0);
-        build_card(ui, state, now, compact);
-    });
+    egui::CollapsingHeader::new(egui::RichText::new("Build from source (advanced)").strong())
+        .id_salt("setup-build-from-source")
+        .default_open(false)
+        .open(state.advanced_open.then_some(true))
+        .show(ui, |ui| {
+            larp_card(ui, state, settings, now, compact);
+            ui.add_space(8.0);
+            let found = state.repo.is_some();
+            ui.add_enabled_ui(found, |ui| {
+                save |= updates_card(ui, state, settings, now, compact);
+                ui.add_space(8.0);
+                build_card(ui, state, now, compact);
+            });
+        });
     save
 }
 
@@ -1005,6 +1046,7 @@ mod tests {
                 _ => {}
             }
         }
+        state.advanced_open = true;
         let ctx = egui::Context::default();
         let mut output = egui::FullOutput::default();
         for _ in 0..2 {
@@ -1224,7 +1266,7 @@ mod tests {
         );
         assert_eq!(settings.larp_last_check, Some(1_800_000_000));
         assert!(!state.checking());
-        assert_eq!(state.badge().as_deref(), Some("v1.1.0-amd"));
+        assert_eq!(state.badge(&settings).as_deref(), Some("v1.1.0-amd"));
         // A failed one is shown but not remembered.
         let (tx, rx) = channel();
         let mut failed = status(0, 0, &[]);
@@ -1375,7 +1417,7 @@ mod tests {
         assert!(page.contains("abc0234  Subject number 0"), "{page}");
         assert!(page.contains("Update & build"), "{page}");
         assert!(!page.contains("local changes"), "{page}");
-        assert_eq!(state.badge().as_deref(), Some("v1.1.0-amd"));
+        assert_eq!(state.badge(&settings).as_deref(), Some("v1.1.0-amd"));
         // A check running: the spinner text, and the button stays.
         let (_tx, rx) = channel();
         state.checking = Some(rx);

@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 
 use super::LaunchSpec;
 use crate::gpu::AdapterInfo;
-use crate::settings::larp_ini::{
-    LarpIni, larp_data_dir, larp_settings_path, larp_settings_path_in,
-};
+use crate::larp_release::package_root;
+use crate::settings::larp_ini::{LarpIni, larp_data_dir_for_settings, larp_settings_path_in};
 use crate::settings::{LarpTextures, Settings};
 
 /// What the larp preflight and launch say when no `larp.exe` is found.
@@ -109,10 +108,7 @@ pub fn larp_host_max_wave(
 /// there is no file, or when the value is not one larp lists.
 fn larp_file_textures(settings: &Settings, data_dir: Option<&Path>) -> Option<LarpTextures> {
     let game = settings.resolved_game_exe()?;
-    let path = match data_dir {
-        Some(dir) => larp_settings_path_in(&game, dir),
-        None => larp_settings_path(&game),
-    }?;
+    let path = larp_settings_path_in(&game, data_dir?)?;
     let ini = LarpIni::parse(&std::fs::read_to_string(path).ok()?);
     LarpTextures::from_ini(ini.get("texture_detail")?)
 }
@@ -136,7 +132,19 @@ fn larp_file_textures(settings: &Settings, data_dir: Option<&Path>) -> Option<La
 /// frame generation, Reflex and texture detail are not passed: larp reads
 /// them from its settings file, and its F10 menu stays free to change them.
 pub fn spec(settings: &Settings) -> anyhow::Result<LaunchSpec> {
-    spec_in(settings, larp_data_dir().as_deref())
+    let made = spec_in(settings, larp_data_dir_for_settings(settings).as_deref())?;
+    ensure_package_dirs(&made.program);
+    Ok(made)
+}
+
+/// A package install keeps larp's cache, data and logs in its root: makes
+/// those folders (before a launch needs them). Nothing for a source build.
+fn ensure_package_dirs(exe: &Path) {
+    if let Some(root) = package_root(exe) {
+        for name in ["cache", "data", "logs"] {
+            let _ = std::fs::create_dir_all(root.join(name));
+        }
+    }
 }
 
 /// [`spec`] with larp's data folder given (`None`: no settings file).
@@ -145,17 +153,30 @@ fn spec_in(settings: &Settings, data_dir: Option<&Path>) -> anyhow::Result<Launc
     if let Some(textures) = larp_file_textures(&settings, data_dir) {
         settings.larp.textures = textures;
     }
-    spec_with(
+    let shader = std::env::var_os("LARP_SHADER_REPLACE");
+    let fsr = std::env::var_os("LARP_FSR_PATH");
+    let max_wave = std::env::var_os("LARP_HOST_MAX_WAVE");
+    let wave = std::env::var_os("LARP_HOST_WAVE");
+    let dlss = std::env::var_os("LARP_DLSS_PATH");
+    let cache_dir = std::env::var_os("LARP_CACHE_DIR");
+    let data_dir = std::env::var_os("LARP_DATA_DIR");
+    spec_full(
         &settings,
-        std::env::var_os("LARP_SHADER_REPLACE").as_deref(),
-        std::env::var_os("LARP_FSR_PATH").as_deref(),
-        std::env::var_os("LARP_HOST_MAX_WAVE").as_deref(),
-        std::env::var_os("LARP_HOST_WAVE").as_deref(),
+        &Inherited {
+            shader: shader.as_deref(),
+            fsr: fsr.as_deref(),
+            max_wave: max_wave.as_deref(),
+            wave: wave.as_deref(),
+            dlss: dlss.as_deref(),
+            cache_dir: cache_dir.as_deref(),
+            data_dir: data_dir.as_deref(),
+        },
     )
 }
 
 /// [`spec`] with the launcher's own `LARP_SHADER_REPLACE`,
 /// `LARP_FSR_PATH`, `LARP_HOST_MAX_WAVE` and `LARP_HOST_WAVE` given.
+#[cfg(test)]
 fn spec_with(
     settings: &Settings,
     inherited_shader: Option<&OsStr>,
@@ -163,16 +184,69 @@ fn spec_with(
     inherited_max_wave: Option<&OsStr>,
     inherited_wave: Option<&OsStr>,
 ) -> anyhow::Result<LaunchSpec> {
+    spec_full(
+        settings,
+        &Inherited {
+            shader: inherited_shader,
+            fsr: inherited_fsr,
+            max_wave: inherited_max_wave,
+            wave: inherited_wave,
+            ..Default::default()
+        },
+    )
+}
+
+/// The launcher's own values of the variables a launch may add; a set and
+/// not blank one is the user's choice and is left alone.
+#[derive(Default)]
+struct Inherited<'a> {
+    shader: Option<&'a OsStr>,
+    fsr: Option<&'a OsStr>,
+    max_wave: Option<&'a OsStr>,
+    wave: Option<&'a OsStr>,
+    dlss: Option<&'a OsStr>,
+    cache_dir: Option<&'a OsStr>,
+    data_dir: Option<&'a OsStr>,
+}
+
+fn is_set(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|value| !value.is_empty())
+}
+
+/// The `LARP_DLSS_PATH` a launch adds: `<larp dir>\dlss`, when that folder
+/// holds `nvngx_dlss.dll` and the launcher's own `LARP_DLSS_PATH` is unset or
+/// blank.
+pub fn larp_dlss_path(larp_exe: &Path, inherited: Option<&OsStr>) -> Option<PathBuf> {
+    if user_fsr_path(inherited).is_some() {
+        return None;
+    }
+    let folder = larp_exe.parent()?.join("dlss");
+    folder.join("nvngx_dlss.dll").is_file().then_some(folder)
+}
+
+/// [`spec_with`] with every inherited variable given.
+fn spec_full(settings: &Settings, inherited: &Inherited<'_>) -> anyhow::Result<LaunchSpec> {
+    let (inherited_shader, inherited_fsr, inherited_max_wave, inherited_wave) = (
+        inherited.shader,
+        inherited.fsr,
+        inherited.max_wave,
+        inherited.wave,
+    );
     let program = settings
         .resolved_larp_exe()
         .ok_or_else(|| anyhow::anyhow!(LARP_MISSING))?;
     let game = settings
         .resolved_game_exe()
         .ok_or_else(|| anyhow::anyhow!("No game executable selected."))?;
-    let cwd = program
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+    // A package install runs from its root (as larp's own launch.ps1 does); a
+    // source build from larp.exe's folder.
+    let package = package_root(&program);
+    let cwd = package.clone().unwrap_or_else(|| {
+        program
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    });
     // The shader folder when larp would not find it (first), the FidelityFX
     // folder beside larp.exe when it is there (second), the AMD face fix
     // unless the user chose a wave size (third), then the launcher's own
@@ -187,6 +261,23 @@ fn spec_with(
         .unwrap_or_default();
     if let Some(folder) = larp_fsr_path(&program, inherited_fsr) {
         env.push(("LARP_FSR_PATH".to_string(), folder.display().to_string()));
+    }
+    if let Some(folder) = larp_dlss_path(&program, inherited.dlss) {
+        env.push(("LARP_DLSS_PATH".to_string(), folder.display().to_string()));
+    }
+    if let Some(root) = &package {
+        if !is_set(inherited.cache_dir) {
+            env.push((
+                "LARP_CACHE_DIR".to_string(),
+                root.join("cache").display().to_string(),
+            ));
+        }
+        if !is_set(inherited.data_dir) {
+            env.push((
+                "LARP_DATA_DIR".to_string(),
+                root.join("data").display().to_string(),
+            ));
+        }
     }
     env.extend(larp_host_max_wave(inherited_max_wave, inherited_wave));
     env.extend(settings.larp.to_env());
@@ -1383,6 +1474,284 @@ mod tests {
             larp_optional_lines(&exe, None, None)
                 .iter()
                 .all(|(holds, _)| *holds)
+        );
+    }
+
+    // -- package installs ---------------------------------------------------
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().expect("a dir")).expect("dirs");
+        std::fs::write(path, b"MZ").expect("a file");
+    }
+
+    /// A complete package install (larp's release layout) and a game folder
+    /// with its config, as settings that name both.
+    fn package_fixture() -> (tempfile::TempDir, Settings, PathBuf) {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().join("larp");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("BUILD.txt"), "larp v1.1.2-amd [AMD] - test\n").expect("build");
+        let bin = root.join("bin");
+        for file in [
+            "larp.exe",
+            "D3D12/D3D12Core.dll",
+            "fsr/amd_fidelityfx_loader_dx12.dll",
+            "fsr/amd_fidelityfx_upscaler_dx12.dll",
+            "fsr/amd_fidelityfx_framegeneration_dx12.dll",
+            "dlss/nvngx_dlss.dll",
+            "dlss/nvngx_dlssg.dll",
+            "shader-replace/a/b.cso",
+        ] {
+            touch(&bin.join(file));
+        }
+        let game = dir.path().join("Game");
+        touch(&game.join("game_scarlett_master.exe"));
+        std::fs::write(game.join("MicrosoftGame.Config"), "<Game/>").expect("config");
+        let settings = Settings {
+            larp_home: Some(root.clone()),
+            game_dir: Some(game),
+            ..Default::default()
+        };
+        (dir, settings, root)
+    }
+
+    fn pair(key: &str, value: &Path) -> (String, String) {
+        (key.to_string(), value.display().to_string())
+    }
+
+    #[test]
+    fn a_package_install_runs_from_its_root_with_its_own_folders_and_both_upscalers() {
+        let (_dir, settings, root) = package_fixture();
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert_eq!(made.program, root.join("bin").join("larp.exe"));
+        assert_eq!(made.cwd, root, "the package root, not bin");
+        assert_eq!(made.args[0], "run");
+        assert_eq!(made.args[2], "--execute");
+        // The order: FSR, DLSS, cache, data, the face fix, then the options.
+        // (No shader folder: the package's bin\shader-replace is larp's own.)
+        assert_eq!(
+            made.env,
+            [
+                pair("LARP_FSR_PATH", &root.join("bin").join("fsr")),
+                pair("LARP_DLSS_PATH", &root.join("bin").join("dlss")),
+                pair("LARP_CACHE_DIR", &root.join("cache")),
+                pair("LARP_DATA_DIR", &root.join("data")),
+                ("LARP_HOST_MAX_WAVE".to_string(), "32".to_string()),
+                ("LARP_DISPLAY_MODE".to_string(), "borderless".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_new_variable_is_left_alone_when_the_users_own_environment_sets_it() {
+        let (_dir, settings, root) = package_fixture();
+        let own = OsStr::new("D:\\mine");
+        let names = |inherited: &Inherited<'_>| -> Vec<String> {
+            spec_full(&settings, inherited)
+                .expect("a spec")
+                .env
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect()
+        };
+        let all = names(&Inherited::default());
+        for (inherited, missing) in [
+            (
+                Inherited {
+                    dlss: Some(own),
+                    ..Default::default()
+                },
+                "LARP_DLSS_PATH",
+            ),
+            (
+                Inherited {
+                    fsr: Some(own),
+                    ..Default::default()
+                },
+                "LARP_FSR_PATH",
+            ),
+            (
+                Inherited {
+                    cache_dir: Some(own),
+                    ..Default::default()
+                },
+                "LARP_CACHE_DIR",
+            ),
+            (
+                Inherited {
+                    data_dir: Some(own),
+                    ..Default::default()
+                },
+                "LARP_DATA_DIR",
+            ),
+            (
+                Inherited {
+                    max_wave: Some(own),
+                    ..Default::default()
+                },
+                "LARP_HOST_MAX_WAVE",
+            ),
+            (
+                Inherited {
+                    wave: Some(own),
+                    ..Default::default()
+                },
+                "LARP_HOST_MAX_WAVE",
+            ),
+        ] {
+            let got = names(&inherited);
+            let expected: Vec<&String> = all.iter().filter(|n| n.as_str() != missing).collect();
+            assert_eq!(
+                got.iter().collect::<Vec<_>>(),
+                expected,
+                "without {missing}"
+            );
+        }
+        // A blank value is no choice.
+        let blank = Inherited {
+            dlss: Some(OsStr::new("  ")),
+            cache_dir: Some(OsStr::new("")),
+            data_dir: Some(OsStr::new("")),
+            ..Default::default()
+        };
+        assert_eq!(names(&blank), all);
+        let _ = root;
+    }
+
+    #[test]
+    fn a_source_build_gets_the_same_spec_as_before_plus_dlss_when_it_has_it() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let exe = dir.path().join("target").join("release").join("larp.exe");
+        touch(&exe);
+        touch(
+            &dir.path()
+                .join("target")
+                .join("release")
+                .join("fsr")
+                .join(FSR_LOADER),
+        );
+        std::fs::create_dir_all(dir.path().join("target").join("shader-replace")).expect("shaders");
+        let game = dir.path().join("Game");
+        touch(&game.join("game_scarlett_master.exe"));
+        let settings = Settings {
+            larp_exe: Some(exe.clone()),
+            game_dir: Some(game),
+            ..Default::default()
+        };
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert_eq!(
+            made.cwd,
+            exe.parent().expect("a dir"),
+            "larp.exe's own folder"
+        );
+        let keys: Vec<&str> = made.env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "LARP_SHADER_REPLACE",
+                "LARP_FSR_PATH",
+                "LARP_HOST_MAX_WAVE",
+                "LARP_DISPLAY_MODE"
+            ],
+            "no cache or data folder of ours, no DLSS folder here"
+        );
+        // The same as the four-argument form every older test uses.
+        let old = spec_with(&settings, None, None, None, None).expect("a spec");
+        assert_eq!(
+            (old.cwd, old.env, old.args),
+            (made.cwd.clone(), made.env.clone(), made.args.clone())
+        );
+        // With a dlss folder beside it, any install gets LARP_DLSS_PATH.
+        touch(
+            &exe.parent()
+                .expect("a dir")
+                .join("dlss")
+                .join("nvngx_dlss.dll"),
+        );
+        let with = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert!(
+            with.env.contains(&pair(
+                "LARP_DLSS_PATH",
+                &exe.parent().expect("a dir").join("dlss")
+            )),
+            "{:?}",
+            with.env
+        );
+        assert!(
+            !with
+                .env
+                .iter()
+                .any(|(k, _)| k == "LARP_CACHE_DIR" || k == "LARP_DATA_DIR")
+        );
+        assert_eq!(larp_dlss_path(&exe, Some(OsStr::new("D:\\x"))), None);
+    }
+
+    #[test]
+    fn the_package_folders_are_made_before_a_launch_and_only_for_packages() {
+        let (_dir, settings, root) = package_fixture();
+        assert!(!root.join("cache").exists());
+        let made = spec(&settings).expect("a spec");
+        for name in ["cache", "data", "logs"] {
+            assert!(root.join(name).is_dir(), "{name}");
+        }
+        assert_eq!(made.cwd, root);
+        // A source build gets none of them.
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let exe = dir.path().join("target").join("release").join("larp.exe");
+        touch(&exe);
+        ensure_package_dirs(&exe);
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("a dir").count(),
+            1,
+            "only target"
+        );
+    }
+
+    #[test]
+    fn the_checks_are_all_ok_for_a_complete_package_without_sdl3() {
+        let (_dir, settings, _root) = package_fixture();
+        let pre = preflight(&settings, &Vec::new());
+        assert!(pre.ok, "{:?}", pre.lines);
+        assert!(pre.lines.iter().all(|(holds, _)| *holds), "{:?}", pre.lines);
+        let text: Vec<&str> = pre.lines.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(text.iter().any(|t| t.starts_with("D3D12 runtime")));
+        assert!(text.iter().any(|t| t.starts_with("Replacement shaders")));
+        assert!(text.iter().any(|t| t.starts_with("FSR ")));
+        assert!(
+            text.iter().any(|t| t.starts_with("SDL3.dll not found")),
+            "SDL3 is optional"
+        );
+    }
+
+    #[test]
+    fn the_textures_lookup_reads_the_packages_own_data_folder() {
+        let (_dir, settings, root) = package_fixture();
+        let data = root.join("data");
+        assert_eq!(larp_data_dir_for_settings(&settings), Some(data.clone()));
+        let title = data.join("7952987A");
+        std::fs::create_dir_all(&title).expect("title");
+        std::fs::write(
+            settings
+                .game_dir
+                .as_ref()
+                .expect("a game")
+                .join("MicrosoftGame.Config"),
+            "<Game><TitleId>7952987A</TitleId></Game>",
+        )
+        .expect("config");
+        std::fs::write(
+            title.join("settings.ini"),
+            "[picture]\n\n; Texture detail. x.\n; Values: default, full, 1 level down, 2 levels down.\ntexture_detail = 1 level down\n",
+        )
+        .expect("ini");
+        let made =
+            spec_in(&settings, larp_data_dir_for_settings(&settings).as_deref()).expect("a spec");
+        assert!(
+            made.args
+                .windows(2)
+                .any(|w| w == ["--stream-budget", "3000"]),
+            "{:?}",
+            made.args
         );
     }
 }
