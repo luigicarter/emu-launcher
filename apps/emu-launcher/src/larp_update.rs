@@ -2393,4 +2393,105 @@ mod tests {
             run.tail()
         );
     }
+
+    /// Drives the Setup tab's "Build from source" engine on a clone that is
+    /// behind its upstream: the check, the plan, then the real run (`git pull
+    /// --ff-only`, `cargo build --release --locked -p larp`) with the runtime
+    /// borrowed from an installed package. Names (all required, nothing is
+    /// written outside the clone): `EMU_LAUNCHER_SRC_E2E` (the clone),
+    /// `EMU_LAUNCHER_E2E_PACKAGE_BIN` (a package's `bin` folder, read only).
+    /// Run with `--ignored --nocapture`; the build takes a while.
+    #[test]
+    #[ignore = "pulls and builds the clone named by EMU_LAUNCHER_SRC_E2E (a long cargo build)"]
+    fn the_real_source_build_through_the_engine() {
+        let (Some(clone), Some(bin)) = (
+            std::env::var_os("EMU_LAUNCHER_SRC_E2E"),
+            std::env::var_os("EMU_LAUNCHER_E2E_PACKAGE_BIN"),
+        ) else {
+            eprintln!("skipped: EMU_LAUNCHER_SRC_E2E / EMU_LAUNCHER_E2E_PACKAGE_BIN not set");
+            return;
+        };
+        let (repo, bin) = (PathBuf::from(clone), PathBuf::from(bin));
+        assert!(is_larp_repo(&repo), "no larp clone at {}", repo.display());
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("git runs");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        println!("HEAD before: {}", git(&["log", "--oneline", "-1"]));
+        let state = repo_state(&repo).expect("the state");
+        let status = check(&repo);
+        println!(
+            "CHECK behind={} ahead={} new_tags={:?} error={:?}",
+            status.behind, status.ahead, status.new_tags, status.error
+        );
+        assert!(status.behind > 0, "the clone should be behind its upstream");
+        let tools = check_tools(&repo);
+        println!("TOOLS {tools:?}");
+        let plan = plan_update(&repo, &state, &status, &tools, false);
+        let steps = match plan {
+            Plan::Steps(steps) => steps,
+            Plan::Refused(refusal) => {
+                panic!("the Setup tab would show instead of a button: {refusal}")
+            }
+        };
+        for step in &steps {
+            println!("STEP {}: {}", step.label, step.command_line());
+        }
+        let began = std::time::Instant::now();
+        let run = UpdateRun::start_with_runtime(&repo, steps, None, Some(bin.clone()));
+        let deadline = began + Duration::from_secs(60 * 60);
+        loop {
+            for line in run.take_new_lines() {
+                println!("RUN {line}");
+            }
+            if run.state().finished() || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        for line in run.take_new_lines() {
+            println!("RUN {line}");
+        }
+        println!("DURATION {} s", began.elapsed().as_secs());
+        let end = run.state();
+        println!("END STATE {end:?}");
+        let RunState::Succeeded(verification) = end else {
+            panic!("the run did not succeed: {end:?}");
+        };
+        println!(
+            "VERIFY exe_newer={} missing_runtime={:?}",
+            verification.exe_newer, verification.missing_runtime
+        );
+        println!("HEAD after: {}", git(&["log", "--oneline", "-1"]));
+        let upstream = git(&["rev-parse", "origin/amd-test"]);
+        assert_eq!(
+            git(&["rev-parse", "HEAD"]),
+            upstream,
+            "HEAD is the upstream's"
+        );
+        let release = repo.join("target").join("release");
+        let exe = release.join("larp.exe");
+        assert!(exe.is_file(), "larp.exe was built");
+        println!(
+            "BUILT larp.exe {} bytes, modified {:?}",
+            std::fs::metadata(&exe).expect("meta").len(),
+            std::fs::metadata(&exe).and_then(|m| m.modified()).ok()
+        );
+        for dir in BORROWED_RUNTIME_DIRS {
+            let have: Vec<String> = std::fs::read_dir(release.join(dir))
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            println!("RUNTIME {dir}: {have:?}");
+            assert!(!have.is_empty(), "{dir} was borrowed from the package");
+        }
+    }
 }
