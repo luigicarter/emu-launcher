@@ -376,40 +376,43 @@ pub fn larp_data_dir_from(
     }
 }
 
-/// larp's data folder for a launch of `exe`: `LARP_DATA_DIR` when set and
-/// not empty (the launcher's own environment wins); else `<root>\data` when
-/// `exe` is the `bin\larp.exe` of a package install; else
-/// `%LOCALAPPDATA%\larp\data`.
+/// larp's data folder for a launch: the one shared save folder,
+/// `%LOCALAPPDATA%\larp\data` (`shared`), unless `data_dir` (the launcher's
+/// own `LARP_DATA_DIR`) is set and not empty.
 pub fn larp_data_dir_for(
-    exe: Option<&Path>,
     data_dir: Option<&std::ffi::OsStr>,
-    local_app_data: Option<&std::ffi::OsStr>,
+    shared: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = data_dir.filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(dir));
+    match data_dir.filter(|value| !value.is_empty()) {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => shared.map(Path::to_path_buf),
     }
-    if let Some(root) = exe.and_then(crate::larp_release::package_root) {
-        return Some(root.join("data"));
-    }
-    larp_data_dir_from(None, local_app_data)
 }
 
-/// [`larp_data_dir_for`] with the real environment and the larp.exe the
-/// settings resolve to. (The unit tests see no environment.)
+/// The data folder a launch with these settings passes as `LARP_DATA_DIR`
+/// (what the Game settings page and the textures lookup read): a value of the
+/// Flags tab, else the launcher's own `LARP_DATA_DIR`, else the shared save
+/// folder. A flag that is off means larp's own default, which is that same
+/// folder. (The unit tests see no environment.)
 pub fn larp_data_dir_for_settings(settings: &Settings) -> Option<PathBuf> {
-    let (data_dir, local) = if cfg!(test) {
-        (None, None)
+    let shared = crate::settings::shared_saves_dir();
+    if settings.larp_flags_off.contains("LARP_DATA_DIR") {
+        return shared;
+    }
+    if let Some(value) = settings
+        .larp_flags
+        .get("LARP_DATA_DIR")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(value));
+    }
+    let data_dir = if cfg!(test) {
+        None
     } else {
-        (
-            std::env::var_os("LARP_DATA_DIR"),
-            std::env::var_os("LOCALAPPDATA"),
-        )
+        std::env::var_os("LARP_DATA_DIR")
     };
-    larp_data_dir_for(
-        settings.resolved_larp_exe().as_deref(),
-        data_dir.as_deref(),
-        local.as_deref(),
-    )
+    larp_data_dir_for(data_dir.as_deref(), shared.as_deref())
 }
 
 /// The title id in a `MicrosoftGame.Config`: the text of `<TitleId>`, read as
@@ -1618,66 +1621,74 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_data_dir_is_the_packages_own_unless_the_environment_sets_it() {
+    fn the_data_dir_is_the_shared_folder_unless_the_environment_or_a_flag_sets_it() {
         use std::ffi::OsStr;
-        let (_dir, settings, root) = package_world();
-        let exe = root.join("bin").join("larp.exe");
-        let local = OsStr::new(r"C:\Users\x\AppData\Local");
-        // A package install: its data folder.
+        let (_dir, mut settings, root) = package_world();
+        let shared = PathBuf::from(r"C:\Users\x\AppData\Local\larp\data");
+        // The standard folder, whatever kind of larp is in use.
+        assert_eq!(larp_data_dir_for(None, Some(&shared)), Some(shared.clone()));
+        // The launcher's own LARP_DATA_DIR wins; blank is no choice.
         assert_eq!(
-            larp_data_dir_for(Some(&exe), None, Some(local)),
-            Some(root.join("data"))
-        );
-        // The launcher's own LARP_DATA_DIR still wins; blank is no choice.
-        assert_eq!(
-            larp_data_dir_for(Some(&exe), Some(OsStr::new(r"D:\mine")), Some(local)),
+            larp_data_dir_for(Some(OsStr::new(r"D:\mine")), Some(&shared)),
             Some(PathBuf::from(r"D:\mine"))
         );
         assert_eq!(
-            larp_data_dir_for(Some(&exe), Some(OsStr::new("")), Some(local)),
-            Some(root.join("data"))
+            larp_data_dir_for(Some(OsStr::new("")), Some(&shared)),
+            Some(shared.clone())
         );
-        // Not a package (no BUILD.txt, or not in a bin folder): larp's default.
-        let source = root.join("target").join("release").join("larp.exe");
-        let default = PathBuf::from(r"C:\Users\x\AppData\Local")
-            .join("larp")
-            .join("data");
-        assert_eq!(
-            larp_data_dir_for(Some(&source), None, Some(local)),
-            Some(default.clone())
-        );
-        assert_eq!(larp_data_dir_for(None, None, Some(local)), Some(default));
-        assert_eq!(larp_data_dir_for(None, None, None), None);
-        std::fs::remove_file(root.join("BUILD.txt")).expect("removed");
-        assert_eq!(
-            larp_data_dir_for(Some(&exe), None, None),
-            None,
-            r"a bin\larp.exe without BUILD.txt or the marker is no package"
-        );
-        // The marker alone makes a package too.
-        std::fs::write(root.join(crate::larp_release::MARKER_NAME), "").expect("marker");
-        assert_eq!(
-            larp_data_dir_for(Some(&exe), None, None),
-            Some(root.join("data"))
-        );
-        // From the settings (tests see no environment).
+        assert_eq!(larp_data_dir_for(None, None), None);
+        // From the settings (the unit tests see no environment): the shared
+        // folder, a package install's own data folder no more.
         assert_eq!(
             larp_data_dir_for_settings(&settings),
+            crate::settings::shared_saves_dir()
+        );
+        assert_ne!(
+            larp_data_dir_for_settings(&settings),
             Some(root.join("data"))
+        );
+        // A value on the Flags tab wins; a blank value is no choice; off means
+        // larp's own default, the same shared folder.
+        settings
+            .larp_flags
+            .insert("LARP_DATA_DIR".into(), r" D:\flag ".into());
+        assert_eq!(
+            larp_data_dir_for_settings(&settings),
+            Some(PathBuf::from(r"D:\flag"))
+        );
+        settings
+            .larp_flags
+            .insert("LARP_DATA_DIR".into(), "  ".into());
+        assert_eq!(
+            larp_data_dir_for_settings(&settings),
+            crate::settings::shared_saves_dir()
+        );
+        settings
+            .larp_flags
+            .insert("LARP_DATA_DIR".into(), r"D:\flag".into());
+        settings.larp_flags_off.insert("LARP_DATA_DIR".into());
+        assert_eq!(
+            larp_data_dir_for_settings(&settings),
+            crate::settings::shared_saves_dir()
         );
     }
 
     #[test]
-    fn a_session_follows_the_larp_exe_to_its_data_folder() {
+    fn a_session_follows_the_data_folder_the_settings_name() {
         let (_dir, mut settings, root) = package_world();
         let mut session = IniSession::new();
         let none = || Vec::new();
         let t0 = Instant::now();
+        // The shared folder (nothing is made there in the unit tests): no file.
         session.tick(t0, &mut settings, false, &none);
-        assert!(
-            session.ini().is_some(),
-            "found in the package's data folder"
+        assert!(session.ini().is_none());
+        // A data folder named on the Flags tab: its settings file is found.
+        settings.larp_flags.insert(
+            "LARP_DATA_DIR".into(),
+            root.join("data").display().to_string(),
         );
+        session.tick(t0 + Duration::from_secs(2), &mut settings, false, &none);
+        assert!(session.ini().is_some(), "found in the named data folder");
         assert_eq!(
             session.path(),
             Some(
@@ -1687,21 +1698,19 @@ pub(crate) mod tests {
                     .as_path()
             )
         );
-        // Another larp.exe (a source build, whose data is elsewhere): the
-        // session lets go of the package's file.
-        let other = root
-            .join("source")
-            .join("target")
-            .join("release")
-            .join("larp.exe");
-        std::fs::create_dir_all(other.parent().expect("a dir")).expect("dirs");
-        std::fs::write(&other, b"MZ").expect("exe");
-        settings.larp_exe = Some(other);
-        session.tick(t0 + Duration::from_secs(2), &mut settings, false, &none);
-        assert!(session.ini().is_none());
-        // Back to the package: found again.
-        settings.larp_exe = None;
+        // Another folder: the session lets go of the file.
+        settings.larp_flags.insert(
+            "LARP_DATA_DIR".into(),
+            root.join("elsewhere").display().to_string(),
+        );
         session.tick(t0 + Duration::from_secs(4), &mut settings, false, &none);
+        assert!(session.ini().is_none());
+        // Back: found again.
+        settings.larp_flags.insert(
+            "LARP_DATA_DIR".into(),
+            root.join("data").display().to_string(),
+        );
+        session.tick(t0 + Duration::from_secs(6), &mut settings, false, &none);
         assert!(session.ini().is_some());
     }
 }

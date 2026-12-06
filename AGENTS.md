@@ -9,7 +9,7 @@ This repository is published at https://github.com/luigicarter/emu-launcher
   tags. Nothing else is pushed or uploaded anywhere.
 - Releases are made only by pushing a `v<version>` tag that matches the
   `[workspace.package]` version in `Cargo.toml` (the release workflow builds and
-  publishes it).
+  publishes it). The steps are in `RELEASING.md`.
 - Keep the local `pre-push` hook that enforces this active when configuring
   other hooks.
 

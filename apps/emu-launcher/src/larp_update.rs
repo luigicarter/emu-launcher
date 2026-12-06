@@ -869,6 +869,62 @@ pub fn setup_log_name() -> String {
     update_log_name().replacen("update-", "setup-", 1)
 }
 
+/// The folders of a package's `bin\` that a source build borrows.
+pub const BORROWED_RUNTIME_DIRS: [&str; 3] = ["D3D12", "fsr", "dlss"];
+
+/// The check line for a source build that lacks the runtime when there is no
+/// installed package to borrow it from.
+pub const RUNTIME_HINT: &str =
+    "Install larp once from Setup (one click) to get D3D12, FSR and DLSS for source builds";
+
+/// The `bin` folder of the package installed in `home`, when there is one
+/// (it holds `larp.exe`).
+pub fn package_bin(home: &Path) -> Option<PathBuf> {
+    let bin = home.join("bin");
+    bin.join("larp.exe").is_file().then_some(bin)
+}
+
+/// Copies the runtime folders ([`BORROWED_RUNTIME_DIRS`]) a source build
+/// lacks from a package's `bin` into `release_dir` (`<clone>\target\release`):
+/// only files that are not there, never over one that is. Returns the
+/// relative paths copied.
+pub fn copy_missing_runtime(
+    package_bin: &Path,
+    release_dir: &Path,
+) -> std::io::Result<Vec<String>> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        release_dir: &Path,
+        copied: &mut Vec<String>,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            let target = release_dir.join(&relative);
+            if entry.file_type()?.is_dir() {
+                walk(root, &path, release_dir, copied)?;
+            } else if !target.exists() {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&path, &target)?;
+                copied.push(relative.display().to_string());
+            }
+        }
+        Ok(())
+    }
+    let mut copied = Vec::new();
+    for name in BORROWED_RUNTIME_DIRS {
+        let source = package_bin.join(name);
+        if source.is_dir() {
+            walk(package_bin, &source, release_dir, &mut copied)?;
+        }
+    }
+    Ok(copied)
+}
+
 /// The runtime files of `repo`'s build that exist now.
 fn runtime_present(repo: &Path) -> Vec<&'static str> {
     let release = repo.join("target").join("release");
@@ -913,6 +969,19 @@ impl UpdateRun {
     /// stops the run. `repo` is where larp.exe and its runtime files are
     /// looked at afterwards.
     pub fn start(repo: &Path, steps: Vec<Step>, logs: Option<&Path>) -> UpdateRun {
+        UpdateRun::start_with_runtime(repo, steps, logs, None)
+    }
+
+    /// [`start`](Self::start) that, once the steps have worked, copies what a
+    /// source build lacks of larp's runtime (D3D12, FSR, DLSS) from the
+    /// `bin` folder of an installed package ([`copy_missing_runtime`]), before
+    /// the result is looked at.
+    pub fn start_with_runtime(
+        repo: &Path,
+        steps: Vec<Step>,
+        logs: Option<&Path>,
+        runtime_source: Option<PathBuf>,
+    ) -> UpdateRun {
         let mut log_path = None;
         let mut log_file = None;
         if let Some(dir) = logs
@@ -944,7 +1013,14 @@ impl UpdateRun {
         let repo = repo.to_path_buf();
         let worker = Arc::clone(&shared);
         let thread = std::thread::spawn(move || {
-            run_steps(&worker, &repo, &steps, exe_before, &present_before);
+            run_steps(
+                &worker,
+                &repo,
+                &steps,
+                exe_before,
+                &present_before,
+                runtime_source.as_deref(),
+            );
         });
         UpdateRun {
             shared,
@@ -1037,6 +1113,7 @@ fn run_steps(
     steps: &[Step],
     exe_before: Option<SystemTime>,
     present_before: &[&'static str],
+    runtime_source: Option<&Path>,
 ) {
     let total = steps.len();
     for (index, step) in steps.iter().enumerate() {
@@ -1117,6 +1194,19 @@ fn run_steps(
                 tail,
             });
             return;
+        }
+    }
+    if let Some(source) = runtime_source {
+        match copy_missing_runtime(source, &repo.join("target").join("release")) {
+            Ok(copied) if copied.is_empty() => {}
+            Ok(copied) => shared.push(format!(
+                "== copied {} runtime files from the installed package ({})",
+                copied.len(),
+                source.display()
+            )),
+            Err(error) => shared.push(format!(
+                "== WARNING: could not copy larp's runtime from the installed package: {error}"
+            )),
         }
     }
     let verification = verify(repo, exe_before, present_before);
@@ -2209,6 +2299,98 @@ mod tests {
         println!(
             "PLAN {:#?}",
             plan_update(&repo, &state, &status, &tools, running)
+        );
+    }
+
+    #[test]
+    fn a_source_build_borrows_only_the_runtime_it_lacks_from_the_package() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let bin = dir.path().join("package").join("bin");
+        let release = dir.path().join("clone").join("target").join("release");
+        for (name, text) in [
+            ("larp.exe", "package exe"),
+            ("D3D12/D3D12Core.dll", "core"),
+            ("D3D12/d3d12SDKLayers.dll", "layers"),
+            ("fsr/amd_fidelityfx_loader_dx12.dll", "loader"),
+            ("dlss/nvngx_dlss.dll", "dlss"),
+            ("shader-replace/a.cso", "not borrowed"),
+            ("SDL3.dll", "not borrowed either"),
+        ] {
+            let path = bin.join(name);
+            std::fs::create_dir_all(path.parent().expect("a dir")).expect("dirs");
+            std::fs::write(path, text).expect("a file");
+        }
+        // The build has its own D3D12Core.dll (different bytes) and nothing else.
+        std::fs::create_dir_all(release.join("D3D12")).expect("release");
+        std::fs::write(release.join("larp.exe"), "build exe").expect("exe");
+        std::fs::write(release.join("D3D12").join("D3D12Core.dll"), "mine").expect("mine");
+        let mut copied = copy_missing_runtime(&bin, &release).expect("copied");
+        copied.sort();
+        assert_eq!(
+            copied,
+            [
+                "D3D12\\d3d12SDKLayers.dll",
+                "dlss\\nvngx_dlss.dll",
+                "fsr\\amd_fidelityfx_loader_dx12.dll"
+            ]
+        );
+        let read = |p: PathBuf| std::fs::read_to_string(p).expect("file");
+        assert_eq!(
+            read(release.join("D3D12").join("D3D12Core.dll")),
+            "mine",
+            "never overwritten"
+        );
+        assert_eq!(
+            read(release.join("D3D12").join("d3d12SDKLayers.dll")),
+            "layers"
+        );
+        assert_eq!(read(release.join("dlss").join("nvngx_dlss.dll")), "dlss");
+        assert_eq!(read(release.join("larp.exe")), "build exe");
+        assert!(!release.join("shader-replace").exists() && !release.join("SDL3.dll").exists());
+        // Again: nothing is missing, nothing is copied.
+        assert!(
+            copy_missing_runtime(&bin, &release)
+                .expect("again")
+                .is_empty()
+        );
+        // A package without those folders gives nothing; no package, no bin.
+        assert!(
+            copy_missing_runtime(&dir.path().join("empty"), &release)
+                .expect("none")
+                .is_empty()
+        );
+        assert_eq!(package_bin(&dir.path().join("package")), Some(bin));
+        assert_eq!(package_bin(&dir.path().join("nothing")), None);
+        assert!(RUNTIME_HINT.starts_with("Install larp once from Setup (one click)"));
+    }
+
+    #[test]
+    fn a_finished_build_gets_the_runtime_before_it_is_looked_at() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let repo = dir.path().join("clone");
+        let bin = dir.path().join("package").join("bin");
+        std::fs::create_dir_all(bin.join("D3D12")).expect("bin");
+        std::fs::write(bin.join("larp.exe"), "x").expect("exe");
+        std::fs::write(bin.join("D3D12").join("D3D12Core.dll"), "core").expect("dll");
+        std::fs::create_dir_all(repo.join("target").join("release")).expect("release");
+        let steps = vec![cmd_step("Fine", "echo built", dir.path())];
+        let mut run = UpdateRun::start_with_runtime(&repo, steps, None, Some(bin));
+        wait_finished(&mut run);
+        let state = run.state();
+        assert!(matches!(state, RunState::Succeeded(_)), "{state:?}");
+        assert!(
+            repo.join("target")
+                .join("release")
+                .join("D3D12")
+                .join("D3D12Core.dll")
+                .is_file()
+        );
+        assert!(
+            run.tail()
+                .iter()
+                .any(|l| l.contains("copied 1 runtime files")),
+            "{:?}",
+            run.tail()
         );
     }
 }

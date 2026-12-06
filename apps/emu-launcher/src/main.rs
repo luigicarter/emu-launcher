@@ -22,6 +22,7 @@ use emu_launcher::larp_update;
 use emu_launcher::self_update::{self, SelfUpdater};
 use emu_launcher::settings::{self, Settings};
 use emu_launcher::style;
+use emu_launcher::update_popup::{self, PopupState};
 
 /// What the command line asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +119,6 @@ fn setup_larp() -> i32 {
     let env = larp_install::HeadlessEnv {
         downloads: settings::base_dir().join("downloads"),
         log_path: settings::logs_dir("larp").join(larp_update::setup_log_name()),
-        data_source: larp_install::earlier_data_dir(),
     };
     let code = larp_install::run_headless(
         &settings,
@@ -176,6 +176,7 @@ fn main() -> Result<(), eframe::Error> {
                 emulator: Emulator::default(),
                 larp: LarpPage::new(),
                 updater,
+                popup: PopupState::default(),
             }))
         }),
     )
@@ -189,6 +190,8 @@ struct LauncherApp {
     larp: LarpPage,
     /// The launcher's own update (check, button, download, restart).
     updater: SelfUpdater,
+    /// The "update available" pop-up (the launcher's, then larp's).
+    popup: PopupState,
 }
 
 impl LauncherApp {
@@ -239,6 +242,17 @@ impl eframe::App for LauncherApp {
                 save |= self.larp.show(ui, &mut self.settings, &adapters, !scanning);
             }
         }
+        // The update pop-up, over everything: the launcher's first, then
+        // larp's; never while a launch runs.
+        let launch_active = self.larp.launch_active();
+        save |= update_popup::show(
+            ui.ctx(),
+            &mut self.popup,
+            &mut self.settings,
+            &mut self.updater,
+            &mut self.larp.setup.install,
+            launch_active,
+        );
         if save {
             self.persist();
         }

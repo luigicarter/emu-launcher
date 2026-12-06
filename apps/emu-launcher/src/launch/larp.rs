@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use super::LaunchSpec;
 use crate::gpu::AdapterInfo;
 use crate::larp_release::package_root;
+use crate::larp_update::{RUNTIME_HINT, copy_missing_runtime, package_bin};
 use crate::settings::larp_ini::{LarpIni, larp_data_dir_for_settings, larp_settings_path_in};
 use crate::settings::{LarpTextures, Settings};
 
@@ -139,16 +140,32 @@ fn larp_file_textures(settings: &Settings, data_dir: Option<&Path>) -> Option<La
 /// frame generation, Reflex and texture detail are not passed: larp reads
 /// them from its settings file, and its F10 menu stays free to change them.
 pub fn spec(settings: &Settings) -> anyhow::Result<LaunchSpec> {
-    let made = spec_in(settings, larp_data_dir_for_settings(settings).as_deref())?;
+    let made = build_spec(settings)?;
     ensure_package_dirs(&made.program);
+    ensure_data_dir(&made.env);
     Ok(made)
 }
 
-/// A package install keeps larp's cache, data and logs in its root: makes
-/// those folders (before a launch needs them). Nothing for a source build.
+/// [`spec`] without touching the disk: the command a launch would run, with
+/// none of the folders it needs made.
+pub fn build_spec(settings: &Settings) -> anyhow::Result<LaunchSpec> {
+    spec_in(settings, larp_data_dir_for_settings(settings).as_deref())
+}
+
+/// The data folder a launch passes is made before larp starts (the shared
+/// save folder may not exist yet on a machine larp never ran on).
+fn ensure_data_dir(env: &[(String, String)]) {
+    if let Some((_, dir)) = env.iter().rev().find(|(key, _)| key == "LARP_DATA_DIR") {
+        let _ = std::fs::create_dir_all(dir);
+    }
+}
+
+/// A package install keeps larp's cache and logs in its root (its saves are
+/// in the shared folder): makes those folders (before a launch needs them).
+/// Nothing for a source build.
 fn ensure_package_dirs(exe: &Path) {
     if let Some(root) = package_root(exe) {
-        for name in ["cache", "data", "logs"] {
+        for name in ["cache", "logs"] {
             let _ = std::fs::create_dir_all(root.join(name));
         }
     }
@@ -184,7 +201,9 @@ fn spec_in(settings: &Settings, data_dir: Option<&Path>) -> anyhow::Result<Launc
 }
 
 /// [`spec`] with the launcher's own `LARP_SHADER_REPLACE`,
-/// `LARP_FSR_PATH`, `LARP_HOST_MAX_WAVE` and `LARP_HOST_WAVE` given.
+/// `LARP_FSR_PATH`, `LARP_HOST_MAX_WAVE` and `LARP_HOST_WAVE` given. (These
+/// older tests are about the other variables: they let the user's own
+/// `LARP_DATA_DIR` be set, so the shared save folder is not in their lists.)
 #[cfg(test)]
 fn spec_with(
     settings: &Settings,
@@ -200,6 +219,7 @@ fn spec_with(
             fsr: inherited_fsr,
             max_wave: inherited_max_wave,
             wave: inherited_wave,
+            data_dir: Some(OsStr::new("the-users-own-data-dir")),
             ..Default::default()
         },
     )
@@ -277,9 +297,11 @@ fn spec_full(settings: &Settings, inherited: &Inherited<'_>) -> anyhow::Result<L
 /// The environment a launch adds on its own, before the user's flags: the
 /// shader folder when larp would not find it (first), the FidelityFX and
 /// DLSS folders beside larp.exe when they are there, a package install's
-/// cache and data folders, the AMD face fix unless the user chose a wave
-/// size, then the launcher's own options (display mode, quiet logs). The
-/// path entries need `program` (larp.exe); without one there are none.
+/// cache folder, the shared save folder (always, unless the user's own
+/// environment sets `LARP_DATA_DIR`), the AMD face fix unless the user chose
+/// a wave size, then the launcher's own options (display mode, quiet logs).
+/// The folders beside larp.exe need `program` (larp.exe); without one there
+/// are none.
 fn auto_env(
     settings: &Settings,
     program: Option<&Path>,
@@ -300,20 +322,22 @@ fn auto_env(
         if let Some(folder) = larp_dlss_path(program, inherited.dlss) {
             env.push(("LARP_DLSS_PATH".to_string(), folder.display().to_string()));
         }
-        if let Some(root) = &package {
-            if !is_set(inherited.cache_dir) {
-                env.push((
-                    "LARP_CACHE_DIR".to_string(),
-                    root.join("cache").display().to_string(),
-                ));
-            }
-            if !is_set(inherited.data_dir) {
-                env.push((
-                    "LARP_DATA_DIR".to_string(),
-                    root.join("data").display().to_string(),
-                ));
-            }
+        // Caches are per runner: a package install keeps its own.
+        if let Some(root) = &package
+            && !is_set(inherited.cache_dir)
+        {
+            env.push((
+                "LARP_CACHE_DIR".to_string(),
+                root.join("cache").display().to_string(),
+            ));
         }
+    }
+    // Saves are shared: every larp build and translation layer is pointed at
+    // larp's standard data folder, so switching keeps the same progress.
+    if !is_set(inherited.data_dir)
+        && let Some(shared) = crate::settings::shared_saves_dir()
+    {
+        env.push(("LARP_DATA_DIR".to_string(), shared.display().to_string()));
     }
     env.extend(larp_host_max_wave(inherited.max_wave, inherited.wave));
     env.extend(settings.larp.to_env());
@@ -572,6 +596,9 @@ pub fn preflight(settings: &Settings, adapters: &[AdapterInfo]) -> Preflight {
                 &exe,
                 std::env::var_os("LARP_SHADER_REPLACE").as_deref(),
             ));
+            if runtime_hint_needed(settings, &exe) {
+                lines.push((false, RUNTIME_HINT.to_string()));
+            }
             // FSR and SDL3 are optional: their lines always hold.
             lines.extend(larp_optional_lines(
                 &exe,
@@ -590,6 +617,40 @@ pub fn preflight(settings: &Settings, adapters: &[AdapterInfo]) -> Preflight {
         ok: lines.iter().all(|(holds, _)| *holds),
         lines,
     }
+}
+
+/// Whether a source build lacks the D3D12 runtime and there is no installed
+/// package to borrow it from (the check line then says to install larp once).
+fn runtime_hint_needed(settings: &Settings, exe: &Path) -> bool {
+    package_root(exe).is_none()
+        && !exe
+            .parent()
+            .is_some_and(|dir| dir.join("D3D12").join("D3D12Core.dll").is_file())
+        && package_bin(&settings.larp_home_dir()).is_none()
+}
+
+/// A source build's larp.exe lacking D3D12, FSR or DLSS gets them from the
+/// installed package's `bin` (only what is missing, never over a file that is
+/// there). Returns the files copied; nothing for a package install, for a
+/// larp.exe that is the package's own, or when no package is installed.
+pub fn borrow_runtime(settings: &Settings) -> Vec<String> {
+    match borrow_plan(settings) {
+        Some((bin, release_dir)) => copy_missing_runtime(&bin, &release_dir).unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+/// Where [`borrow_runtime`] would copy from and to (the package's `bin` and
+/// the source build's folder), when it applies: cheap, so the window can ask
+/// and then do the copying (it can be 200 MB) on a thread.
+pub fn borrow_plan(settings: &Settings) -> Option<(PathBuf, PathBuf)> {
+    let exe = settings.resolved_larp_exe()?;
+    if package_root(&exe).is_some() {
+        return None;
+    }
+    let bin = package_bin(&settings.larp_home_dir())?;
+    let release_dir = exe.parent()?.to_path_buf();
+    (release_dir != bin).then_some((bin, release_dir))
 }
 
 /// A path shortened for one line.
@@ -642,6 +703,25 @@ mod tests {
     /// The `LARP_*` environment a default larp launch asks for: the AMD
     /// face fix, then the display mode (the fixtures have no shader or FSR
     /// folder to point at).
+    /// The shared save folder as a launch passes it.
+    fn shared_data() -> (String, String) {
+        (
+            "LARP_DATA_DIR".to_string(),
+            crate::settings::shared_saves_dir()
+                .expect("a shared folder")
+                .display()
+                .to_string(),
+        )
+    }
+
+    /// [`default_larp_env`] for a launch that is not told the user's own
+    /// data folder: the shared save folder comes first.
+    fn default_env_with_saves() -> Vec<(String, String)> {
+        let mut env = vec![shared_data()];
+        env.extend(default_larp_env());
+        env
+    }
+
     fn default_larp_env() -> Vec<(String, String)> {
         vec![
             ("LARP_HOST_MAX_WAVE".to_string(), "32".to_string()),
@@ -668,8 +748,8 @@ mod tests {
         assert_eq!(made.cwd, dir.path());
         assert_eq!(
             made.env,
-            default_larp_env(),
-            "only larp's display mode is set by default"
+            default_env_with_saves(),
+            "only the shared saves and larp's display mode are set by default"
         );
         // Display, profile and quiet logs are the launcher's own options:
         // they change the environment or the arguments, nothing else.
@@ -678,7 +758,11 @@ mod tests {
         let made = spec(&settings).expect("a larp spec");
         assert_eq!(made.program, larp);
         assert_eq!(made.args, expected_args);
-        assert_eq!(made.env, default_larp_env(), "no launcher switch leaks in");
+        assert_eq!(
+            made.env,
+            default_env_with_saves(),
+            "no launcher switch leaks in"
+        );
     }
 
     /// The Memory settings reach larp: the profile and the optimized
@@ -775,7 +859,7 @@ mod tests {
         let made = spec_in(&settings, Some(data.path())).expect("a spec");
         assert_eq!(
             made.env,
-            default_larp_env(),
+            default_env_with_saves(),
             "texture detail is not environment"
         );
         ini_with_texture_detail(data.path(), "2 levels down");
@@ -1627,7 +1711,7 @@ mod tests {
                 pair("LARP_FSR_PATH", &root.join("bin").join("fsr")),
                 pair("LARP_DLSS_PATH", &root.join("bin").join("dlss")),
                 pair("LARP_CACHE_DIR", &root.join("cache")),
-                pair("LARP_DATA_DIR", &root.join("data")),
+                shared_data(),
                 ("LARP_HOST_MAX_WAVE".to_string(), "32".to_string()),
                 ("LARP_DISPLAY_MODE".to_string(), "borderless".to_string()),
             ]
@@ -1742,16 +1826,24 @@ mod tests {
             [
                 "LARP_SHADER_REPLACE",
                 "LARP_FSR_PATH",
+                "LARP_DATA_DIR",
                 "LARP_HOST_MAX_WAVE",
                 "LARP_DISPLAY_MODE"
             ],
-            "no cache or data folder of ours, no DLSS folder here"
+            "no cache folder of ours (the saves are shared), no DLSS folder here"
         );
-        // The same as the four-argument form every older test uses.
+        // The same as the four-argument form every older test uses, which
+        // lets the user's own LARP_DATA_DIR be set (so it has no such entry).
         let old = spec_with(&settings, None, None, None, None).expect("a spec");
+        let without_saves: Vec<_> = made
+            .env
+            .iter()
+            .filter(|(key, _)| key != "LARP_DATA_DIR")
+            .cloned()
+            .collect();
         assert_eq!(
             (old.cwd, old.env, old.args),
-            (made.cwd.clone(), made.env.clone(), made.args.clone())
+            (made.cwd.clone(), without_saves, made.args.clone())
         );
         // With a dlss folder beside it, any install gets LARP_DLSS_PATH.
         touch(
@@ -1770,11 +1862,10 @@ mod tests {
             with.env
         );
         assert!(
-            !with
-                .env
-                .iter()
-                .any(|(k, _)| k == "LARP_CACHE_DIR" || k == "LARP_DATA_DIR")
+            !with.env.iter().any(|(k, _)| k == "LARP_CACHE_DIR"),
+            "no cache folder of ours for a source build"
         );
+        assert!(with.env.contains(&shared_data()), "the saves are shared");
         assert_eq!(larp_dlss_path(&exe, Some(OsStr::new("D:\\x"))), None);
     }
 
@@ -1783,9 +1874,19 @@ mod tests {
         let (_dir, settings, root) = package_fixture();
         assert!(!root.join("cache").exists());
         let made = spec(&settings).expect("a spec");
-        for name in ["cache", "data", "logs"] {
+        for name in ["cache", "logs"] {
             assert!(root.join(name).is_dir(), "{name}");
         }
+        assert!(
+            !root.join("data").exists(),
+            "the saves are in the shared folder"
+        );
+        // The shared save folder is made before larp starts.
+        assert!(
+            crate::settings::shared_saves_dir()
+                .expect("a shared folder")
+                .is_dir()
+        );
         assert_eq!(made.cwd, root);
         // A source build gets none of them.
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -1816,10 +1917,14 @@ mod tests {
     }
 
     #[test]
-    fn the_textures_lookup_reads_the_packages_own_data_folder() {
+    fn the_textures_lookup_reads_the_data_folder_it_is_given() {
         let (_dir, settings, root) = package_fixture();
         let data = root.join("data");
-        assert_eq!(larp_data_dir_for_settings(&settings), Some(data.clone()));
+        // (A launch's own folder is the shared one, not the package's.)
+        assert_eq!(
+            larp_data_dir_for_settings(&settings),
+            crate::settings::shared_saves_dir()
+        );
         let title = data.join("7952987A");
         std::fs::create_dir_all(&title).expect("title");
         std::fs::write(
@@ -1836,8 +1941,7 @@ mod tests {
             "[picture]\n\n; Texture detail. x.\n; Values: default, full, 1 level down, 2 levels down.\ntexture_detail = 1 level down\n",
         )
         .expect("ini");
-        let made =
-            spec_in(&settings, larp_data_dir_for_settings(&settings).as_deref()).expect("a spec");
+        let made = spec_in(&settings, Some(&data)).expect("a spec");
         assert!(
             made.args
                 .windows(2)
@@ -1872,7 +1976,7 @@ mod tests {
                 pair("LARP_FSR_PATH", &root.join("bin").join("fsr")),
                 pair("LARP_DLSS_PATH", &root.join("bin").join("dlss")),
                 pair("LARP_CACHE_DIR", &root.join("cache")),
-                pair("LARP_DATA_DIR", &root.join("data")),
+                shared_data(),
                 ("LARP_HOST_MAX_WAVE".to_string(), "32".to_string()),
                 ("LARP_DISPLAY_MODE".to_string(), "borderless".to_string()),
             ]
@@ -2095,8 +2199,7 @@ mod tests {
         settings
             .larp_flags
             .insert("LARP_EXPOSURE".into(), "1".into());
-        let made =
-            spec_in(&settings, larp_data_dir_for_settings(&settings).as_deref()).expect("a spec");
+        let made = spec_in(&settings, Some(&data)).expect("a spec");
         assert!(
             value_of(&made, "LARP_FUTURE_THING").is_none(),
             "the file names it"
@@ -2106,5 +2209,151 @@ mod tests {
             Some("1"),
             "this file does not, so it is a flag here"
         );
+    }
+
+    // -- the runtime for source builds -------------------------------------
+
+    /// A package install in `<dir>\larp` with the runtime folders, and a
+    /// source build's larp.exe in `<dir>\clone\target\release`.
+    fn package_and_source() -> (tempfile::TempDir, Settings, PathBuf) {
+        let (dir, mut settings, _root) = package_fixture();
+        let release = dir.path().join("clone").join("target").join("release");
+        touch(&release.join("larp.exe"));
+        settings.larp_exe = Some(release.join("larp.exe"));
+        (dir, settings, release)
+    }
+
+    #[test]
+    fn a_source_build_borrows_the_package_runtime_and_the_check_stops_complaining() {
+        let (_dir, settings, release) = package_and_source();
+        // Missing, with a package to borrow from: no "install larp" hint.
+        assert!(!runtime_hint_needed(
+            &settings,
+            settings.larp_exe.as_ref().expect("an exe")
+        ));
+        let mut copied = borrow_runtime(&settings);
+        copied.sort();
+        assert!(
+            copied.iter().any(|f| f.ends_with("D3D12Core.dll")),
+            "{copied:?}"
+        );
+        assert!(
+            copied.iter().any(|f| f.contains("nvngx_dlss.dll")),
+            "{copied:?}"
+        );
+        assert!(release.join("D3D12").join("D3D12Core.dll").is_file());
+        assert!(release.join("fsr").join(FSR_LOADER).is_file());
+        assert!(release.join("dlss").join("nvngx_dlss.dll").is_file());
+        // Nothing left to borrow; a file of the build is never overwritten.
+        std::fs::write(release.join("dlss").join("nvngx_dlss.dll"), b"mine").expect("mine");
+        assert!(borrow_runtime(&settings).is_empty());
+        assert_eq!(
+            std::fs::read(release.join("dlss").join("nvngx_dlss.dll")).expect("file"),
+            b"mine"
+        );
+        // The checks are fine now.
+        let lines = larp_preflight_lines(settings.larp_exe.as_ref().expect("an exe"), None);
+        assert!(
+            lines
+                .iter()
+                .any(|(holds, text)| *holds && text.starts_with("D3D12 runtime")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn without_a_package_a_source_build_is_told_to_install_larp_once() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let release = dir.path().join("clone").join("target").join("release");
+        touch(&release.join("larp.exe"));
+        let game = dir.path().join("Game");
+        touch(&game.join("game_scarlett_master.exe"));
+        std::fs::write(game.join("MicrosoftGame.Config"), "<Game/>").expect("config");
+        let settings = Settings {
+            larp_exe: Some(release.join("larp.exe")),
+            larp_home: Some(dir.path().join("no-package-here")),
+            game_dir: Some(game),
+            ..Default::default()
+        };
+        assert!(borrow_runtime(&settings).is_empty());
+        assert!(runtime_hint_needed(&settings, &release.join("larp.exe")));
+        let made = preflight(&settings, &[]);
+        assert!(
+            made.lines.contains(&(
+                false,
+                "Install larp once from Setup (one click) to get D3D12, FSR and DLSS for source builds"
+                    .to_string()
+            )),
+            "{:?}",
+            made.lines
+        );
+        assert!(!made.ok);
+        // A build that has the runtime itself needs no hint, nor does a package.
+        touch(&release.join("D3D12").join("D3D12Core.dll"));
+        assert!(!runtime_hint_needed(&settings, &release.join("larp.exe")));
+        let (_d, package, _root) = package_fixture();
+        let exe = package.resolved_larp_exe().expect("the package's exe");
+        assert!(!runtime_hint_needed(&package, &exe));
+        assert!(
+            borrow_runtime(&package).is_empty(),
+            "a package borrows nothing"
+        );
+    }
+
+    #[test]
+    fn the_shared_saves_folder_is_always_passed_and_the_user_can_override_it() {
+        let shared = shared_data();
+        // A package install and a source build get the same save folder.
+        let (_d, mut settings, _root) = package_fixture();
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert_eq!(value_of(&made, "LARP_DATA_DIR"), Some(shared.1.clone()));
+        let (_d2, source, _release) = package_and_source();
+        let made = spec_full(&source, &Inherited::default()).expect("a spec");
+        assert_eq!(value_of(&made, "LARP_DATA_DIR"), Some(shared.1.clone()));
+        assert_eq!(
+            automatic_env(&source)
+                .iter()
+                .find(|(k, _)| k == "LARP_DATA_DIR"),
+            Some(&shared)
+        );
+        // The user's own environment keeps its value (and is not repeated).
+        let own = Inherited {
+            data_dir: Some(OsStr::new("the-users-own")),
+            ..Default::default()
+        };
+        let made = spec_full(&settings, &own).expect("a spec");
+        assert_eq!(value_of(&made, "LARP_DATA_DIR"), None);
+        // A value on the Flags tab replaces it, even over the environment's.
+        settings
+            .larp_flags
+            .insert("LARP_DATA_DIR".into(), "flag-folder".into());
+        for inherited in [Inherited::default(), own] {
+            let made = spec_full(&settings, &inherited).expect("a spec");
+            assert_eq!(
+                value_of(&made, "LARP_DATA_DIR").as_deref(),
+                Some("flag-folder")
+            );
+        }
+        // Off: not passed at all, and removed from the child's environment.
+        settings.larp_flags.clear();
+        settings.larp_flags_off.insert("LARP_DATA_DIR".into());
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert_eq!(value_of(&made, "LARP_DATA_DIR"), None);
+        assert_eq!(made.env_remove, ["LARP_DATA_DIR"]);
+    }
+
+    #[test]
+    fn the_data_folder_is_made_before_larp_starts() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let saves = dir.path().join("AppData").join("larp").join("data");
+        let env = vec![
+            ("LARP_LOG".to_string(), "warn".to_string()),
+            ("LARP_DATA_DIR".to_string(), saves.display().to_string()),
+        ];
+        assert!(!saves.exists());
+        ensure_data_dir(&env);
+        assert!(saves.is_dir());
+        // No data entry: nothing is made.
+        ensure_data_dir(&[("LARP_LOG".to_string(), "warn".to_string())]);
     }
 }

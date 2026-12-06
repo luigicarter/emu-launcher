@@ -595,6 +595,26 @@ pub struct Settings {
     /// Look for larp updates by itself (every six hours).
     #[serde(default = "default_true")]
     pub larp_auto_check: bool,
+    /// A larp release the user chose to skip: no update pop-up for it again
+    /// (the Setup tab still offers it).
+    pub larp_skipped_tag: Option<String>,
+    /// A launcher release the user chose to skip, likewise.
+    pub launcher_skipped_tag: Option<String>,
+    /// The runner (larp build) the last launch used, as
+    /// [`crate::saves::runner_identity`] names it: a launch with another
+    /// runner first backs up the saves.
+    pub last_runner: Option<String>,
+    /// When the saves were last backed up (unix seconds).
+    pub last_backup: Option<u64>,
+    /// The one-time merge of an earlier package install's own data folder into
+    /// the shared save folder has been looked at.
+    pub saves_merge_checked: bool,
+    /// The data folder whose newer saves were merged in, when that happened.
+    pub saves_merged_from: Option<String>,
+    /// The backup of the shared folder made before that merge.
+    pub saves_merge_backup: Option<String>,
+    /// The one-time note about the merge was dismissed.
+    pub saves_note_seen: bool,
     /// Flags the user chose not to pass at all (`LARP_*` names), even when the
     /// launcher or its own environment would (Settings -> Flags). An array, so
     /// it comes before the tables below in settings.toml.
@@ -624,6 +644,14 @@ impl Default for Settings {
             larp_home: None,
             larp_last_check: None,
             larp_auto_check: true,
+            larp_skipped_tag: None,
+            launcher_skipped_tag: None,
+            last_runner: None,
+            last_backup: None,
+            saves_merge_checked: false,
+            saves_merged_from: None,
+            saves_merge_backup: None,
+            saves_note_seen: false,
             larp_flags_off: BTreeSet::new(),
             larp_flags: BTreeMap::new(),
             larp: LarpOptions::default(),
@@ -674,6 +702,42 @@ fn base_dir_in(documents: &Path) -> PathBuf {
 pub fn base_dir() -> PathBuf {
     static BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BASE.get_or_init(|| base_dir_in(&documents_dir())).clone()
+}
+
+/// larp's standard data folder, `%LOCALAPPDATA%\larp\data`, from the given
+/// `LOCALAPPDATA`: the one folder every larp build and translation layer keeps
+/// the game's saves in. `None` when there is no such variable.
+pub fn shared_saves_dir_from(local_app_data: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    larp_ini::larp_data_dir_from(None, local_app_data)
+}
+
+/// [`shared_saves_dir_from`] with this machine's `LOCALAPPDATA`. (The unit
+/// tests get a folder that is never created: they must not look at, or make,
+/// anything of the machine's.)
+pub fn shared_saves_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return Some(
+            std::env::temp_dir()
+                .join("emu-launcher-test-shared-saves-that-is-never-created")
+                .join("larp")
+                .join("data"),
+        );
+    }
+    shared_saves_dir_from(std::env::var_os("LOCALAPPDATA").as_deref())
+}
+
+/// The backups folder in a base folder: `<base>ackups`.
+pub fn backups_dir_in(base: &Path) -> PathBuf {
+    base.join("backups")
+}
+
+/// Where the saves backups go: `<Documents>\emu-launcherackups`. (A folder
+/// that is never created in the unit tests.)
+pub fn backups_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join("emu-launcher-test-backups-that-is-never-created");
+    }
+    backups_dir_in(&base_dir())
 }
 
 /// The settings file in a base folder.
@@ -1075,6 +1139,14 @@ mod tests {
             larp_home: Some(PathBuf::from(r"D:\Tools\larp")),
             larp_last_check: Some(1_800_000_000),
             larp_auto_check: false,
+            larp_skipped_tag: Some("v1.1.3-amd".to_string()),
+            launcher_skipped_tag: Some("v0.2.0".to_string()),
+            last_runner: Some("larp v1.1.2-amd AMD package".to_string()),
+            last_backup: Some(1_800_000_100),
+            saves_merge_checked: true,
+            saves_merged_from: Some(r"D:\Tools\larp\data".to_string()),
+            saves_merge_backup: Some(r"D:\Backups\saves-x.zip".to_string()),
+            saves_note_seen: true,
             larp_flags_off: ["LARP_HOST_MAX_WAVE".to_string()].into(),
             larp_flags: [
                 ("LARP_PIPELINE_WAIT_MS".to_string(), "8".to_string()),

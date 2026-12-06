@@ -156,8 +156,81 @@ struct RawRelease {
     published_at: Option<String>,
     #[serde(default)]
     html_url: String,
+    /// The release notes.
+    #[serde(default)]
+    body: Option<String>,
     #[serde(default)]
     assets: Vec<RawAsset>,
+}
+
+/// What a release's notes say about larp's shader and pipeline cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShaderCache {
+    /// Everything recompiles on the first launch.
+    Full,
+    /// A few shaders rebuild.
+    Partial,
+    /// Nothing recompiles.
+    None,
+}
+
+/// A release of a build, with what its notes say about the shader cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseNote {
+    pub tag: String,
+    /// `None`: the notes do not say (or have no such line).
+    pub shader: Option<ShaderCache>,
+}
+
+/// The value of a `Shader/pipeline cache (...): FULL|PARTIAL|NONE` line in
+/// release notes: any case, with or without `**` or spaces around it.
+pub fn parse_shader_cache(body: &str) -> Option<ShaderCache> {
+    for line in body.lines() {
+        let line: String = line.replace(['*', '`'], "").to_lowercase();
+        let Some(at) = line.find("shader/pipeline cache") else {
+            continue;
+        };
+        let rest = &line[at..];
+        let Some((_, value)) = rest.rsplit_once(':') else {
+            continue;
+        };
+        let word: String = value
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        match word.as_str() {
+            "full" => return Some(ShaderCache::Full),
+            "partial" => return Some(ShaderCache::Partial),
+            "none" => return Some(ShaderCache::None),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The pop-up's shader line for an update from `installed_tag`: from the notes
+/// of every release of the build newer than it. Any FULL: everything
+/// recompiles; else any PARTIAL: a few shaders; else when every one says NONE:
+/// no recompile; when a release does not say (and none says FULL or PARTIAL):
+/// no line.
+pub fn shader_line(history: &[ReleaseNote], installed_tag: &str) -> Option<&'static str> {
+    let newer: Vec<&ReleaseNote> = history
+        .iter()
+        .filter(|note| compare_versions(&note.tag, installed_tag) == std::cmp::Ordering::Greater)
+        .collect();
+    if newer.is_empty() {
+        return None;
+    }
+    if newer.iter().any(|n| n.shader == Some(ShaderCache::Full)) {
+        Some("First launch after updating recompiles all shaders (a few minutes)")
+    } else if newer.iter().any(|n| n.shader == Some(ShaderCache::Partial)) {
+        Some("A few shaders rebuild on the first launch")
+    } else if newer.iter().all(|n| n.shader == Some(ShaderCache::None)) {
+        Some("No shader recompile")
+    } else {
+        None
+    }
 }
 
 /// A release's FULL package for one build.
@@ -176,6 +249,9 @@ pub struct ReleaseInfo {
     pub url: String,
     /// The lower-case SHA-256 of the asset, from GitHub's digest.
     pub sha256: String,
+    /// Every release of this build (newest first, this one included) with
+    /// what its notes say about the shader cache.
+    pub history: Vec<ReleaseNote>,
 }
 
 impl ReleaseInfo {
@@ -204,6 +280,20 @@ pub(crate) fn parse_digest(digest: &str) -> Option<String> {
 pub fn pick_release(json: &str, flavor: Flavor) -> Result<ReleaseInfo, ReleaseError> {
     let releases: Vec<RawRelease> =
         serde_json::from_str(json).map_err(|error| ReleaseError::Parse(error.to_string()))?;
+    let history: Vec<ReleaseNote> = releases
+        .iter()
+        .filter(|release| {
+            !(release.draft || (flavor == Flavor::Standard && release.prerelease))
+                && release
+                    .assets
+                    .iter()
+                    .any(|asset| asset.name.to_lowercase().ends_with(flavor.asset_suffix()))
+        })
+        .map(|release| ReleaseNote {
+            tag: release.tag_name.clone(),
+            shader: release.body.as_deref().and_then(parse_shader_cache),
+        })
+        .collect();
     for release in releases {
         if release.draft || (flavor == Flavor::Standard && release.prerelease) {
             continue;
@@ -234,6 +324,7 @@ pub fn pick_release(json: &str, flavor: Flavor) -> Result<ReleaseInfo, ReleaseEr
             size: asset.size,
             url: asset.browser_download_url.clone(),
             sha256,
+            history,
         });
     }
     Err(ReleaseError::NoRelease(flavor))
@@ -655,8 +746,6 @@ pub struct InstallReport {
     pub files: usize,
     /// Top-level files that were kept as the user had them.
     pub kept: Vec<String>,
-    /// Files copied from larp's earlier data folder (first install only).
-    pub data_copied: usize,
 }
 
 /// The entry's path inside the package: the zip's own `enclosed_name` (which
@@ -838,36 +927,6 @@ pub fn install_zip(
     Ok(report)
 }
 
-/// First install: when `<home>\data` does not exist and `source` (larp's
-/// earlier data folder) does, copies it into `<home>\data` (never over a file
-/// that is there, never touching the original). Returns how many files were
-/// copied.
-pub fn copy_first_install_data(home: &Path, source: Option<&Path>) -> Result<usize, ReleaseError> {
-    let target = home.join("data");
-    let Some(source) = source.filter(|source| source.is_dir()) else {
-        return Ok(0);
-    };
-    if target.exists() {
-        return Ok(0);
-    }
-    fn copy_missing(from: &Path, to: &Path) -> std::io::Result<usize> {
-        std::fs::create_dir_all(to)?;
-        let mut copied = 0;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            let target = to.join(entry.file_name());
-            if entry.file_type()?.is_dir() {
-                copied += copy_missing(&entry.path(), &target)?;
-            } else if !target.exists() {
-                std::fs::copy(entry.path(), &target)?;
-                copied += 1;
-            }
-        }
-        Ok(copied)
-    }
-    copy_missing(source, &target).map_err(|e| io_error("copying larp's earlier data", e))
-}
-
 // ---------------------------------------------------------------------------
 // The whole setup.
 
@@ -879,8 +938,6 @@ pub struct SetupRequest {
     pub flavor: Flavor,
     /// Where the zip is downloaded (`<base>\downloads`).
     pub downloads: PathBuf,
-    /// larp's earlier data folder, copied on a first install.
-    pub data_source: Option<PathBuf>,
 }
 
 /// How a setup ended.
@@ -910,15 +967,9 @@ impl Outcome {
     pub fn summary(&self) -> String {
         match self {
             Outcome::UpToDate { tag } => format!("larp {tag} is up to date"),
-            Outcome::Installed { tag, report } => format!(
-                "larp {tag} installed ({} files{})",
-                report.files,
-                if report.data_copied > 0 {
-                    format!(", {} files of earlier data copied", report.data_copied)
-                } else {
-                    String::new()
-                }
-            ),
+            Outcome::Installed { tag, report } => {
+                format!("larp {tag} installed ({} files)", report.files)
+            }
             Outcome::Updated { from, tag, report } => {
                 format!("larp updated from {from} to {tag} ({} files)", report.files)
             }
@@ -986,21 +1037,9 @@ pub fn run_setup(
         sha256: latest.sha256.clone(),
         installed_at: crate::larp_update::unix_now(),
     };
-    let first_data = !request.home.join("data").exists();
     log(&format!("unpacking into {}", request.home.display()));
-    let mut report = install_zip(&zip, &request.home, &marker, &running_images(), progress)?;
+    let report = install_zip(&zip, &request.home, &marker, &running_images(), progress)?;
     let _ = std::fs::remove_file(&zip);
-    if first_data {
-        report.data_copied =
-            copy_first_install_data(&request.home, request.data_source.as_deref())?;
-        if report.data_copied > 0 {
-            log(&format!(
-                "copied {} files of larp's earlier data into {}",
-                report.data_copied,
-                request.home.join("data").display()
-            ));
-        }
-    }
     progress.set_stage(Stage::Done);
     let tag = latest.tag;
     // The Flags page lists larp's own switches for this release; failing to
@@ -1227,6 +1266,7 @@ mod tests {
             size: 0,
             url: String::new(),
             sha256: String::new(),
+            history: Vec::new(),
         }
     }
 
@@ -1775,55 +1815,6 @@ mod tests {
     }
 
     #[test]
-    fn the_first_install_copies_larps_earlier_data_and_never_overwrites() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let home = dir.path().join("home");
-        let source = dir.path().join("LocalAppData").join("larp").join("data");
-        std::fs::create_dir_all(source.join("7952987A").join("saves")).expect("source");
-        std::fs::write(source.join("7952987A").join("settings.ini"), "ini").expect("file");
-        std::fs::write(source.join("7952987A").join("saves").join("a.sav"), "save").expect("file");
-        // No data folder in the home yet: copied.
-        std::fs::create_dir_all(&home).expect("home");
-        assert_eq!(
-            copy_first_install_data(&home, Some(&source)).expect("copied"),
-            2
-        );
-        assert_eq!(
-            std::fs::read_to_string(home.join("data").join("7952987A").join("settings.ini"))
-                .expect("c"),
-            "ini"
-        );
-        // The original is untouched.
-        assert_eq!(list_files(&source).len(), 4);
-        // A data folder that is there: nothing happens, nothing is overwritten.
-        std::fs::write(
-            home.join("data").join("7952987A").join("settings.ini"),
-            "changed",
-        )
-        .expect("edit");
-        std::fs::write(source.join("7952987A").join("new.ini"), "new").expect("new");
-        assert_eq!(
-            copy_first_install_data(&home, Some(&source)).expect("again"),
-            0
-        );
-        assert_eq!(
-            std::fs::read_to_string(home.join("data").join("7952987A").join("settings.ini"))
-                .expect("c"),
-            "changed"
-        );
-        assert!(!home.join("data").join("7952987A").join("new.ini").exists());
-        // No source: nothing.
-        let other = dir.path().join("other");
-        std::fs::create_dir_all(&other).expect("other");
-        assert_eq!(copy_first_install_data(&other, None).expect("none"), 0);
-        assert_eq!(
-            copy_first_install_data(&other, Some(&dir.path().join("missing"))).expect("none"),
-            0
-        );
-        assert!(!other.join("data").exists());
-    }
-
-    #[test]
     fn run_setup_installs_then_reports_up_to_date_without_the_network() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let home = dir.path().join("home");
@@ -1841,14 +1832,10 @@ mod tests {
             "assets":[{{"name":"larp-v1.1.2-windows-amd-FULL.zip","size":1,
             "browser_download_url":"https://example.invalid/never-fetched","digest":"sha256:{digest}"}}]}}]"#
         );
-        let data_source = dir.path().join("old-data");
-        std::fs::create_dir_all(&data_source).expect("old data");
-        std::fs::write(data_source.join("x.ini"), "x").expect("file");
         let request = SetupRequest {
             home: home.clone(),
             flavor: Flavor::Amd,
             downloads: downloads.clone(),
-            data_source: Some(data_source),
         };
         let mut log = Vec::new();
         let outcome = run_setup(
@@ -1862,7 +1849,7 @@ mod tests {
         match &outcome {
             Outcome::Installed { tag, report } => {
                 assert_eq!(tag, "v1.1.2-amd");
-                assert_eq!(report.data_copied, 1);
+                assert!(report.files > 0);
             }
             other => panic!("{other:?}"),
         }
@@ -1872,7 +1859,10 @@ mod tests {
             outcome.summary()
         );
         assert!(home.join("bin").join("larp.exe").is_file());
-        assert!(home.join("data").join("x.ini").is_file());
+        assert!(
+            !home.join("data").exists(),
+            "saves are in the shared folder, an install makes no data folder"
+        );
         assert!(
             !downloads.join("larp-v1.1.2-windows-amd-FULL.zip").exists(),
             "the zip is deleted"
@@ -1946,7 +1936,6 @@ mod tests {
             home: root.join("larp"),
             flavor: Flavor::Amd,
             downloads: root.join("downloads"),
-            data_source: None,
         };
         let progress = Progress::default();
         let latest = check_latest(Flavor::Amd).expect("the latest release");
@@ -1998,5 +1987,127 @@ mod tests {
         }
         assert_eq!(spec.program, request.home.join("bin").join("larp.exe"));
         assert_eq!(spec.cwd, request.home);
+    }
+
+    /// Updates a COPY of an installed larp (made by hand into
+    /// `$EMU_LAUNCHER_E2E_HOME\larp`, without `data\` and `cache\`, plus a
+    /// `cache\keep.txt`, a `logs\keep.txt` and an edited `options.ini`) to the
+    /// newest AMD release on GitHub. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "downloads a ~120 MB package from GitHub into the copy named by EMU_LAUNCHER_E2E_HOME"]
+    fn the_real_update_of_a_copied_install() {
+        let Some(root) = std::env::var_os("EMU_LAUNCHER_E2E_HOME") else {
+            eprintln!("skipped: EMU_LAUNCHER_E2E_HOME is not set");
+            return;
+        };
+        let root = PathBuf::from(root);
+        let home = root.join("larp");
+        let request = SetupRequest {
+            home: home.clone(),
+            flavor: Flavor::Amd,
+            downloads: root.join("downloads"),
+        };
+        let before = read_installed(&home).expect("an installed larp in the copy");
+        let exe_before = sha256_file(&home.join("bin").join("larp.exe")).expect("hash");
+        let options_before = std::fs::read_to_string(home.join("options.ini")).expect("options");
+        println!("BEFORE tag={} larp.exe sha256={exe_before}", before.tag);
+        println!("BEFORE options.ini={options_before:?}");
+        println!(
+            "BEFORE top level: {:?}",
+            std::fs::read_dir(&home)
+                .expect("home")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        );
+        let outcome = run_setup(
+            &request,
+            None,
+            &crate::settings::larp_ini::running_larp_images,
+            &Progress::default(),
+            &mut |line| println!("LOG {line}"),
+        )
+        .expect("the update");
+        println!("OUTCOME {}", outcome.summary());
+        let Outcome::Updated { from, tag, report } = &outcome else {
+            panic!("expected an update, got {outcome:?}");
+        };
+        assert_eq!(*from, before.tag);
+        assert_eq!(
+            compare_versions(tag, from),
+            std::cmp::Ordering::Greater,
+            "{tag} is newer than {from}"
+        );
+        println!("REPORT files={} kept={:?}", report.files, report.kept);
+        // bin\ was replaced by the new release's.
+        let exe_after = sha256_file(&home.join("bin").join("larp.exe")).expect("hash");
+        println!("AFTER larp.exe sha256={exe_after}");
+        assert_ne!(exe_after, exe_before, "bin\\larp.exe changed");
+        let build = std::fs::read_to_string(home.join("BUILD.txt")).expect("BUILD.txt");
+        println!(
+            "AFTER BUILD.txt first line: {}",
+            build.lines().next().unwrap_or("")
+        );
+        let declared = build
+            .lines()
+            .next()
+            .and_then(|line| line.rsplit_once("SHA-256 "))
+            .map(|(_, hash)| hash.trim().to_lowercase());
+        if let Some(declared) = &declared {
+            assert_eq!(
+                *declared, exe_after,
+                "the new BUILD.txt names the new larp.exe's hash"
+            );
+        }
+        assert_eq!(
+            parse_build_txt(&build).map(|(t, _)| t).as_deref(),
+            Some(tag.as_str())
+        );
+        let marker = read_installed(&home).expect("the marker");
+        println!(
+            "AFTER marker tag={} asset={} sha256={}",
+            marker.tag, marker.asset, marker.sha256
+        );
+        assert_eq!(marker.tag, *tag);
+        // What is the user's stays.
+        assert!(home.join("cache").join("keep.txt").is_file(), "cache kept");
+        assert!(home.join("logs").join("keep.txt").is_file(), "logs kept");
+        assert_eq!(
+            std::fs::read_to_string(home.join("options.ini")).expect("options"),
+            options_before,
+            "the edited options.ini is kept"
+        );
+        // The flags list of the new tag was saved; no data folder was made.
+        let flags = home.join(crate::larp_flags::SAVED_NAME);
+        assert!(flags.is_file(), "the flags list for {tag} is saved");
+        println!(
+            "AFTER flags doc: {} bytes",
+            std::fs::metadata(&flags).expect("meta").len()
+        );
+        let catalog = crate::larp_flags::catalog_for(None, &home);
+        println!(
+            "AFTER catalog source: {} ({} flags)",
+            catalog.source,
+            catalog.count()
+        );
+        assert_eq!(catalog.source, format!("larp's docs for {tag}"));
+        assert!(!home.join("data").exists(), "no data folder in the home");
+        println!(
+            "AFTER top level: {:?}",
+            std::fs::read_dir(&home)
+                .expect("home")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        );
+        // And again: up to date.
+        let again = run_setup(
+            &request,
+            None,
+            &crate::settings::larp_ini::running_larp_images,
+            &Progress::default(),
+            &mut |line| println!("LOG {line}"),
+        )
+        .expect("the second run");
+        println!("AGAIN {}", again.summary());
+        assert!(matches!(again, Outcome::UpToDate { .. }));
     }
 }

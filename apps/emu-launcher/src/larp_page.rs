@@ -10,6 +10,7 @@ use eframe::egui;
 use crate::gpu::AdapterInfo;
 use crate::larp_setup_tab::{self, SetupState};
 use crate::launch::{self, larp::Preflight};
+use crate::saves;
 use crate::settings::larp_flags_tab::{self, FlagsState};
 use crate::settings::larp_ini::IniSession;
 use crate::settings::larp_settings_tab::{self, TabState};
@@ -65,6 +66,14 @@ impl SettingsTab {
     }
 }
 
+/// The line while a source build's runtime is being copied.
+pub const RUNTIME_COPYING: &str = "Copying D3D12, FSR and DLSS from the installed larp…";
+
+/// The line once it is done.
+pub fn runtime_copied_text(count: usize) -> String {
+    format!("Copied {count} runtime files from the installed larp")
+}
+
 /// Which settings field a running dialog's result goes to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum BrowseTarget {
@@ -102,6 +111,21 @@ pub struct LarpPage {
     pub settings_tab: SettingsTab,
     /// The Flags page's own state.
     pub flags: FlagsState,
+    /// The Saves row's last message: a backup made, or why it was not.
+    saves_msg: Option<(Tone, String)>,
+    /// A launch held back because the saves could not be backed up before
+    /// switching runner: why. "Launch anyway" goes on without the backup.
+    backup_blocked: Option<String>,
+    /// The larp.exe a source build's runtime was last borrowed for.
+    runtime_checked: Option<Option<PathBuf>>,
+    /// The copy of the runtime for a source build, on its own thread: its
+    /// result (the files copied, or why not).
+    runtime_rx: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
+    /// The line about that copy, and when it was done (it fades).
+    runtime_note: Option<(String, Option<std::time::Instant>)>,
+    /// When the one-time merge of saves was last tried (it waits for larp to
+    /// close).
+    merge_polled: Option<std::time::Instant>,
     /// The Setup sub-tab: larp's clone, update checks and the build.
     pub setup: SetupState,
 }
@@ -135,6 +159,12 @@ impl LarpPage {
             tabs: TabState::default(),
             settings_tab: SettingsTab::default(),
             flags: FlagsState::default(),
+            saves_msg: None,
+            backup_blocked: None,
+            runtime_checked: None,
+            runtime_rx: None,
+            runtime_note: None,
+            merge_polled: None,
             setup: SetupState::default(),
         }
     }
@@ -143,6 +173,11 @@ impl LarpPage {
     /// whole process tree), so no cargo is left running behind it.
     pub fn on_exit(&mut self) {
         self.setup.cancel_run();
+    }
+
+    /// A launch is running, or starting (the update pop-up waits for it).
+    pub fn launch_active(&mut self) -> bool {
+        self.runner.is_running() || self.launching.is_some()
     }
 
     /// Whether the Setup tab is marked with an update.
@@ -172,6 +207,63 @@ impl LarpPage {
         let mut save = false;
         self.runner_poll(ctx);
         self.launch_poll(ctx);
+        // Saves: an earlier package install's newer saves are merged into the
+        // shared folder once, when no larp.exe runs (looked at every 2 s).
+        if !settings.saves_merge_checked
+            && self
+                .merge_polled
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2))
+        {
+            self.merge_polled = Some(std::time::Instant::now());
+            let running = !crate::settings::larp_ini::running_larp_images().is_empty();
+            save |= saves::ensure_merged(settings, running);
+        }
+        // A source build borrows D3D12, FSR and DLSS from the installed
+        // package, once for each larp.exe.
+        // (Up to 200 MB: on a thread, the Checks follow its end.)
+        let exe = settings.resolved_larp_exe();
+        if self.runtime_rx.is_none() && self.runtime_checked.as_ref() != Some(&exe) {
+            self.runtime_checked = Some(exe);
+            if let Some((bin, release_dir)) = launch::larp::borrow_plan(settings) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = crate::larp_update::copy_missing_runtime(&bin, &release_dir)
+                        .map(|copied| copied.len())
+                        .map_err(|error| error.to_string());
+                    let _ = tx.send(result);
+                });
+                self.runtime_rx = Some(rx);
+                self.runtime_note = Some((RUNTIME_COPYING.to_string(), None));
+            }
+        }
+        if let Some(rx) = &self.runtime_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.runtime_rx = None;
+                    self.runtime_note = match result {
+                        Ok(0) => None,
+                        Ok(count) => {
+                            Some((runtime_copied_text(count), Some(std::time::Instant::now())))
+                        }
+                        Err(why) => Some((
+                            format!("Could not copy the runtime from the installed larp: {why}"),
+                            Some(std::time::Instant::now()),
+                        )),
+                    };
+                    // The Checks look at the files again on the next frame.
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.runtime_rx = None,
+            }
+        }
+        if let Some((_, Some(done))) = &self.runtime_note
+            && done.elapsed() >= std::time::Duration::from_secs(15)
+        {
+            self.runtime_note = None;
+        }
         let larp_repo = settings.resolved_larp_repo();
         save |= self.setup.tick(
             ctx,
@@ -433,6 +525,7 @@ impl LarpPage {
                 save |= self.path_action(action, settings);
             }
             game_status(ui, settings, &issues);
+            save |= self.saves_row(ui, settings);
         });
 
         style::group(ui, |ui| {
@@ -470,6 +563,10 @@ impl LarpPage {
             if let Some(note) = crate::larp_flags::launch_note(settings, self.ini.ini()) {
                 let color = style::muted(ui);
                 ui.label(egui::RichText::new(note).small().color(color));
+            }
+            if let Some((text, _)) = &self.runtime_note {
+                let color = style::muted(ui);
+                ui.label(egui::RichText::new(text).small().color(color));
             }
         });
 
@@ -561,31 +658,7 @@ impl LarpPage {
             let button = egui::Button::new(egui::RichText::new("LAUNCH").strong().size(16.0))
                 .min_size(egui::vec2(width, 34.0));
             if ui.add_enabled(enabled, button).clicked() {
-                self.launch_error = None;
-                // What is launched is what the next start reopens with
-                // (close-on-launch ends this window once it is up).
-                persist(settings);
-                match launch::larp::spec(settings) {
-                    Ok(spec) => {
-                        if settings.close_on_launch {
-                            // The window stays until the launch has
-                            // survived a few seconds ([`Self::launch_poll`]);
-                            // a quick failure is shown, not lost.
-                            match launch::spawn_logged(&spec, &settings::logs_dir("larp")) {
-                                Ok(launched) => {
-                                    self.log_view.clear();
-                                    self.launching = Some(launched);
-                                }
-                                Err(err) => self.launch_error = Some(format!("{err:#}")),
-                            }
-                        } else if let Err(err) =
-                            self.runner.start_in(&spec, &settings::logs_dir("larp"))
-                        {
-                            self.launch_error = Some(format!("{err:#}"));
-                        }
-                    }
-                    Err(err) => self.launch_error = Some(format!("{err:#}")),
-                }
+                save |= self.begin_launch(settings, false);
             }
             if running && ui.button("Stop").clicked() {
                 self.runner.stop();
@@ -595,7 +668,142 @@ impl LarpPage {
             let color = style::error(ui);
             ui.label(egui::RichText::new(err).small().color(color));
         }
+        if let Some(why) = self.backup_blocked.clone() {
+            let color = style::warn(ui);
+            ui.add(egui::Label::new(egui::RichText::new(why).small().color(color)).wrap());
+            if ui.button("Launch anyway").clicked() {
+                save |= self.begin_launch(settings, true);
+            }
+        }
         ui.add_space(4.0);
+        save
+    }
+
+    /// Starts the launch: the saves are merged (once) and, when the runner is
+    /// not the one that launched last, backed up first; a failed backup holds
+    /// the launch back (`skip_backup` is "Launch anyway"). After a successful
+    /// start the runner is remembered. Returns whether the settings changed.
+    fn begin_launch(&mut self, settings: &mut Settings, skip_backup: bool) -> bool {
+        let mut save = false;
+        self.launch_error = None;
+        self.backup_blocked = None;
+        let running = !crate::settings::larp_ini::running_larp_images().is_empty();
+        save |= saves::ensure_merged(settings, running);
+        let identity = saves::runner_identity(settings);
+        if !skip_backup {
+            match saves::prepare_launch(settings, &identity) {
+                Ok(saves::Prep::BackedUp(Some(_))) => {
+                    settings.last_backup = Some(crate::larp_update::unix_now());
+                    save = true;
+                }
+                Ok(_) => {}
+                Err(why) => {
+                    self.backup_blocked = Some(why);
+                    return save;
+                }
+            }
+        }
+        // What is launched is what the next start reopens with
+        // (close-on-launch ends this window once it is up).
+        persist(settings);
+        let started = match launch::larp::spec(settings) {
+            Ok(spec) => {
+                if settings.close_on_launch {
+                    // The window stays until the launch has survived a few
+                    // seconds ([`Self::launch_poll`]); a quick failure is
+                    // shown, not lost.
+                    match launch::spawn_logged(&spec, &settings::logs_dir("larp")) {
+                        Ok(launched) => {
+                            self.log_view.clear();
+                            self.launching = Some(launched);
+                            true
+                        }
+                        Err(err) => {
+                            self.launch_error = Some(format!("{err:#}"));
+                            false
+                        }
+                    }
+                } else if let Err(err) = self.runner.start_in(&spec, &settings::logs_dir("larp")) {
+                    self.launch_error = Some(format!("{err:#}"));
+                    false
+                } else {
+                    true
+                }
+            }
+            Err(err) => {
+                self.launch_error = Some(format!("{err:#}"));
+                false
+            }
+        };
+        if started {
+            settings.last_runner = Some(identity);
+            persist(settings);
+            save = true;
+        }
+        save
+    }
+
+    /// The Saves row of the Game group: where the shared saves are, Open,
+    /// Back up now, the one-time merge note and the last backup's age.
+    fn saves_row(&mut self, ui: &mut egui::Ui, settings: &mut Settings) -> bool {
+        let mut save = false;
+        let shared = settings::shared_saves_dir();
+        let text = shared
+            .as_ref()
+            .map(|dir| settings::truncate_middle(&dir.display().to_string(), 44))
+            .unwrap_or_else(|| "(no LOCALAPPDATA)".to_string());
+        ui.horizontal(|ui| {
+            let muted = style::muted(ui);
+            ui.label(egui::RichText::new("Saves").color(muted));
+            let path = ui.label(egui::RichText::new(text).size(12.0));
+            if let Some(dir) = &shared {
+                path.on_hover_text(dir.display().to_string());
+                if ui.button("Open").clicked() {
+                    let _ = std::fs::create_dir_all(dir);
+                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                }
+                if ui.button("Back up now").clicked() {
+                    self.saves_msg = Some(
+                        match saves::backup_saves(
+                            dir,
+                            &settings::backups_dir(),
+                            "manual",
+                            &saves::local_stamp(),
+                        ) {
+                            Ok(Some(zip)) => {
+                                settings.last_backup = Some(crate::larp_update::unix_now());
+                                save = true;
+                                (Tone::Good, format!("Backed up to {}", zip.display()))
+                            }
+                            Ok(None) => (Tone::Muted, "Nothing to back up yet".to_string()),
+                            Err(why) => (Tone::Bad, format!("Backup failed: {why}")),
+                        },
+                    );
+                }
+            }
+        });
+        let last = match settings.last_backup {
+            Some(at) => format!(
+                "last backup {}",
+                crate::larp_update::ago_text(crate::larp_update::unix_now().saturating_sub(at))
+            ),
+            None => "no backup yet".to_string(),
+        };
+        let line = format!("Shared by every translation layer and larp build · {last}");
+        let color = style::muted(ui);
+        ui.label(egui::RichText::new(line).small().color(color));
+        if let Some(note) = saves::merge_note(settings) {
+            let color = style::accent(ui);
+            ui.add(egui::Label::new(egui::RichText::new(note).small().color(color)).wrap());
+            if ui.small_button("OK").clicked() {
+                settings.saves_note_seen = true;
+                save = true;
+            }
+        }
+        if let Some((tone, message)) = &self.saves_msg {
+            let color = tone.color(ui);
+            ui.add(egui::Label::new(egui::RichText::new(message).small().color(color)).wrap());
+        }
         save
     }
 }
@@ -824,6 +1032,7 @@ mod tests {
             size: 1,
             url: String::new(),
             sha256: String::new(),
+            history: Vec::new(),
         });
         let text = drawn(&mut page, &mut settings, &adapters);
         // The GPU the page saw made the automatic build the AMD one.
@@ -1018,5 +1227,121 @@ mod tests {
         );
         let text = drawn(&mut page, &mut settings, &adapters);
         assert!(text.contains("2 flags set in Settings → Flags"), "{text}");
+    }
+
+    #[test]
+    fn the_saves_row_shows_the_shared_folder_the_buttons_and_the_one_time_note() {
+        let (_dir, mut settings) = fixture();
+        let mut page = LarpPage::new();
+        let adapters = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.lines().any(|l| l == "Saves"), "{text}");
+        assert!(text.lines().any(|l| l == "Open"), "{text}");
+        assert!(text.lines().any(|l| l == "Back up now"), "{text}");
+        assert!(
+            text.contains("Shared by every translation layer and larp build · no backup yet"),
+            "{text}"
+        );
+        assert!(!text.contains("Your newest saves"), "{text}");
+        // A backup is a few hours old; a merge happened and its note is up.
+        settings.last_backup = Some(crate::larp_update::unix_now() - 3 * 3600);
+        settings.saves_merged_from = Some("D:\\old\\data".into());
+        settings.saves_merge_backup = Some("D:\\backups\\saves-x-before-merge.zip".into());
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.contains("· last backup 3 h ago"), "{text}");
+        assert!(
+            text.contains(
+                "Your newest saves (from D:\\old\\data) are now in larp's standard save folder"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("backed up to D:\\backups\\saves-x-before-merge.zip"),
+            "{text}"
+        );
+        assert!(text.lines().any(|l| l == "OK"), "{text}");
+        settings.saves_note_seen = true;
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(!text.contains("Your newest saves"), "{text}");
+    }
+
+    #[test]
+    fn a_launch_held_back_by_a_failed_backup_offers_launch_anyway() {
+        let (_dir, mut settings) = fixture();
+        let mut page = LarpPage::new();
+        let adapters = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(!text.contains("Launch anyway"), "{text}");
+        page.backup_blocked = Some(
+            "The saves could not be backed up before switching runner (disk full)".to_string(),
+        );
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(
+            text.contains("The saves could not be backed up before switching runner (disk full)"),
+            "{text}"
+        );
+        assert!(text.lines().any(|l| l == "Launch anyway"), "{text}");
+    }
+
+    #[test]
+    fn a_source_builds_runtime_is_copied_on_a_thread_and_the_checks_follow() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let package = dir.path().join("larp");
+        let release = dir.path().join("clone").join("target").join("release");
+        for file in [
+            package.join("bin").join("larp.exe"),
+            package.join("bin").join("D3D12").join("D3D12Core.dll"),
+            package
+                .join("bin")
+                .join("fsr")
+                .join("amd_fidelityfx_loader_dx12.dll"),
+            package.join("bin").join("dlss").join("nvngx_dlss.dll"),
+            release.join("larp.exe"),
+        ] {
+            std::fs::create_dir_all(file.parent().expect("a dir")).expect("dirs");
+            std::fs::write(&file, b"MZ").expect("a file");
+        }
+        let mut settings = Settings {
+            larp_exe: Some(release.join("larp.exe")),
+            larp_home: Some(package),
+            ..Default::default()
+        };
+        let mut page = LarpPage::new();
+        let ctx = egui::Context::default();
+        page.tick(&ctx, &mut settings);
+        // Started: the line says so (the copy may already be done on a fast disk).
+        let started = page.runtime_note.clone().expect("a note while copying");
+        assert!(
+            started.0 == RUNTIME_COPYING || started.0.starts_with("Copied "),
+            "{}",
+            started.0
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while page.runtime_rx.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            page.tick(&ctx, &mut settings);
+        }
+        assert!(page.runtime_rx.is_none(), "the copy finished");
+        assert_eq!(
+            page.runtime_note.as_ref().map(|(text, _)| text.as_str()),
+            Some("Copied 3 runtime files from the installed larp")
+        );
+        assert!(release.join("D3D12").join("D3D12Core.dll").is_file());
+        assert!(release.join("dlss").join("nvngx_dlss.dll").is_file());
+        // Once for each larp.exe: another tick does not start another copy.
+        page.tick(&ctx, &mut settings);
+        assert!(page.runtime_rx.is_none());
+        // The Checks (re-evaluated on every frame) are happy about the runtime.
+        let lines = launch::larp::preflight(&settings, &[]).lines;
+        assert!(
+            lines
+                .iter()
+                .any(|(holds, text)| *holds && text.starts_with("D3D12 runtime")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            runtime_copied_text(1),
+            "Copied 1 runtime files from the installed larp"
+        );
     }
 }

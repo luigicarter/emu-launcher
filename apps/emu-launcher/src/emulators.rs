@@ -9,6 +9,15 @@ use crate::self_update::{self, SelfUpdater};
 use crate::style;
 
 /// One emulator: a tab of the top bar and a page of its own.
+///
+/// The saves contract: every translation layer is pointed at the game's one
+/// shared save folder, so switching layers (or larp builds) keeps the same
+/// progress. larp is pointed at it with `LARP_DATA_DIR`, which every launch
+/// sets to larp's standard folder, `%LOCALAPPDATA%\larp\data`
+/// ([`crate::settings::shared_saves_dir`]); before a launch with another
+/// runner than the last one the saves are backed up ([`crate::saves`]). A
+/// future layer with a different save format needs its own mapping onto that
+/// folder (or its own backup rule); it must not keep a private copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Emulator {
     /// larp, the compatibility layer for one Xbox PC title.

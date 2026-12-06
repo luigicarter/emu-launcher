@@ -562,6 +562,13 @@ impl SelfUpdater {
         self.checking.is_some()
     }
 
+    /// The running update's stage and byte counts, for a progress line.
+    pub fn progress(&self) -> Option<(Stage, u64, u64)> {
+        let run = self.run.as_ref()?;
+        let (done, total) = run.progress.counts();
+        Some((run.progress.stage(), done, total))
+    }
+
     pub fn updating(&self) -> bool {
         self.run.is_some()
     }

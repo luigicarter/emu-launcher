@@ -309,7 +309,8 @@ fn safe_tag(tag: &str) -> bool {
 /// Downloads larp's documentation for `tag` from GitHub. (Never on the
 /// network in the unit tests.)
 pub fn fetch_doc(tag: &str) -> Result<String, String> {
-    if cfg!(test) {
+    // (The real-update test run by hand names its folder in this variable.)
+    if cfg!(test) && std::env::var_os("EMU_LAUNCHER_E2E_HOME").is_none() {
         return Err("no network in the unit tests".to_string());
     }
     if !safe_tag(tag) {
@@ -443,7 +444,7 @@ pub const MANAGED: [Managed; 8] = [
     },
     Managed {
         name: "LARP_DATA_DIR",
-        summary: "A package install keeps larp's data (settings.ini, saves) in its own data folder.",
+        summary: r"larp's standard save folder (AppData\Local\larp\data), shared by every larp build and translation layer.",
         hint: "<folder>",
     },
     Managed {

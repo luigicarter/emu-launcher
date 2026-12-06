@@ -11,6 +11,8 @@ pub mod larp_release;
 pub mod larp_setup_tab;
 pub mod larp_update;
 pub mod launch;
+pub mod saves;
 pub mod self_update;
 pub mod settings;
 pub mod style;
+pub mod update_popup;

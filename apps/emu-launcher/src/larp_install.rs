@@ -172,6 +172,13 @@ impl InstallState {
         self.run.is_some()
     }
 
+    /// The running setup's stage and counts, for a progress bar.
+    pub fn progress(&self) -> Option<(Stage, u64, u64)> {
+        let run = self.run.as_ref()?;
+        let (done, total) = run.progress.counts();
+        Some((run.progress.stage(), done, total))
+    }
+
     /// What to do about the installed larp, once the newest release for the
     /// chosen build is known.
     pub fn action(&self, settings: &Settings) -> Option<Action> {
@@ -218,7 +225,7 @@ impl InstallState {
 
     /// Starts the install, update or switch the tab offers, when it offers
     /// one. Returns false when there is nothing to do.
-    pub fn start_run(&mut self, settings: &Settings, data_source: Option<PathBuf>) -> bool {
+    pub fn start_run(&mut self, settings: &Settings) -> bool {
         if self.run.is_some() || self.checking.is_some() {
             return false;
         }
@@ -232,7 +239,6 @@ impl InstallState {
             home: settings.larp_home_dir(),
             flavor: self.flavor(settings),
             downloads: settings::base_dir().join("downloads"),
-            data_source,
         };
         let progress = Arc::new(Progress::default());
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -371,12 +377,6 @@ fn open_url(url: &str) {
     if url.starts_with("https://") {
         let _ = std::process::Command::new("explorer").arg(url).spawn();
     }
-}
-
-/// larp's earlier data folder (`%LOCALAPPDATA%\larp\data`), copied on a
-/// first install.
-pub fn earlier_data_dir() -> Option<PathBuf> {
-    crate::settings::larp_ini::larp_data_dir_from(None, std::env::var_os("LOCALAPPDATA").as_deref())
 }
 
 /// Draws "larp for this PC". Returns whether settings.toml has to be saved.
@@ -528,7 +528,7 @@ pub fn install_section(
                 if action.is_none() {
                     state.start_check(settings);
                 } else {
-                    state.start_run(settings, earlier_data_dir());
+                    state.start_run(settings);
                 }
             }
             ui.horizontal(|ui| {
@@ -560,7 +560,6 @@ pub fn install_section(
 pub struct HeadlessEnv {
     pub downloads: PathBuf,
     pub log_path: PathBuf,
-    pub data_source: Option<PathBuf>,
 }
 
 /// `emu-launcher --setup-larp`: checks, and installs, updates or switches
@@ -603,7 +602,6 @@ pub fn run_headless(
         home: settings.larp_home_dir(),
         flavor,
         downloads: env.downloads.clone(),
-        data_source: env.data_source.clone(),
     };
     let progress = Progress::default();
     let result = release::run_setup(&request, releases_json, images, &progress, &mut |line| {
@@ -638,6 +636,7 @@ mod tests {
             size,
             url: String::new(),
             sha256: "0".repeat(64),
+            history: Vec::new(),
         }
     }
 
@@ -833,7 +832,7 @@ mod tests {
         assert_eq!(state.installed_exe, Some(home.join("bin").join("larp.exe")));
         assert!(state.included.is_some());
         // No release known: nothing to run.
-        assert!(!state.start_run(&settings, None));
+        assert!(!state.start_run(&settings));
         assert!(!state.running());
         // A finished check arrives through the channel.
         let (tx, rx) = channel();
@@ -1037,7 +1036,6 @@ mod tests {
         let env = HeadlessEnv {
             downloads,
             log_path: dir.path().join("logs").join("larp").join("setup-test.log"),
-            data_source: None,
         };
         // An Intel card: automatic means the standard build. Exit 0.
         let code = run_headless(

@@ -79,6 +79,13 @@ pub fn should_auto_check(
     auto && has_repo && !already_tried && update::due(now, last, AUTO_CHECK_INTERVAL)
 }
 
+/// Whether larp's releases are asked for now: at every start (once, after the
+/// GPU scan told which build fits), as long as automatic checks are on. It is
+/// one request, so there is no six-hour wait like the source clone's check.
+pub fn should_check_releases_at_start(auto: bool, scanned: bool, already_tried: bool) -> bool {
+    auto && scanned && !already_tried
+}
+
 /// Notes a finished check: stores `now` as the last check when it worked.
 /// Returns whether `last` changed (settings.toml has to be saved).
 pub fn record_check(last: &mut Option<u64>, now: u64, status: &UpdateStatus) -> bool {
@@ -184,6 +191,9 @@ pub struct SetupState {
     last_probe: Option<Instant>,
     /// larp for this PC: the release check and the one-click install.
     pub install: InstallState,
+    /// The installed package's `bin` folder, where a source build borrows
+    /// D3D12, FSR and DLSS from (read from the settings each frame).
+    runtime_source: Option<PathBuf>,
     /// The automatic release check was decided this session.
     install_auto_tried: bool,
     /// Draws "Build from source (advanced)" open (the tests read its
@@ -334,7 +344,12 @@ impl SetupState {
         let (Some(repo), Some(Plan::Steps(steps))) = (self.repo.clone(), self.plan()) else {
             return;
         };
-        let run = UpdateRun::start(&repo, steps, Some(&settings::logs_dir("larp")));
+        let run = UpdateRun::start_with_runtime(
+            &repo,
+            steps,
+            Some(&settings::logs_dir("larp")),
+            self.runtime_source.clone(),
+        );
         self.log.clear();
         self.log_path = run.log_path().map(Path::to_path_buf);
         self.run_state = Some(run.state());
@@ -356,6 +371,7 @@ impl SetupState {
         images: &dyn Fn() -> Vec<PathBuf>,
     ) -> bool {
         let mut save = false;
+        self.runtime_source = update::package_bin(&settings.larp_home_dir());
         // The clone changed (first frame, Browse, Auto): read it again.
         if repo != self.repo && !self.building() {
             self.forget_repo();
@@ -461,10 +477,11 @@ impl SetupState {
         }
         // larp for this PC: its background work, and the automatic release
         // check (once per session, after the GPU scan, when due).
-        let release_due = settings.larp_auto_check
-            && self.install.scanned
-            && !self.install_auto_tried
-            && update::due(clock.unix, settings.larp_last_check, AUTO_CHECK_INTERVAL);
+        let release_due = should_check_releases_at_start(
+            settings.larp_auto_check,
+            self.install.scanned,
+            self.install_auto_tried,
+        );
         save |= self.install.tick(settings, clock.unix);
         if self.install.scanned {
             self.install_auto_tried = true;
@@ -1581,5 +1598,15 @@ mod tests {
         // Dropping a state with a finished (or no) run is harmless.
         drop(state);
         drop(SetupState::default());
+    }
+
+    #[test]
+    fn larps_releases_are_checked_at_every_start_unless_turned_off() {
+        // No six-hour wait: a start with a fresh last-check time still checks.
+        assert!(should_check_releases_at_start(true, true, false));
+        // Not before the GPU scan, not twice in a run, not when switched off.
+        assert!(!should_check_releases_at_start(true, false, false));
+        assert!(!should_check_releases_at_start(true, true, true));
+        assert!(!should_check_releases_at_start(false, true, false));
     }
 }
