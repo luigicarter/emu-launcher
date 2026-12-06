@@ -123,11 +123,18 @@ impl Flavor {
         }
     }
 
-    /// The end of the FULL package's file name.
-    fn asset_suffix(self) -> &'static str {
+    /// Whether `name` is this build's FULL package: the AMD one ends with
+    /// `-windows-amd-full.zip`; the standard one with `-windows-nvidia-full.zip`
+    /// (older releases) or `-windows-full.zip` (v1.2.0 on: one release for all
+    /// cards, the plain Windows package is the standard build). Any case. Never
+    /// the other build's, nor Linux's, nor an UPDATE zip.
+    fn is_full_asset(self, name: &str) -> bool {
+        let name = name.to_lowercase();
         match self {
-            Flavor::Amd => "-windows-amd-full.zip",
-            Flavor::Standard => "-windows-nvidia-full.zip",
+            Flavor::Amd => name.ends_with("-windows-amd-full.zip"),
+            Flavor::Standard => {
+                name.ends_with("-windows-nvidia-full.zip") || name.ends_with("-windows-full.zip")
+            }
         }
     }
 }
@@ -293,7 +300,8 @@ pub(crate) fn parse_digest(digest: &str) -> Option<String> {
 /// Picks the release for `flavor` from the releases JSON (newest first): for
 /// the AMD build the newest non-draft release with a `*-windows-amd-FULL.zip`
 /// asset (a prerelease is fine); for the standard build the newest non-draft,
-/// non-prerelease one with a `*-windows-nvidia-FULL.zip`. An asset without a
+/// non-prerelease one with a `*-windows-nvidia-FULL.zip` or (v1.2.0 on)
+/// `*-windows-FULL.zip` ([`Flavor::is_full_asset`]). An asset without a
 /// SHA-256 digest is refused.
 pub fn pick_release(json: &str, flavor: Flavor) -> Result<ReleaseInfo, ReleaseError> {
     let releases: Vec<RawRelease> =
@@ -305,7 +313,7 @@ pub fn pick_release(json: &str, flavor: Flavor) -> Result<ReleaseInfo, ReleaseEr
                 && release
                     .assets
                     .iter()
-                    .any(|asset| asset.name.to_lowercase().ends_with(flavor.asset_suffix()))
+                    .any(|asset| flavor.is_full_asset(&asset.name))
         })
         .map(|release| ReleaseNote {
             tag: release.tag_name.clone(),
@@ -319,7 +327,7 @@ pub fn pick_release(json: &str, flavor: Flavor) -> Result<ReleaseInfo, ReleaseEr
         let Some(asset) = release
             .assets
             .iter()
-            .find(|asset| asset.name.to_lowercase().ends_with(flavor.asset_suffix()))
+            .find(|asset| flavor.is_full_asset(&asset.name))
         else {
             continue;
         };
@@ -428,7 +436,9 @@ pub struct Installed {
 /// The tag and build of a package's BUILD.txt first line
 /// (`larp v1.1.2-amd [AMD] - amd-test 3b2e99f ...`): the tag is the word after
 /// `larp`; the build is AMD when the tag contains `-amd` (`v1.1.12-amd`,
-/// `v1.1.12-amd.2`) or the line has `[AMD]`.
+/// `v1.1.12-amd.2`), or the line has `[AMD]`, the word `AMD` (`LARP v1.2.0 (FULL
+/// — Windows AMD (amd-test))`) or `amd-test`; anything else is the standard
+/// build.
 pub fn parse_build_txt(text: &str) -> Option<(String, Flavor)> {
     let line = text.lines().next()?.trim();
     let mut words = line.split_whitespace();
@@ -436,7 +446,12 @@ pub fn parse_build_txt(text: &str) -> Option<(String, Flavor)> {
         return None;
     }
     let tag = words.next()?.to_string();
-    let amd = tag.to_lowercase().contains("-amd") || line.contains("[AMD]");
+    let amd = tag.to_lowercase().contains("-amd")
+        || line.contains("[AMD]")
+        || line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "AMD")
+        || line.to_lowercase().contains("amd-test");
     Some((tag, if amd { Flavor::Amd } else { Flavor::Standard }))
 }
 
@@ -2396,5 +2411,188 @@ mod tests {
             "SHADER LINE {:?}",
             shader_line(&latest.history, &installed.tag)
         );
+    }
+
+    // -- larp v1.2.0: one release, the standard package renamed ------------------------------
+
+    /// The release list as GitHub gives it for v1.2.0 (one release for every
+    /// card, six packages) and an older one with the old names.
+    fn v12_json() -> String {
+        let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let asset = |name: &str, d: char| {
+            format!(
+                r#"{{"name":"{name}","size":1000,"browser_download_url":"https://example.invalid/{name}","digest":"{}"}}"#,
+                digest(d)
+            )
+        };
+        let v12 = [
+            asset("larp-v1.2.0-linux-FULL.zip", '1'),
+            asset("larp-v1.2.0-linux-UPDATE.zip", '2'),
+            asset("larp-v1.2.0-windows-amd-FULL.zip", '3'),
+            asset("larp-v1.2.0-windows-amd-UPDATE.zip", '4'),
+            asset("larp-v1.2.0-windows-FULL.zip", '5'),
+            asset("larp-v1.2.0-windows-UPDATE.zip", '6'),
+        ]
+        .join(",");
+        let old = [
+            asset("larp-v1.1.12-windows-nvidia-FULL.zip", '7'),
+            asset("larp-v1.1.12-windows-nvidia-UPDATE.zip", '8'),
+        ]
+        .join(",");
+        format!(
+            r#"[{{"tag_name":"v1.2.0","prerelease":false,"draft":false,"body":"","assets":[{v12}]}},
+                {{"tag_name":"v1.1.12","prerelease":false,"draft":false,"body":"","assets":[{old}]}}]"#
+        )
+    }
+
+    #[test]
+    fn the_renamed_standard_package_and_the_amd_one_are_both_found_for_v1_2_0() {
+        let json = v12_json();
+        let standard = pick_release(&json, Flavor::Standard).expect("a release");
+        assert_eq!(standard.tag, "v1.2.0");
+        assert_eq!(standard.asset_name, "larp-v1.2.0-windows-FULL.zip");
+        assert_eq!(standard.sha256, "5".repeat(64));
+        let amd = pick_release(&json, Flavor::Amd).expect("a release");
+        assert_eq!(amd.tag, "v1.2.0");
+        assert_eq!(amd.asset_name, "larp-v1.2.0-windows-amd-FULL.zip");
+        assert_eq!(amd.sha256, "3".repeat(64));
+        // Both builds' history holds v1.2.0 and the older release (for the
+        // standard build, which has the old name there too) only once each.
+        assert_eq!(
+            standard
+                .history
+                .iter()
+                .map(|n| n.tag.as_str())
+                .collect::<Vec<_>>(),
+            ["v1.2.0", "v1.1.12"]
+        );
+    }
+
+    #[test]
+    fn an_older_release_with_the_old_name_still_matches_the_standard_build_and_linux_never_does() {
+        let older_only = r#"[{"tag_name":"v1.1.12","prerelease":false,"draft":false,"assets":[
+            {"name":"larp-v1.1.12-windows-nvidia-full.zip","size":1,"browser_download_url":"u","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]"#;
+        let found = pick_release(older_only, Flavor::Standard).expect("a release");
+        assert_eq!(found.asset_name, "larp-v1.1.12-windows-nvidia-full.zip");
+        assert_eq!(
+            pick_release(older_only, Flavor::Amd),
+            Err(ReleaseError::NoRelease(Flavor::Amd))
+        );
+        // Linux packages and UPDATE zips are no package for either build.
+        let linux_only = r#"[{"tag_name":"v1.2.0","prerelease":false,"draft":false,"assets":[
+            {"name":"larp-v1.2.0-linux-FULL.zip","size":1,"browser_download_url":"u","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            {"name":"larp-v1.2.0-windows-UPDATE.zip","size":1,"browser_download_url":"u","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            {"name":"larp-v1.2.0-windows-amd-UPDATE.zip","size":1,"browser_download_url":"u","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]"#;
+        for flavor in [Flavor::Standard, Flavor::Amd] {
+            assert_eq!(
+                pick_release(linux_only, flavor),
+                Err(ReleaseError::NoRelease(flavor))
+            );
+        }
+        // Each build's test of a name on its own.
+        assert!(Flavor::Standard.is_full_asset("larp-v1.2.0-windows-FULL.zip"));
+        assert!(Flavor::Standard.is_full_asset("LARP-V1.2.0-WINDOWS-NVIDIA-FULL.ZIP"));
+        assert!(!Flavor::Standard.is_full_asset("larp-v1.2.0-windows-amd-FULL.zip"));
+        assert!(!Flavor::Standard.is_full_asset("larp-v1.2.0-linux-FULL.zip"));
+        assert!(Flavor::Amd.is_full_asset("larp-v1.2.0-windows-amd-FULL.zip"));
+        assert!(!Flavor::Amd.is_full_asset("larp-v1.2.0-windows-FULL.zip"));
+    }
+
+    #[test]
+    fn the_new_build_txt_lines_name_the_build() {
+        assert_eq!(
+            parse_build_txt("LARP v1.2.0 (FULL — Windows AMD (amd-test))"),
+            Some(("v1.2.0".to_string(), Flavor::Amd))
+        );
+        for standard in [
+            "LARP v1.2.0 (FULL — Windows (main))",
+            "LARP v1.2.0 (FULL — Windows NVIDIA (main))",
+            "larp v1.1.12 [NVIDIA] - x",
+        ] {
+            assert_eq!(
+                parse_build_txt(standard).map(|(_, build)| build),
+                Some(Flavor::Standard),
+                "{standard}"
+            );
+        }
+        // The older forms still read as AMD.
+        assert_eq!(
+            parse_build_txt("larp v1.1.2 [AMD] - amd-test 3b2e99f").map(|(_, b)| b),
+            Some(Flavor::Amd)
+        );
+        assert_eq!(
+            parse_build_txt("larp v1.1.12-amd.2 - x").map(|(_, b)| b),
+            Some(Flavor::Amd)
+        );
+        // A word that merely contains the letters is not the AMD word.
+        assert_eq!(
+            parse_build_txt("larp v1.2.0 (FULL — Windows Hamdan)").map(|(_, b)| b),
+            Some(Flavor::Standard)
+        );
+    }
+
+    #[test]
+    fn v1_2_0_is_an_update_for_an_older_standard_install_and_current_for_an_amd_one() {
+        assert_eq!(
+            decide(
+                Some(&installed("v1.1.12", Flavor::Standard)),
+                &latest("v1.2.0", Flavor::Standard),
+                Flavor::Standard
+            ),
+            Action::Update
+        );
+        assert_eq!(
+            decide(
+                Some(&installed("v1.2.0", Flavor::Amd)),
+                &latest("v1.2.0", Flavor::Amd),
+                Flavor::Amd
+            ),
+            Action::UpToDate
+        );
+        // An AMD install read from the new BUILD.txt line is current too.
+        let (tag, build) =
+            parse_build_txt("LARP v1.2.0 (FULL — Windows AMD (amd-test))").expect("parsed");
+        assert_eq!(
+            decide(
+                Some(&installed(&tag, build)),
+                &latest("v1.2.0", Flavor::Amd),
+                Flavor::Amd
+            ),
+            Action::UpToDate
+        );
+    }
+
+    #[test]
+    fn the_real_v1_2_0_note_says_the_first_start_recompiles_everything() {
+        let note = "> **Shader Cache Impact vs `v1.1.12`: FULL.** The first start after updating recompiles the shader cache once (allow several minutes on the first launch). Later starts are fast again.";
+        assert_eq!(parse_shader_cache(note), Some(ShaderCache::Full));
+        let history = [
+            ReleaseNote {
+                tag: "v1.2.0".into(),
+                shader: parse_shader_cache(note),
+            },
+            ReleaseNote {
+                tag: "v1.1.12".into(),
+                shader: Some(ShaderCache::Full),
+            },
+        ];
+        assert_eq!(
+            shader_line(&history, "v1.1.12"),
+            Some("First launch after updating recompiles all shaders (a few minutes)")
+        );
+    }
+
+    /// Both builds' newest release from the live API (read only). Run with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "asks GitHub for larp's releases"]
+    fn the_real_latest_release_for_both_builds() {
+        for flavor in [Flavor::Standard, Flavor::Amd] {
+            let latest = check_latest(flavor).expect("the latest release");
+            println!(
+                "LATEST {:?}: {} asset={} size={} sha256={}",
+                flavor, latest.tag, latest.asset_name, latest.size, latest.sha256
+            );
+        }
     }
 }
