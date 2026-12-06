@@ -400,8 +400,12 @@ impl LarpPage {
                     BrowseTarget::GameExe if picked.is_file() => {
                         settings.game_exe = Some(picked);
                     }
-                    BrowseTarget::LarpExe if picked.is_file() => {
-                        settings.larp_exe = Some(picked);
+                    // A package's larp.exe (or its folder) also becomes the
+                    // install folder, so Setup updates that copy in place.
+                    BrowseTarget::LarpExe => {
+                        if let Err(why) = crate::larp_location::apply_browsed(settings, &picked) {
+                            self.launch_error = Some(why);
+                        }
                     }
                     _ => {}
                 }

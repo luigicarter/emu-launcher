@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 
+use crate::larp_location::{self as location, Candidate, Kind};
 use crate::larp_release::{
     self as release, Action, Flavor, Included, Installed, Outcome, Progress, ReleaseError,
     ReleaseInfo, SetupRequest, Stage,
@@ -109,6 +110,23 @@ pub fn other_larp_exe(settings: &Settings, installed: Option<&Path>) -> Option<P
     (norm(chosen) != norm(installed)).then(|| chosen.clone())
 }
 
+/// What a failed check or download says when GitHub could not be reached or
+/// answered with something unusable: calm, and the same for every cause.
+pub const UNREACHABLE: &str = "Couldn't reach GitHub; try again later.";
+
+/// The line for a failed check or download: [`UNREACHABLE`] when it is about
+/// reaching GitHub (no network, a missing repository, rate limits, an answer
+/// that is not the releases list), else what went wrong.
+pub fn calm_error(error: &ReleaseError) -> String {
+    match error {
+        ReleaseError::Network(_)
+        | ReleaseError::RateLimited(_)
+        | ReleaseError::Http(_)
+        | ReleaseError::Parse(_) => UNREACHABLE.to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// The folder to store for a picked install folder: `None` (the default)
 /// when it is the default home.
 pub fn home_choice(picked: PathBuf, default_home: &Path) -> Option<PathBuf> {
@@ -151,14 +169,36 @@ pub struct InstallState {
     pub installed_exe: Option<PathBuf>,
     pub included: Option<Included>,
     home_seen: Option<PathBuf>,
+    /// larp is a source build: the one-click download is not what updates it.
+    pub source_active: bool,
+    /// The check in flight was asked for by the user (an automatic one fails
+    /// silently).
+    check_manual: bool,
+    /// larp installs found in the usual places (when none is set), once.
+    pub detected: Option<Vec<Candidate>>,
+    detect_rx: Option<Receiver<Vec<Candidate>>>,
+    /// A folder was picked for the install: the run starts when the newest
+    /// release is known.
+    pending_run: bool,
+    /// What the last pick said (the folder rule applied, or why not).
+    pub message: Option<(Tone, String)>,
     /// The last run's result line (good) or error.
     pub result: Option<Result<String, String>>,
     /// The log of the last run.
     pub log: Vec<String>,
     checking: Option<Receiver<Result<ReleaseInfo, ReleaseError>>>,
     run: Option<Run>,
-    browse: Option<Receiver<Option<PathBuf>>>,
+    pick: Option<(Pick, Receiver<Option<PathBuf>>)>,
     last_read: Option<std::time::Instant>,
+}
+
+/// What a folder picker is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    /// "Install larp…": where the download goes.
+    InstallHere,
+    /// "I already have larp…" / "Use a different larp…" / "Find it…".
+    HaveLarp,
 }
 
 impl InstallState {
@@ -186,6 +226,9 @@ impl InstallState {
     /// What to do about the installed larp, once the newest release for the
     /// chosen build is known.
     pub fn action(&self, settings: &Settings) -> Option<Action> {
+        if self.source_active {
+            return None;
+        }
         let latest = self.latest.as_ref()?;
         let flavor = self.flavor(settings);
         // A check made for the other build says nothing about this one.
@@ -215,7 +258,10 @@ impl InstallState {
     }
 
     /// Asks GitHub for the newest release of the chosen build (on a thread).
-    pub fn start_check(&mut self, settings: &Settings) {
+    /// `manual`: the user asked (Check now, Install…): a failure is told, as
+    /// one calm line. The automatic check at start fails silently and tries
+    /// again at the next start.
+    pub fn start_check(&mut self, settings: &Settings, manual: bool) {
         if self.checking.is_some() || self.run.is_some() {
             return;
         }
@@ -224,11 +270,14 @@ impl InstallState {
         std::thread::spawn(move || {
             let _ = tx.send(release::check_latest(flavor));
         });
+        self.check_manual = manual;
         self.checking = Some(rx);
     }
 
     /// Starts the install, update or switch the tab offers, when it offers
-    /// one. Returns false when there is nothing to do.
+    /// one. Returns false when there is nothing to do. The target is the
+    /// active install ([`Settings::larp_install_root`]): an existing package is
+    /// updated where it is.
     pub fn start_run(&mut self, settings: &Settings) -> bool {
         if self.run.is_some() || self.checking.is_some() {
             return false;
@@ -239,11 +288,7 @@ impl InstallState {
         ) {
             return false;
         }
-        let request = SetupRequest {
-            home: settings.larp_home_dir(),
-            flavor: self.flavor(settings),
-            downloads: settings::base_dir().join("downloads"),
-        };
+        let request = self.setup_request(settings);
         let progress = Arc::new(Progress::default());
         let log = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = channel();
@@ -270,6 +315,16 @@ impl InstallState {
         true
     }
 
+    /// What an install, update or switch is asked to do: the active install
+    /// ([`Settings::larp_install_root`]) gets the chosen build.
+    pub fn setup_request(&self, settings: &Settings) -> SetupRequest {
+        SetupRequest {
+            home: settings.larp_install_root(),
+            flavor: self.flavor(settings),
+            downloads: settings::base_dir().join("downloads"),
+        }
+    }
+
     /// Cancels a running setup (it stops while downloading or unpacking).
     pub fn cancel(&mut self) {
         if let Some(run) = &self.run {
@@ -277,28 +332,80 @@ impl InstallState {
         }
     }
 
-    fn start_browse(&mut self) {
-        if self.browse.is_some() {
+    /// Opens a folder picker (on its own thread) for `what`, starting in
+    /// `start`.
+    fn start_pick(&mut self, what: Pick, start: Option<PathBuf>) {
+        if self.pick.is_some() {
             return;
         }
         let (tx, rx) = channel();
         let _ = std::thread::Builder::new()
-            .name("emu-browse-home".into())
+            .name("emu-pick-larp".into())
             .spawn(move || {
-                let picked = rfd::FileDialog::new()
-                    .set_title("Pick the folder larp is installed in")
-                    .pick_folder();
-                let _ = tx.send(picked);
+                let mut dialog = rfd::FileDialog::new().set_title(match what {
+                    Pick::InstallHere => "Pick the folder larp goes in (an empty folder is best)",
+                    Pick::HaveLarp => "Pick the folder you already have larp in",
+                });
+                if let Some(start) = start.filter(|dir| dir.is_dir()) {
+                    dialog = dialog.set_directory(start);
+                }
+                let _ = tx.send(dialog.pick_folder());
             });
-        self.browse = Some(rx);
+        self.pick = Some((what, rx));
+    }
+
+    /// Takes in the folder a picker returned.
+    fn picked(&mut self, what: Pick, picked: &Path, settings: &mut Settings) -> bool {
+        match what {
+            Pick::InstallHere => match location::install_target(picked) {
+                Ok(target) => {
+                    location::apply_install_target(settings, &target);
+                    self.message = target.note.clone().map(|note| (Tone::Muted, note));
+                    self.result = None;
+                    self.pending_run = true;
+                    true
+                }
+                Err(why) => {
+                    self.message = Some((Tone::Bad, why));
+                    false
+                }
+            },
+            Pick::HaveLarp => match location::validate_existing(picked) {
+                Ok(found) => {
+                    location::apply_found(settings, &found);
+                    self.message = None;
+                    self.result = None;
+                    self.home_seen = None;
+                    true
+                }
+                Err(why) => {
+                    self.message = Some((Tone::Bad, why));
+                    false
+                }
+            },
+        }
+    }
+
+    /// Uses one of the installs the scan found.
+    pub fn use_candidate(&mut self, settings: &mut Settings, candidate: &Candidate) {
+        location::apply_found(
+            settings,
+            &location::Found::Package {
+                root: candidate.root.clone(),
+            },
+        );
+        self.message = None;
+        self.home_seen = None;
     }
 
     /// Collects finished work. Returns whether settings.toml changed (the
-    /// last-check time, a picked install folder).
+    /// last-check time, a picked folder).
     pub fn tick(&mut self, settings: &mut Settings, now_unix: u64) -> bool {
         let mut save = false;
+        let kind = location::classify(settings);
+        self.source_active = matches!(kind, Kind::Source { .. });
         // The install folder, read at most once a second and after a run.
-        let home = settings.larp_home_dir();
+        let home = settings.larp_install_root();
         let stale = self
             .last_read
             .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
@@ -317,7 +424,12 @@ impl InstallState {
                     self.checking = None;
                 }
                 Ok(Err(error)) => {
-                    self.check_error = Some(error.to_string());
+                    // An automatic check says nothing (the last known state
+                    // stays, the time of the last check is not touched, the
+                    // next start tries again); the user's own says so calmly.
+                    if self.check_manual {
+                        self.check_error = Some(calm_error(&error));
+                    }
                     self.checking = None;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -333,7 +445,7 @@ impl InstallState {
                     self.finished_ok = result.is_ok();
                     self.result = Some(match result {
                         Ok(outcome) => Ok(outcome.summary()),
-                        Err(error) => Err(error.to_string()),
+                        Err(error) => Err(calm_error(&error)),
                     });
                     self.run = None;
                     // What is installed has changed: read it again now.
@@ -343,15 +455,51 @@ impl InstallState {
                 Err(TryRecvError::Disconnected) => self.run = None,
             }
         }
-        if let Some(rx) = &self.browse {
+        if let Some((what, rx)) = &self.pick {
+            let what = *what;
             match rx.try_recv() {
                 Ok(Some(picked)) => {
-                    settings.larp_home = home_choice(picked, &settings::larp_home());
-                    self.browse = None;
-                    save = true;
+                    self.pick = None;
+                    save |= self.picked(what, &picked, settings);
                 }
-                Ok(None) | Err(TryRecvError::Disconnected) => self.browse = None,
+                Ok(None) | Err(TryRecvError::Disconnected) => self.pick = None,
                 Err(TryRecvError::Empty) => {}
+            }
+        }
+        // A folder was picked for the install: go on once the newest release
+        // is known (asking for it when it is not).
+        if self.pending_run && self.run.is_none() && self.checking.is_none() {
+            match self.action(settings) {
+                Some(Action::Install | Action::Update | Action::Switch) => {
+                    self.pending_run = false;
+                    self.start_run(settings);
+                }
+                Some(Action::UpToDate) => self.pending_run = false,
+                None if self.check_error.is_some() => self.pending_run = false,
+                None => self.start_check(settings, true),
+            }
+        }
+        // Nothing set: look for a larp the user forgot about, once, in the
+        // usual places (no recursion; failures are silent).
+        let lost = matches!(kind, Kind::None | Kind::Missing { .. });
+        if lost && self.detected.is_none() && self.detect_rx.is_none() && !cfg!(test) {
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(location::detect(&location::default_bases()));
+            });
+            self.detect_rx = Some(rx);
+        }
+        if let Some(rx) = &self.detect_rx {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.detected = Some(found);
+                    self.detect_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.detected = Some(Vec::new());
+                    self.detect_rx = None;
+                }
             }
         }
         save
@@ -359,7 +507,11 @@ impl InstallState {
 
     /// Wants repaints while something runs.
     pub fn busy(&self) -> bool {
-        self.checking.is_some() || self.run.is_some()
+        self.checking.is_some()
+            || self.run.is_some()
+            || self.pick.is_some()
+            || self.pending_run
+            || self.detect_rx.is_some()
     }
 }
 
@@ -384,6 +536,46 @@ fn open_url(url: &str) {
     }
 }
 
+/// The text of the install button: the tag and size once the newest release is
+/// known.
+pub fn install_button_label(latest: Option<&ReleaseInfo>, flavor: Flavor) -> String {
+    match latest {
+        Some(latest) if latest.flavor == flavor => {
+            format!("Install larp {} ({} MB)…", latest.tag, latest.size_mb())
+        }
+        _ => "Install larp…".to_string(),
+    }
+}
+
+/// Where a picker opens: the parent of the default folder for an install, the
+/// parent of what is there for finding larp.
+fn pick_start(settings: &Settings, what: Pick) -> Option<PathBuf> {
+    match what {
+        Pick::InstallHere => settings::larp_home().parent().map(Path::to_path_buf),
+        Pick::HaveLarp => settings
+            .larp_install_root()
+            .parent()
+            .map(Path::to_path_buf)
+            .or_else(|| Some(settings::documents_dir())),
+    }
+}
+
+/// The scan's finds, each with its button. Returns whether one was used.
+fn found_list(ui: &mut egui::Ui, state: &mut InstallState, settings: &mut Settings) -> bool {
+    let mut used = false;
+    let found = state.detected.clone().unwrap_or_default();
+    for candidate in &found {
+        ui.horizontal(|ui| {
+            small(ui, candidate.text(), Tone::Normal);
+            if ui.small_button("Use this one").clicked() {
+                state.use_candidate(settings, candidate);
+                used = true;
+            }
+        });
+    }
+    used
+}
+
 /// Draws "larp for this PC". Returns whether settings.toml has to be saved.
 pub fn install_section(
     ui: &mut egui::Ui,
@@ -392,10 +584,11 @@ pub fn install_section(
 ) -> bool {
     let mut save = false;
     let flavor = state.flavor(settings);
-    let home = settings.larp_home_dir();
+    let kind = location::classify(settings);
+    let root = settings.larp_install_root();
     style::group(ui, |ui| {
         ui.label(egui::RichText::new("larp for this PC").strong());
-        let busy = state.running();
+        let busy = state.running() || state.pending_run;
         // The GPU and the build.
         let gpu = match (&state.gpu_name, state.scanned) {
             (Some(name), _) => name.clone(),
@@ -432,77 +625,167 @@ pub fn install_section(
                     });
             });
         });
-        // The install folder.
-        ui.horizontal(|ui| {
-            ui.label("Install folder");
-            let color = style::muted(ui);
-            ui.label(
-                egui::RichText::new(settings::truncate_middle(&home.display().to_string(), 50))
-                    .small()
-                    .color(color),
-            )
-            .on_hover_text(home.display().to_string());
-        });
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!busy, egui::Button::new("Browse folder…"))
-                .clicked()
-            {
-                state.start_browse();
-            }
-            if ui.button("Open folder").clicked() {
-                open_folder(&home);
-            }
-        });
-        // Installed and latest.
-        match &state.installed {
-            Some(installed) => {
+        match &kind {
+            Kind::Source { clone, .. } => {
+                // A source build: updated by "Update & build" below, never by
+                // the download.
+                ui.add_space(2.0);
+                ui.label(format!(
+                    "Your larp is a source build at {}",
+                    clone.display()
+                ));
                 small(
                     ui,
-                    format!(
-                        "Installed: {} ({} build)",
-                        installed.tag,
-                        installed.build.label()
-                    ),
-                    Tone::Normal,
+                    "Update it with Update & build under Build from source.",
+                    Tone::Muted,
                 );
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Switch to the official download…"))
+                    .clicked()
+                {
+                    let start = pick_start(settings, Pick::InstallHere);
+                    state.start_pick(Pick::InstallHere, start);
+                }
             }
-            None => small(ui, "Installed: not installed", Tone::Muted),
-        }
-        match (&state.latest, &state.check_error) {
-            (Some(latest), _) if latest.flavor == flavor => {
+            Kind::Missing { old } => {
+                ui.add_space(2.0);
+                small(ui, location::moved_message(old), Tone::Warn);
                 ui.horizontal(|ui| {
-                    small(
-                        ui,
-                        format!("Latest: {} · {}", latest.tag, latest.date()),
-                        Tone::Normal,
-                    );
-                    if ui.link("release page").clicked() {
-                        open_url(&latest.html_url);
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Find it…"))
+                        .clicked()
+                    {
+                        let start = pick_start(settings, Pick::HaveLarp);
+                        state.start_pick(Pick::HaveLarp, start);
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Install again…"))
+                        .clicked()
+                    {
+                        let start = pick_start(settings, Pick::InstallHere);
+                        state.start_pick(Pick::InstallHere, start);
+                    }
+                });
+                save |= found_list(ui, state, settings);
+            }
+            Kind::None => {
+                small(ui, "larp is not installed", Tone::Muted);
+                ui.add_space(2.0);
+                match (&state.latest, &state.check_error) {
+                    (Some(latest), _) if latest.flavor == flavor => {
+                        ui.horizontal(|ui| {
+                            small(
+                                ui,
+                                format!("Latest: {} · {}", latest.tag, latest.date()),
+                                Tone::Normal,
+                            );
+                            if ui.link("release page").clicked() {
+                                open_url(&latest.html_url);
+                            }
+                        });
+                    }
+                    (_, Some(error)) => small(ui, error.clone(), Tone::Muted),
+                    _ => {}
+                }
+                ui.horizontal(|ui| {
+                    let label = install_button_label(state.latest.as_ref(), flavor);
+                    let button = egui::Button::new(egui::RichText::new(label).strong());
+                    if ui.add_enabled(!busy, button).clicked() {
+                        let start = pick_start(settings, Pick::InstallHere);
+                        state.start_pick(Pick::InstallHere, start);
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("I already have larp…"))
+                        .clicked()
+                    {
+                        let start = pick_start(settings, Pick::HaveLarp);
+                        state.start_pick(Pick::HaveLarp, start);
+                    }
+                });
+                save |= found_list(ui, state, settings);
+            }
+            Kind::Package { .. } | Kind::Custom { .. } => {
+                // The install folder: where the package is, wherever that is.
+                ui.horizontal(|ui| {
+                    ui.label("Install folder");
+                    let color = style::muted(ui);
+                    ui.label(
+                        egui::RichText::new(settings::truncate_middle(
+                            &root.display().to_string(),
+                            50,
+                        ))
+                        .small()
+                        .color(color),
+                    )
+                    .on_hover_text(root.display().to_string());
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Open folder").clicked() {
+                        open_folder(&root);
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Use a different larp…"))
+                        .clicked()
+                    {
+                        let start = pick_start(settings, Pick::HaveLarp);
+                        state.start_pick(Pick::HaveLarp, start);
                     }
                 });
             }
-            (_, Some(error)) => small(ui, error.clone(), Tone::Warn),
-            _ => small(ui, "Latest: not checked yet", Tone::Muted),
         }
-        if let Some(included) = &state.included {
-            small(ui, included_text(included), Tone::Muted);
-        }
-        if let Some(other) = other_larp_exe(settings, state.installed_exe.as_deref()) {
-            small(
-                ui,
-                format!(
-                    "The launcher is set to use another larp.exe ({}), not the installed one.",
-                    other.display()
-                ),
-                Tone::Warn,
-            );
-            if ui.button("Use the installed larp").clicked() {
-                settings.larp_exe = None;
-                save = true;
+        if matches!(kind, Kind::Package { .. } | Kind::Custom { .. }) {
+            // Installed and latest.
+            match &state.installed {
+                Some(installed) => {
+                    small(
+                        ui,
+                        format!(
+                            "Installed: {} ({} build)",
+                            installed.tag,
+                            installed.build.label()
+                        ),
+                        Tone::Normal,
+                    );
+                }
+                None => small(ui, "Installed: not installed", Tone::Muted),
+            }
+            match (&state.latest, &state.check_error) {
+                (Some(latest), _) if latest.flavor == flavor => {
+                    ui.horizontal(|ui| {
+                        small(
+                            ui,
+                            format!("Latest: {} · {}", latest.tag, latest.date()),
+                            Tone::Normal,
+                        );
+                        if ui.link("release page").clicked() {
+                            open_url(&latest.html_url);
+                        }
+                    });
+                }
+                (_, Some(error)) => small(ui, error.clone(), Tone::Muted),
+                _ => small(ui, "Latest: not checked yet", Tone::Muted),
+            }
+            if let Some(included) = &state.included {
+                small(ui, included_text(included), Tone::Muted);
+            }
+            if let Some(other) = other_larp_exe(settings, state.installed_exe.as_deref()) {
+                small(
+                    ui,
+                    format!(
+                        "The launcher is set to use another larp.exe ({}), not the installed one.",
+                        other.display()
+                    ),
+                    Tone::Warn,
+                );
+                if ui.button("Use the installed larp").clicked() {
+                    settings.larp_exe = None;
+                    save = true;
+                }
             }
         }
         // The one button, or the progress.
+        let has_primary = matches!(kind, Kind::Package { .. } | Kind::Custom { .. });
         ui.add_space(4.0);
         if let Some(run) = &state.run {
             let (done, total) = run.progress.counts();
@@ -523,7 +806,7 @@ pub fn install_section(
             {
                 state.cancel();
             }
-        } else {
+        } else if has_primary {
             let action = state.action(settings);
             let (label, enabled) = primary_label(action, state.latest.as_ref(), flavor);
             let enabled = enabled && !state.checking();
@@ -531,7 +814,7 @@ pub fn install_section(
                 .min_size(egui::vec2(ui.available_width(), 30.0));
             if ui.add_enabled(enabled, button).clicked() {
                 if action.is_none() {
-                    state.start_check(settings);
+                    state.start_check(settings, true);
                 } else {
                     state.start_run(settings);
                 }
@@ -541,16 +824,25 @@ pub fn install_section(
                     .add_enabled(!state.checking(), egui::Button::new("Check now"))
                     .clicked()
                 {
-                    state.start_check(settings);
+                    state.start_check(settings, true);
                 }
                 if state.checking() {
                     ui.add(egui::Spinner::new().size(14.0));
                     small(ui, "Checking…", Tone::Muted);
                 }
             });
+        } else if state.checking() || state.pending_run {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                small(ui, "Getting ready…", Tone::Muted);
+            });
+        }
+        if let Some((tone, text)) = &state.message {
+            small(ui, text.clone(), *tone);
         }
         match &state.result {
             Some(Ok(line)) => small(ui, line.clone(), Tone::Good),
+            Some(Err(error)) if error == UNREACHABLE => small(ui, error.clone(), Tone::Muted),
             Some(Err(error)) => small(ui, format!("Failed: {error}"), Tone::Bad),
             None => {}
         }
@@ -601,10 +893,38 @@ pub fn run_headless(
             LarpBuild::Auto => "automatic",
             _ => "chosen",
         },
-        settings.larp_home_dir().display()
+        settings.larp_install_root().display()
     ));
+    // The active install is updated in place; with none, the install folder
+    // of the settings gets it (this mode cannot ask).
+    match location::classify(settings) {
+        Kind::Package { root } => {
+            write(&format!("updating the larp install at {}", root.display()))
+        }
+        Kind::Source { clone, .. } => {
+            write(&format!(
+                "your larp is a source build at {}; it is updated with Update & build in the Setup tab, not here",
+                clone.display()
+            ));
+            return 0;
+        }
+        Kind::Custom { exe } => write(&format!(
+            "larp.exe is {}, not a release install; using the install folder {}",
+            exe.display(),
+            settings.larp_install_root().display()
+        )),
+        Kind::Missing { old } => write(&format!(
+            "{}; installing into {}",
+            location::moved_message(&old),
+            settings.larp_install_root().display()
+        )),
+        Kind::None => write(&format!(
+            "no larp found; installing into {}",
+            settings.larp_install_root().display()
+        )),
+    }
     let request = SetupRequest {
-        home: settings.larp_home_dir(),
+        home: settings.larp_install_root(),
         flavor,
         downloads: env.downloads.clone(),
     };
@@ -850,20 +1170,28 @@ mod tests {
         );
         assert_eq!(settings.larp_last_check, Some(1_800_000_000));
         assert_eq!(state.action(&settings), Some(Action::Update));
-        // A failed check shows its text and is not remembered.
+        // An automatic check that fails says nothing and is not remembered.
         let (tx, rx) = channel();
         tx.send(Err(ReleaseError::RateLimited(
             "try again in about 5 min".into(),
         )))
         .expect("sent");
         state.checking = Some(rx);
+        state.check_manual = false;
         assert!(!state.tick(&mut settings, 1_800_000_500));
         assert_eq!(settings.larp_last_check, Some(1_800_000_000));
-        assert!(
-            state
-                .check_error
-                .as_deref()
-                .is_some_and(|e| e.contains("limiting requests"))
+        assert_eq!(state.check_error, None);
+        // One the user asked for says so, calmly (and is not remembered).
+        let (tx, rx) = channel();
+        tx.send(Err(ReleaseError::RateLimited("soon".into())))
+            .expect("sent");
+        state.checking = Some(rx);
+        state.check_manual = true;
+        assert!(!state.tick(&mut settings, 1_800_000_600));
+        assert_eq!(settings.larp_last_check, Some(1_800_000_000));
+        assert_eq!(
+            state.check_error.as_deref(),
+            Some("Couldn't reach GitHub; try again later.")
         );
     }
 
@@ -896,8 +1224,10 @@ mod tests {
     #[test]
     fn the_section_shows_the_gpu_the_build_the_folder_and_the_one_button() {
         let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        std::fs::create_dir_all(&home).expect("an empty install folder");
         let mut settings = Settings {
-            larp_home: Some(dir.path().join("larp")),
+            larp_home: Some(home.clone()),
             ..Default::default()
         };
         let mut state = InstallState {
@@ -907,18 +1237,42 @@ mod tests {
             ..Default::default()
         };
         state.tick(&mut settings, 0);
-        // Not installed, nothing checked.
+        // Nothing installed: it asks where, with the two buttons.
         let text = drawn(&mut state, &mut settings);
         assert!(text.lines().any(|l| l == "larp for this PC"), "{text}");
         assert!(text.contains("GPU: AMD Radeon RX 9070 XT"), "{text}");
         assert!(text.contains("Automatic (AMD)"), "{text}");
+        assert!(text.contains("larp is not installed"), "{text}");
+        assert!(text.lines().any(|l| l == "Install larp…"), "{text}");
+        assert!(text.lines().any(|l| l == "I already have larp…"), "{text}");
+        assert!(!text.contains("Browse folder…"), "{text}");
+        state.latest = Some(info("v1.1.2-amd", Flavor::Amd, 121_000_000));
+        let text = drawn(&mut state, &mut settings);
+        assert!(
+            text.lines()
+                .any(|l| l == "Install larp v1.1.2-amd (121 MB)…"),
+            "{text}"
+        );
+        state.latest = None;
+        // A package there: the install folder row, Open folder and the other
+        // larp button; nothing checked yet.
+        std::fs::create_dir_all(home.join("bin")).expect("bin");
+        std::fs::write(home.join("bin").join("larp.exe"), b"MZ").expect("exe");
+        std::fs::write(
+            home.join("BUILD.txt"),
+            "larp v1.0.0 [AMD] - x
+",
+        )
+        .expect("build");
+        let text = drawn(&mut state, &mut settings);
         assert!(text.contains("Installed: not installed"), "{text}");
         assert!(text.contains("Latest: not checked yet"), "{text}");
         assert!(text.lines().any(|l| l == "Find the latest larp"), "{text}");
         assert!(
-            text.contains("Browse folder…") && text.contains("Open folder"),
+            text.contains("Use a different larp…") && text.contains("Open folder"),
             "{text}"
         );
+        assert!(!text.contains("Browse folder…"), "{text}");
         // After a check: the install button with the size.
         state.latest = Some(info("v1.1.2-amd", Flavor::Amd, 121_000_000));
         let text = drawn(&mut state, &mut settings);
@@ -1118,6 +1472,501 @@ mod tests {
             std::fs::read_to_string(&env.log_path)
                 .expect("log")
                 .contains("failed: unexpected answer")
+        );
+    }
+
+    // -- where larp goes ------------------------------------------------------------------
+
+    /// A releases list for the standard build at `tag`, whose zip (with the
+    /// package's folder layout) is already in `downloads`.
+    fn release_with_zip(dir: &Path, tag: &str) -> (String, PathBuf) {
+        let zip_path = dir.join("pkg.zip");
+        {
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip_path).expect("zip"));
+            for (name, content) in [
+                ("Larp/BUILD.txt", format!("larp {tag} [NVIDIA] - x\n")),
+                ("Larp/bin/larp.exe", "MZ new".to_string()),
+            ] {
+                writer
+                    .start_file(name, zip::write::SimpleFileOptions::default())
+                    .expect("entry");
+                writer.write_all(content.as_bytes()).expect("content");
+            }
+            writer.finish().expect("finished");
+        }
+        let digest = release::sha256_file(&zip_path).expect("hash");
+        let downloads = dir.join("downloads");
+        std::fs::create_dir_all(&downloads).expect("downloads");
+        std::fs::copy(
+            &zip_path,
+            downloads.join(format!("larp-{tag}-windows-nvidia-FULL.zip")),
+        )
+        .expect("copy");
+        let json = format!(
+            r#"[{{"tag_name":"{tag}","prerelease":false,"draft":false,"published_at":"2026-12-05T10:00:00Z",
+            "assets":[{{"name":"larp-{tag}-windows-nvidia-FULL.zip","size":1,
+            "browser_download_url":"https://example.invalid/x","digest":"sha256:{digest}"}}]}}]"#
+        );
+        (json, downloads)
+    }
+
+    /// An installed package (standard build) at `root` with a cache.
+    fn installed_package(root: &Path, tag: &str) {
+        std::fs::create_dir_all(root.join("bin")).expect("bin");
+        std::fs::create_dir_all(root.join("cache")).expect("cache");
+        std::fs::write(root.join("bin").join("larp.exe"), b"MZ old").expect("exe");
+        std::fs::write(root.join("cache").join("keep.txt"), b"shaders").expect("cache");
+        std::fs::write(root.join("BUILD.txt"), format!("larp {tag} [NVIDIA] - x\n"))
+            .expect("build");
+    }
+
+    #[test]
+    fn a_run_targets_the_install_that_was_moved_and_updates_it_in_place() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let moved = dir.path().join("friend").join("Larp");
+        installed_package(&moved, "v1.0.0");
+        // The launcher is pointed at the moved larp.exe; larp_home is the
+        // (empty) default.
+        let default_home = dir.path().join("default-home");
+        let settings = Settings {
+            larp_exe: Some(moved.join("bin").join("larp.exe")),
+            larp_home: Some(default_home.clone()),
+            ..Default::default()
+        };
+        let mut state = InstallState::default();
+        let mut settings_mut = settings.clone();
+        state.tick(&mut settings_mut, 0);
+        assert_eq!(
+            state.installed.as_ref().map(|i| i.tag.as_str()),
+            Some("v1.0.0")
+        );
+        // A newer release: the action is an Update, aimed at the moved root.
+        state.latest = Some(info("v1.1.2", Flavor::Standard, 1));
+        assert_eq!(state.action(&settings), Some(Action::Update));
+        assert_eq!(state.setup_request(&settings).home, moved);
+        // The engine, with the zip already downloaded: the moved root is
+        // updated, its cache stays, and no second copy appears.
+        let (json, downloads) = release_with_zip(dir.path(), "v1.1.2");
+        let request = SetupRequest {
+            downloads,
+            flavor: Flavor::Standard,
+            ..state.setup_request(&settings)
+        };
+        let outcome = release::run_setup(
+            &request,
+            Some(json),
+            &Vec::new,
+            &Progress::default(),
+            &mut |_| {},
+        )
+        .expect("updated");
+        assert!(
+            matches!(&outcome, Outcome::Updated { from, tag, .. } if from == "v1.0.0" && tag == "v1.1.2"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read(moved.join("bin").join("larp.exe")).expect("exe"),
+            b"MZ new"
+        );
+        assert_eq!(
+            std::fs::read(moved.join("cache").join("keep.txt")).expect("cache"),
+            b"shaders",
+            "the cache next to it stays"
+        );
+        assert!(
+            !default_home.exists(),
+            "nothing was installed in the default home"
+        );
+    }
+
+    #[test]
+    fn a_source_build_has_no_download_action_and_no_badge() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let clone = dir.path().join("larp-src");
+        std::fs::create_dir_all(clone.join(".git")).expect("git");
+        std::fs::write(clone.join(".larp-root"), b"").expect("root");
+        std::fs::create_dir_all(clone.join("target").join("release")).expect("release");
+        std::fs::write(clone.join("target").join("release").join("larp.exe"), b"MZ").expect("exe");
+        let mut settings = Settings {
+            larp_exe: Some(clone.join("target").join("release").join("larp.exe")),
+            larp_repo: Some(clone.clone()),
+            larp_home: Some(dir.path().join("official")),
+            ..Default::default()
+        };
+        let mut state = InstallState {
+            vendor: Some(GpuVendor::Amd),
+            scanned: true,
+            latest: Some(info("v1.1.5-amd", Flavor::Amd, 1)),
+            ..Default::default()
+        };
+        state.tick(&mut settings, 0);
+        assert!(state.source_active);
+        assert_eq!(state.action(&settings), None);
+        assert_eq!(state.available(&settings), None);
+        assert!(!state.start_run(&settings), "never installs over the clone");
+        // The card says what it is and offers the switch, not the download.
+        let text = drawn(&mut state, &mut settings);
+        assert!(
+            text.contains(&format!(
+                "Your larp is a source build at {}",
+                clone.display()
+            )),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l == "Switch to the official download…"),
+            "{text}"
+        );
+        assert!(
+            !text.lines().any(|l| l.starts_with("Install larp")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_picked_folders_are_applied_by_their_rules() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut settings = Settings {
+            larp_exe: Some(dir.path().join("stale").join("larp.exe")),
+            ..Default::default()
+        };
+        let mut state = InstallState::default();
+        // Install here: an empty folder.
+        let empty = dir.path().join("empty");
+        assert!(state.picked(Pick::InstallHere, &empty, &mut settings));
+        assert_eq!(settings.larp_home.as_deref(), Some(empty.as_path()));
+        assert_eq!(settings.larp_exe, None, "the stale exe is forgotten");
+        assert!(
+            state.pending_run,
+            "the run goes on once the release is known"
+        );
+        assert!(empty.is_dir());
+        // Install here: not empty and not larp -> Larp inside, with the note.
+        let busy = dir.path().join("Games");
+        std::fs::create_dir_all(&busy).expect("busy");
+        std::fs::write(busy.join("x.txt"), b"x").expect("file");
+        assert!(state.picked(Pick::InstallHere, &busy, &mut settings));
+        assert_eq!(settings.larp_home, Some(busy.join("Larp")));
+        let note = state.message.clone().expect("a note").1;
+        assert!(note.contains("is not empty, so larp goes into"), "{note}");
+        // A clone is refused: nothing changes.
+        let clone = dir.path().join("src");
+        std::fs::create_dir_all(clone.join(".git")).expect("git");
+        std::fs::write(clone.join(".larp-root"), b"").expect("root");
+        let before = settings.larp_home.clone();
+        assert!(!state.picked(Pick::InstallHere, &clone, &mut settings));
+        assert_eq!(settings.larp_home, before);
+        assert!(matches!(state.message, Some((Tone::Bad, _))));
+        // I already have larp: a package root is used, a folder with no larp
+        // gives a clear message.
+        let root = dir.path().join("friend").join("Larp");
+        installed_package(&root, "v1.1.2");
+        assert!(state.picked(Pick::HaveLarp, &dir.path().join("friend"), &mut settings));
+        assert_eq!(settings.larp_home.as_deref(), Some(root.as_path()));
+        assert_eq!(settings.larp_install_root(), root);
+        let nothing = dir.path().join("photos");
+        std::fs::create_dir_all(&nothing).expect("photos");
+        assert!(!state.picked(Pick::HaveLarp, &nothing, &mut settings));
+        assert!(
+            state
+                .message
+                .as_ref()
+                .is_some_and(|(_, text)| text.starts_with("No larp found in")),
+            "{:?}",
+            state.message
+        );
+        // A find from the scan.
+        let found = Candidate {
+            root: root.clone(),
+            tag: "v1.1.2".into(),
+            build: Flavor::Standard,
+        };
+        let mut other = Settings::default();
+        state.use_candidate(&mut other, &found);
+        assert_eq!(other.larp_home.as_deref(), Some(root.as_path()));
+    }
+
+    #[test]
+    fn nothing_set_shows_the_finds_and_a_moved_larp_says_so() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut settings = Settings {
+            larp_home: Some(dir.path().join("moved-home")),
+            ..Default::default()
+        };
+        let mut state = InstallState {
+            vendor: Some(GpuVendor::Amd),
+            scanned: true,
+            detected: Some(vec![Candidate {
+                root: dir.path().join("Downloads").join("Larp"),
+                tag: "v1.1.2-amd".into(),
+                build: Flavor::Amd,
+            }]),
+            ..Default::default()
+        };
+        // The install folder is gone: moved or deleted, with the two buttons
+        // and the find.
+        let text = drawn(&mut state, &mut settings);
+        assert!(
+            text.contains(&format!(
+                "larp was moved or deleted: {}",
+                dir.path().join("moved-home").display()
+            )),
+            "{text}"
+        );
+        assert!(text.lines().any(|l| l == "Find it…"), "{text}");
+        assert!(text.lines().any(|l| l == "Install again…"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "Found larp v1.1.2-amd (AMD) at {}",
+                dir.path().join("Downloads").join("Larp").display()
+            )),
+            "{text}"
+        );
+        assert!(text.lines().any(|l| l == "Use this one"), "{text}");
+        // Not set at all: the first-install buttons and the same finds.
+        let mut fresh = Settings {
+            larp_home: Some({
+                let home = dir.path().join("fresh");
+                std::fs::create_dir_all(&home).expect("home");
+                home
+            }),
+            ..Default::default()
+        };
+        let text = drawn(&mut state, &mut fresh);
+        assert!(text.lines().any(|l| l == "Install larp…"), "{text}");
+        assert!(text.lines().any(|l| l == "I already have larp…"), "{text}");
+        assert!(text.lines().any(|l| l == "Use this one"), "{text}");
+    }
+
+    #[test]
+    fn the_headless_target_is_the_active_install_else_the_install_folder() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (json, downloads) = release_with_zip(dir.path(), "v1.1.2");
+        let env = HeadlessEnv {
+            downloads,
+            log_path: dir.path().join("logs").join("setup.log"),
+        };
+        let run = |settings: &Settings| {
+            // (A finished install removes its download: put it back.)
+            std::fs::copy(
+                dir.path().join("pkg.zip"),
+                env.downloads.join("larp-v1.1.2-windows-nvidia-FULL.zip"),
+            )
+            .expect("the download is in place");
+            let code = run_headless(
+                settings,
+                Some(GpuVendor::Other),
+                &env,
+                Some(json.clone()),
+                &Vec::new,
+            );
+            (
+                code,
+                std::fs::read_to_string(&env.log_path).expect("the log"),
+            )
+        };
+        // An install elsewhere is the one updated.
+        let moved = dir.path().join("friend").join("Larp");
+        installed_package(&moved, "v1.0.0");
+        let default_home = dir.path().join("default");
+        let settings = Settings {
+            larp_exe: Some(moved.join("bin").join("larp.exe")),
+            larp_home: Some(default_home.clone()),
+            ..Default::default()
+        };
+        let (code, log) = run(&settings);
+        assert_eq!(code, 0, "{log}");
+        assert!(
+            log.contains(&format!("updating the larp install at {}", moved.display())),
+            "{log}"
+        );
+        assert!(log.contains("larp updated from v1.0.0 to v1.1.2"), "{log}");
+        assert!(!default_home.exists());
+        // Nothing found: it installs into the install folder and says so.
+        let home = dir.path().join("fresh-home");
+        std::fs::create_dir_all(&home).expect("an empty install folder");
+        let (code, log) = run(&Settings {
+            larp_home: Some(home.clone()),
+            ..Default::default()
+        });
+        assert_eq!(code, 0, "{log}");
+        assert!(
+            log.contains(&format!(
+                "no larp found; installing into {}",
+                home.display()
+            )),
+            "{log}"
+        );
+        assert!(home.join("bin").join("larp.exe").is_file());
+        // A source build is left alone.
+        let clone = dir.path().join("src");
+        std::fs::create_dir_all(clone.join(".git")).expect("git");
+        std::fs::write(clone.join(".larp-root"), b"").expect("root");
+        let (code, log) = run(&Settings {
+            larp_repo: Some(clone.clone()),
+            larp_home: Some(dir.path().join("elsewhere")),
+            ..Default::default()
+        });
+        assert_eq!(code, 0, "{log}");
+        assert!(log.contains("your larp is a source build"), "{log}");
+        assert!(!dir.path().join("elsewhere").exists());
+    }
+
+    // -- update checks fail silently -------------------------------------------------------
+
+    fn settings_with_install(dir: &Path) -> Settings {
+        let home = dir.join("larp");
+        std::fs::create_dir_all(home.join("bin")).expect("bin");
+        std::fs::write(home.join("bin").join("larp.exe"), b"MZ").expect("exe");
+        std::fs::write(home.join("BUILD.txt"), "larp v1.0.0-amd [AMD] - x\n").expect("build");
+        Settings {
+            larp_home: Some(home),
+            larp_build: LarpBuild::Amd,
+            larp_last_check: Some(1_000),
+            ..Default::default()
+        }
+    }
+
+    fn send_check(
+        state: &mut InstallState,
+        result: Result<ReleaseInfo, ReleaseError>,
+        manual: bool,
+    ) {
+        let (tx, rx) = channel();
+        tx.send(result).expect("sent");
+        state.checking = Some(rx);
+        state.check_manual = manual;
+    }
+
+    #[test]
+    fn an_automatic_check_that_fails_shows_nothing_and_is_not_remembered() {
+        for error in [
+            ReleaseError::Network("dns error".into()),
+            ReleaseError::Network("tls handshake failed".into()),
+            ReleaseError::Http(404),
+            ReleaseError::Http(403),
+            ReleaseError::Http(429),
+            ReleaseError::RateLimited("try again in about 5 min".into()),
+            ReleaseError::Parse("expected value".into()),
+        ] {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let mut settings = settings_with_install(dir.path());
+            let mut state = InstallState {
+                vendor: Some(GpuVendor::Amd),
+                scanned: true,
+                ..Default::default()
+            };
+            state.tick(&mut settings, 5_000);
+            send_check(&mut state, Err(error.clone()), false);
+            assert!(
+                !state.tick(&mut settings, 5_000),
+                "{error:?}: nothing to save"
+            );
+            // No error line, no badge, no pop-up, the old check time stays.
+            assert_eq!(state.check_error, None, "{error:?}");
+            assert_eq!(state.available(&settings), None, "{error:?}");
+            assert!(crate::update_popup::larp_offer(&state, &settings).is_none());
+            assert_eq!(settings.larp_last_check, Some(1_000), "{error:?}");
+            let text = drawn(&mut state, &mut settings);
+            assert!(!text.contains("GitHub"), "{error:?}: {text}");
+            assert!(!text.contains("Failed"), "{error:?}: {text}");
+            assert!(
+                text.contains("Installed: v1.0.0-amd (AMD build)"),
+                "the last known state stays: {text}"
+            );
+            assert!(text.contains("Latest: not checked yet"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_failed_automatic_check_keeps_what_the_last_good_one_found() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut settings = settings_with_install(dir.path());
+        let mut state = InstallState {
+            vendor: Some(GpuVendor::Amd),
+            scanned: true,
+            ..Default::default()
+        };
+        state.tick(&mut settings, 5_000);
+        send_check(&mut state, Ok(info("v1.1.5-amd", Flavor::Amd, 1)), false);
+        assert!(state.tick(&mut settings, 5_000));
+        assert_eq!(settings.larp_last_check, Some(5_000));
+        assert_eq!(state.available(&settings).as_deref(), Some("v1.1.5-amd"));
+        // The next automatic check fails: the update stays offered, silently.
+        send_check(
+            &mut state,
+            Err(ReleaseError::Network("offline".into())),
+            false,
+        );
+        state.tick(&mut settings, 9_000);
+        assert_eq!(state.check_error, None);
+        assert_eq!(state.available(&settings).as_deref(), Some("v1.1.5-amd"));
+        assert_eq!(settings.larp_last_check, Some(5_000));
+    }
+
+    #[test]
+    fn a_check_the_user_asked_for_says_so_calmly_and_a_later_good_one_works() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut settings = settings_with_install(dir.path());
+        let mut state = InstallState {
+            vendor: Some(GpuVendor::Amd),
+            scanned: true,
+            ..Default::default()
+        };
+        state.tick(&mut settings, 5_000);
+        for error in [
+            ReleaseError::Network("offline".into()),
+            ReleaseError::Http(404),
+            ReleaseError::RateLimited("soon".into()),
+            ReleaseError::Parse("x".into()),
+        ] {
+            send_check(&mut state, Err(error), true);
+            state.tick(&mut settings, 6_000);
+            assert_eq!(
+                state.check_error.as_deref(),
+                Some("Couldn't reach GitHub; try again later.")
+            );
+            assert_eq!(
+                settings.larp_last_check,
+                Some(1_000),
+                "a failure is not a check"
+            );
+            let text = drawn(&mut state, &mut settings);
+            assert!(
+                text.contains("Couldn't reach GitHub; try again later."),
+                "{text}"
+            );
+        }
+        // Then a good one: the line goes, the time is kept, the update shows.
+        send_check(&mut state, Ok(info("v1.1.5-amd", Flavor::Amd, 1)), true);
+        assert!(state.tick(&mut settings, 7_000));
+        assert_eq!(state.check_error, None);
+        assert_eq!(settings.larp_last_check, Some(7_000));
+        assert_eq!(state.available(&settings).as_deref(), Some("v1.1.5-amd"));
+        // A download that fails the same way reads the same, muted.
+        let (tx, rx) = channel();
+        tx.send(Err(ReleaseError::Network("reset".into())))
+            .expect("sent");
+        state.run = Some(Run {
+            progress: Arc::new(Progress::default()),
+            rx,
+            log: Arc::new(Mutex::new(Vec::new())),
+        });
+        state.tick(&mut settings, 7_100);
+        assert_eq!(state.result, Some(Err(UNREACHABLE.to_string())));
+        let text = drawn(&mut state, &mut settings);
+        assert!(
+            text.contains(UNREACHABLE) && !text.contains("Failed"),
+            "{text}"
+        );
+        // A cause that is not about reaching GitHub is still told.
+        assert!(
+            calm_error(&ReleaseError::DigestMismatch {
+                expected: "a".into(),
+                got: "b".into()
+            })
+            .starts_with("the download is not the expected file")
         );
     }
 }

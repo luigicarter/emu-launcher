@@ -36,6 +36,10 @@ anywhere. It keeps its files in `Documents\emu-launcher`.
   (it raises NVIDIA's shader heap for larp to avoid crashes). Windows asks for
   administrator permission for that one step only. **Setup** → **NVIDIA driver
   profile** does it any time.
+- **Setup** asks where to put larp. If you already have larp somewhere, point
+  the launcher at it (**I already have larp…**) and it updates that copy in
+  place. Your saves live in AppData, so moving the larp folder is safe, and its
+  shader cache moves with it.
 - **Updates**: the launcher and larp each tell you when a new version is out;
   one click updates them.
 - Building larp from source is optional (**Setup** → **Build from source**). A

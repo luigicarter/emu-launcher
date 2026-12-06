@@ -866,6 +866,25 @@ impl Settings {
         self.larp_home.clone().unwrap_or_else(larp_home)
     }
 
+    /// The folder larp's package is installed in, the one Setup updates:
+    /// where the resolved larp.exe's package is, wherever that is (an install
+    /// that was moved, or a friend's), else the chosen install folder, else
+    /// the default one ([`Self::larp_home_dir`]).
+    pub fn larp_install_root(&self) -> PathBuf {
+        self.larp_install_root_in(&self.larp_home_dir())
+    }
+
+    /// [`Self::larp_install_root`] with larp's home given.
+    pub fn larp_install_root_in(&self, home: &Path) -> PathBuf {
+        match self
+            .resolved_larp_exe_in(home)
+            .and_then(|exe| crate::larp_release::package_root(&exe))
+        {
+            Some(root) => root,
+            None => home.to_path_buf(),
+        }
+    }
+
     /// [`Self::resolved_larp_exe`] with larp's home given.
     pub fn resolved_larp_exe_in(&self, home: &Path) -> Option<PathBuf> {
         if let Some(exe) = &self.larp_exe

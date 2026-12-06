@@ -513,7 +513,7 @@ pub fn ensure_merged(settings: &mut Settings, larp_running: bool) -> bool {
     let Some(shared) = settings::shared_saves_dir() else {
         return false;
     };
-    let package_data = settings.larp_home_dir().join("data");
+    let package_data = settings.larp_install_root().join("data");
     ensure_merged_in(
         settings,
         &package_data,

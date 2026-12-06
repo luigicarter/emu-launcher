@@ -189,6 +189,8 @@ pub struct SetupState {
     /// does not replace it.
     status_from_check: bool,
     auto_tried: bool,
+    /// The check in flight is the automatic one.
+    check_auto: bool,
     last_probe: Option<Instant>,
     /// larp for this PC: the release check and the one-click install.
     pub install: InstallState,
@@ -312,12 +314,23 @@ impl SetupState {
     /// A real check (it fetches) on a thread. Not while one runs or while
     /// the clone is being updated.
     pub fn start_check(&mut self) {
+        self.start_check_as(false);
+    }
+
+    /// The automatic check at start: a failure (no network, the repository
+    /// gone, a rate limit) shows nothing and the last known state stays.
+    fn start_check_auto(&mut self) {
+        self.start_check_as(true);
+    }
+
+    fn start_check_as(&mut self, auto: bool) {
         let Some(repo) = self.repo.clone() else {
             return;
         };
         if self.checking.is_some() || self.building() {
             return;
         }
+        self.check_auto = auto;
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let _ = tx.send(update::check(&repo));
@@ -375,7 +388,7 @@ impl SetupState {
         images: &dyn Fn() -> Vec<PathBuf>,
     ) -> bool {
         let mut save = false;
-        self.runtime_source = update::package_bin(&settings.larp_home_dir());
+        self.runtime_source = update::package_bin(&settings.larp_install_root());
         // larp's NVIDIA driver profile: read in the background at start and
         // again after a larp install or update, so it is ready when LAUNCH
         // is pressed.
@@ -432,10 +445,14 @@ impl SetupState {
         if let Some(rx) = &self.checking {
             match rx.try_recv() {
                 Ok(status) => {
-                    save |= record_check(&mut settings.larp_last_check, clock.unix, &status);
-                    self.status = Some(status);
-                    self.status_from_check = true;
                     self.checking = None;
+                    // An automatic check that failed says nothing; the time
+                    // of the last check stays, so the next start tries again.
+                    if !(self.check_auto && status.error.is_some()) {
+                        save |= record_check(&mut settings.larp_last_check, clock.unix, &status);
+                        self.status = Some(status);
+                        self.status_from_check = true;
+                    }
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => self.checking = None,
@@ -501,7 +518,7 @@ impl SetupState {
             self.install_auto_tried = true;
         }
         if release_due {
-            self.install.start_check(settings);
+            self.install.start_check(settings, false);
         }
         // The automatic check of a source clone: once per session, when due.
         let has_repo = self.repo.is_some();
@@ -512,7 +529,7 @@ impl SetupState {
             clock.unix,
             settings.larp_last_check,
         ) {
-            self.start_check();
+            self.start_check_auto();
         }
         if has_repo {
             self.auto_tried = true;
@@ -1044,10 +1061,15 @@ pub fn setup_tab(
     let mut save = larp_install::install_section(ui, &mut state.install, settings);
     nvidia_row(ui, state, settings);
     ui.add_space(8.0);
+    // A source build is updated here: its section opens by itself.
+    let source_build = matches!(
+        crate::larp_location::classify(settings),
+        crate::larp_location::Kind::Source { .. }
+    );
     egui::CollapsingHeader::new(egui::RichText::new("Build from source (advanced)").strong())
         .id_salt("setup-build-from-source")
         .default_open(false)
-        .open(state.advanced_open.then_some(true))
+        .open((state.advanced_open || source_build).then_some(true))
         .show(ui, |ui| {
             larp_card(ui, state, settings, now, compact);
             ui.add_space(8.0);
@@ -1365,6 +1387,39 @@ mod tests {
         assert!(!state.tick(&ctx, None, &mut settings, later, &none));
         assert_eq!(settings.larp_last_check, Some(1_800_000_000));
         assert!(state.status.as_ref().is_some_and(|s| s.error.is_some()));
+        // The automatic check at start that fails (no network, the repository
+        // gone, a rate limit) shows nothing: the last good state stays and the
+        // time of the last check is not touched.
+        let (tx, rx) = channel();
+        tx.send(status(34, 0, &["v1.1.0-amd"])).expect("sent");
+        state.checking = Some(rx);
+        state.check_auto = false;
+        state.tick(&ctx, None, &mut settings, later, &none);
+        assert_eq!(settings.larp_last_check, Some(1_800_000_100));
+        for why in [
+            "offline",
+            "HTTP 404",
+            "rate limit exceeded",
+            "not a repository",
+        ] {
+            let (tx, rx) = channel();
+            let mut failed = status(0, 0, &[]);
+            failed.error = Some(why.into());
+            tx.send(failed).expect("sent");
+            state.checking = Some(rx);
+            state.check_auto = true;
+            let much_later = Clock {
+                unix: 1_800_009_999,
+                ..clock
+            };
+            assert!(!state.tick(&ctx, None, &mut settings, much_later, &none));
+            assert_eq!(settings.larp_last_check, Some(1_800_000_100), "{why}");
+            assert!(
+                state.status.as_ref().is_some_and(|s| s.error.is_none()),
+                "{why}: the last good state stays"
+            );
+            assert_eq!(state.badge(&settings).as_deref(), Some("v1.1.0-amd"));
+        }
     }
 
     #[test]

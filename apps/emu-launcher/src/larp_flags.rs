@@ -729,14 +729,7 @@ pub fn add_custom(
 
 /// Where the page's list is looked for: the larp home of these settings.
 pub fn home_of(settings: &Settings) -> PathBuf {
-    match settings
-        .resolved_larp_exe()
-        .as_deref()
-        .and_then(release::package_root)
-    {
-        Some(root) => root,
-        None => settings.larp_home_dir(),
-    }
+    settings.larp_install_root()
 }
 
 #[cfg(test)]

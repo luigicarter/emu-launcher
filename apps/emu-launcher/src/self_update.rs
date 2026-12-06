@@ -639,7 +639,19 @@ impl SelfUpdater {
             }
             Err(error) => {
                 if manual {
-                    self.say(format!("Update check failed: {error}"), Tone::Bad, false);
+                    match &error {
+                        // GitHub could not be reached or gave nothing usable:
+                        // one calm line, whatever the cause.
+                        UpdateError::Release(why)
+                            if crate::larp_install::calm_error(why)
+                                == crate::larp_install::UNREACHABLE =>
+                        {
+                            self.say(crate::larp_install::UNREACHABLE, Tone::Muted, false);
+                        }
+                        other => {
+                            self.say(format!("Update check failed: {other}"), Tone::Bad, false);
+                        }
+                    }
                 }
             }
         }
@@ -1261,12 +1273,30 @@ mod tests {
         assert_eq!(state.note, None);
         state.finish_check(true, Err(UpdateError::Release(ReleaseError::Http(500))));
         let note = state.note.clone().expect("a note");
-        assert!(
-            note.text.starts_with("Update check failed: "),
-            "{}",
-            note.text
-        );
+        assert_eq!(note.text, "Couldn't reach GitHub; try again later.");
         assert!(!note.fades);
+        // Every way of not reaching GitHub reads the same; a release without
+        // its exe still says what is wrong.
+        for error in [
+            ReleaseError::Network("dns".into()),
+            ReleaseError::RateLimited("soon".into()),
+            ReleaseError::Http(404),
+            ReleaseError::Parse("x".into()),
+        ] {
+            state.finish_check(true, Err(UpdateError::Release(error)));
+            assert_eq!(
+                state.note.as_ref().map(|n| n.text.as_str()),
+                Some("Couldn't reach GitHub; try again later.")
+            );
+        }
+        state.finish_check(true, Err(UpdateError::NoAsset("v0.3.0".into())));
+        assert!(
+            state
+                .note
+                .as_ref()
+                .is_some_and(|n| n.text.starts_with("Update check failed: "))
+        );
+        state.finish_check(true, Err(UpdateError::Release(ReleaseError::Http(500))));
         state.note.as_mut().expect("note").shown -= Duration::from_secs(60);
         state.tick();
         assert!(state.note.is_some(), "errors do not fade");

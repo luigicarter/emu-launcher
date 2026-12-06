@@ -606,7 +606,15 @@ pub fn preflight(settings: &Settings, adapters: &[AdapterInfo]) -> Preflight {
                 std::env::var_os("LARP_SDL_PATH").as_deref(),
             ));
         }
-        None => lines.push((false, LARP_MISSING.into())),
+        None => lines.push((
+            false,
+            match crate::larp_location::classify(settings) {
+                crate::larp_location::Kind::Missing { old } => {
+                    format!("{} — see Setup", crate::larp_location::moved_message(&old))
+                }
+                _ => LARP_MISSING.into(),
+            },
+        )),
     }
     for issue in settings.validate(adapters) {
         if matches!(issue.severity, crate::settings::Severity::Block) {
@@ -626,7 +634,7 @@ fn runtime_hint_needed(settings: &Settings, exe: &Path) -> bool {
         && !exe
             .parent()
             .is_some_and(|dir| dir.join("D3D12").join("D3D12Core.dll").is_file())
-        && package_bin(&settings.larp_home_dir()).is_none()
+        && package_bin(&settings.larp_install_root()).is_none()
 }
 
 /// A source build's larp.exe lacking D3D12, FSR or DLSS gets them from the
@@ -648,7 +656,7 @@ pub fn borrow_plan(settings: &Settings) -> Option<(PathBuf, PathBuf)> {
     if package_root(&exe).is_some() {
         return None;
     }
-    let bin = package_bin(&settings.larp_home_dir())?;
+    let bin = package_bin(&settings.larp_install_root())?;
     let release_dir = exe.parent()?.to_path_buf();
     (release_dir != bin).then_some((bin, release_dir))
 }
@@ -1072,7 +1080,7 @@ mod tests {
         assert!(
             pre.lines
                 .iter()
-                .any(|(holds, text)| !*holds && text.starts_with("larp.exe not found")),
+                .any(|(holds, text)| !*holds && text.starts_with("larp was moved or deleted")),
             "{:?}",
             pre.lines
         );

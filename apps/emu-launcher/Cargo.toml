@@ -38,6 +38,8 @@ windows = { workspace = true, features = [
     # larp's one-time NVIDIA driver step runs one command elevated:
     # ShellExecuteExW (its struct is gated on the Registry feature).
     "Win32_System_Registry",
+    # larp's location scan looks only at fixed drives: GetDriveTypeW.
+    "Win32_Storage_FileSystem",
 ] }
 serde.workspace = true
 toml.workspace = true
