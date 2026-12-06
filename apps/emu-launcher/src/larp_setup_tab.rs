@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::larp_install::{self, InstallState};
+use crate::larp_nv_profile::{self as nv_profile, NvState, SetResult, Status};
 use crate::larp_update::{
     self as update, AUTO_CHECK_INTERVAL, Plan, RepoState, RunState, ToolReport, UpdateRun,
     UpdateStatus, Verification,
@@ -191,6 +192,9 @@ pub struct SetupState {
     last_probe: Option<Instant>,
     /// larp for this PC: the release check and the one-click install.
     pub install: InstallState,
+    /// larp's one-time NVIDIA driver step: the status (read on a thread) and
+    /// the attempt to set it up. Only used on an NVIDIA card.
+    pub nv: NvState,
     /// The installed package's `bin` folder, where a source build borrows
     /// D3D12, FSR and DLSS from (read from the settings each frame).
     runtime_source: Option<PathBuf>,
@@ -372,6 +376,16 @@ impl SetupState {
     ) -> bool {
         let mut save = false;
         self.runtime_source = update::package_bin(&settings.larp_home_dir());
+        // larp's NVIDIA driver profile: read in the background at start and
+        // again after a larp install or update, so it is ready when LAUNCH
+        // is pressed.
+        if std::mem::take(&mut self.install.finished_ok) {
+            self.nv.invalidate();
+        }
+        let nvidia_exe = (self.install.vendor == Some(settings::GpuVendor::Nvidia))
+            .then(|| settings.resolved_larp_exe())
+            .flatten();
+        self.nv.tick(nvidia_exe.as_deref());
         // The clone changed (first frame, Browse, Auto): read it again.
         if repo != self.repo && !self.building() {
             self.forget_repo();
@@ -965,6 +979,59 @@ fn log_view(ui: &mut egui::Ui, log: &[String], compact: bool) {
         });
 }
 
+/// The text of the NVIDIA driver profile row for a status.
+pub fn nv_row_text(status: Option<&Status>) -> Option<String> {
+    Some(match status? {
+        Status::Set(mib) => format!("NVIDIA driver profile: shader heap {mib} MiB ✓"),
+        Status::NotSet => "NVIDIA driver profile: not set (the driver's 512 MiB)".to_string(),
+        Status::NotNvidia => return None,
+        Status::Unknown(_) => "NVIDIA driver profile: could not be read".to_string(),
+    })
+}
+
+/// larp's NVIDIA driver profile row and its button, for an NVIDIA card with a
+/// larp.exe only (never for AMD or Intel). The one-time question is asked at
+/// the first launch; this is for doing it any time.
+fn nvidia_row(ui: &mut egui::Ui, state: &mut SetupState, settings: &Settings) {
+    if state.install.vendor != Some(settings::GpuVendor::Nvidia) {
+        return;
+    }
+    let Some(exe) = settings.resolved_larp_exe() else {
+        return;
+    };
+    let text = match nv_row_text(state.nv.status.as_ref()) {
+        Some(text) => text,
+        None if state.nv.status.is_none() => "NVIDIA driver profile: checking…".to_string(),
+        None => return,
+    };
+    ui.add_space(8.0);
+    style::group(ui, |ui| {
+        ui.label(egui::RichText::new(text).size(12.5));
+        ui.horizontal(|ui| {
+            let busy = state.nv.setting() || state.nv.checking();
+            if ui
+                .add_enabled(!busy, egui::Button::new("Set up (asks for admin once)"))
+                .clicked()
+            {
+                let mb = nv_profile::choose_mb(state.install.vram_bytes.unwrap_or(0));
+                state.nv.start_set(&exe, mb);
+            }
+            if state.nv.setting() {
+                ui.add(egui::Spinner::new().size(14.0));
+                small(ui, "Waiting for Windows…", Tone::Muted);
+            }
+        });
+        if let Some(result) = &state.nv.last_result {
+            let tone = match result {
+                SetResult::Done(_) => Tone::Good,
+                SetResult::Declined => Tone::Muted,
+                SetResult::Failed(_) => Tone::Bad,
+            };
+            small(ui, result.message(), tone);
+        }
+    });
+}
+
 /// Draws the Setup tab. `now` is unix seconds. Returns whether settings.toml
 /// has to be saved.
 pub fn setup_tab(
@@ -975,6 +1042,7 @@ pub fn setup_tab(
     compact: bool,
 ) -> bool {
     let mut save = larp_install::install_section(ui, &mut state.install, settings);
+    nvidia_row(ui, state, settings);
     ui.add_space(8.0);
     egui::CollapsingHeader::new(egui::RichText::new("Build from source (advanced)").strong())
         .id_salt("setup-build-from-source")

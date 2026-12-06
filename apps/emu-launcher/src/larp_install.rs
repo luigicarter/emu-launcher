@@ -139,6 +139,10 @@ pub struct InstallState {
     pub gpu_name: Option<String>,
     /// The GPU scan is done (the automatic build choice is known).
     pub scanned: bool,
+    /// The active GPU's dedicated video memory, in bytes.
+    pub vram_bytes: Option<u64>,
+    /// An install, update or switch finished well (taken by whoever reacts).
+    pub finished_ok: bool,
     /// The newest release for the build it was checked for.
     pub latest: Option<ReleaseInfo>,
     pub check_error: Option<String>,
@@ -326,6 +330,7 @@ impl InstallState {
             }
             match run.rx.try_recv() {
                 Ok(result) => {
+                    self.finished_ok = result.is_ok();
                     self.result = Some(match result {
                         Ok(outcome) => Ok(outcome.summary()),
                         Err(error) => Err(error.to_string()),

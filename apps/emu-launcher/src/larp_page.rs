@@ -8,6 +8,9 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::gpu::AdapterInfo;
+use crate::larp_nv_profile::{
+    self as nv_profile, Button, Decision, LaunchGate, Press, Progress, Step,
+};
 use crate::larp_setup_tab::{self, SetupState};
 use crate::launch::{self, larp::Preflight};
 use crate::saves;
@@ -66,6 +69,65 @@ impl SettingsTab {
     }
 }
 
+/// larp's one-time NVIDIA question in front of the first launch (and the
+/// waiting, working and failed states of it). Returns the button pressed.
+fn nv_modal(ctx: &egui::Context, gate: &LaunchGate, mb: u32) -> Option<Button> {
+    let mut pressed = None;
+    egui::Modal::new(egui::Id::unique("larp-nv-profile")).show(ctx, |ui| {
+        ui.set_width(400.0);
+        match &gate.step {
+            Step::Waiting { .. } => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label("Checking the NVIDIA driver profile…");
+                });
+            }
+            Step::Asking => {
+                ui.heading("One-time NVIDIA setup");
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(nv_profile::ask_body(mb)).wrap());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Set up now").clicked() {
+                        pressed = Some(Button::SetUpNow);
+                    }
+                    if ui.button("Not now").clicked() {
+                        pressed = Some(Button::NotNow);
+                    }
+                    if ui.button("Don't ask again").clicked() {
+                        pressed = Some(Button::DontAskAgain);
+                    }
+                });
+            }
+            Step::Setting => {
+                ui.heading("One-time NVIDIA setup");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label(format!(
+                        "Setting the shader heap to {mb} MiB — waiting for Windows permission…"
+                    ));
+                });
+            }
+            Step::Failed(message) => {
+                ui.heading("One-time NVIDIA setup");
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(message.clone()).wrap());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Launch anyway").clicked() {
+                        pressed = Some(Button::LaunchAnyway);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        pressed = Some(Button::Cancel);
+                    }
+                });
+            }
+        }
+    });
+    pressed
+}
+
 /// The line while a source build's runtime is being copied.
 pub const RUNTIME_COPYING: &str = "Copying D3D12, FSR and DLSS from the installed larp…";
 
@@ -116,6 +178,9 @@ pub struct LarpPage {
     /// A launch held back because the saves could not be backed up before
     /// switching runner: why. "Launch anyway" goes on without the backup.
     backup_blocked: Option<String>,
+    /// larp's one-time NVIDIA driver question in front of a launch, while it
+    /// is up (the launch goes on or is dropped from it).
+    nv_gate: Option<LaunchGate>,
     /// The larp.exe a source build's runtime was last borrowed for.
     runtime_checked: Option<Option<PathBuf>>,
     /// The copy of the runtime for a source build, on its own thread: its
@@ -161,6 +226,7 @@ impl LarpPage {
             flags: FlagsState::default(),
             saves_msg: None,
             backup_blocked: None,
+            nv_gate: None,
             runtime_checked: None,
             runtime_rx: None,
             runtime_note: None,
@@ -197,6 +263,7 @@ impl LarpPage {
         install.scanned = scanned;
         install.vendor = card.map(|card| settings::GpuVendor::from_vendor_id(card.vendor_id));
         install.gpu_name = card.map(|card| card.name.clone());
+        install.vram_bytes = card.map(|card| card.dedicated_vram_bytes);
     }
 
     /// Once a frame, whichever sub-tab shows: advances the launch (exit,
@@ -397,6 +464,7 @@ impl LarpPage {
     ) -> bool {
         let mut save = false;
         self.note_gpu(settings, adapters, scanned);
+        save |= self.nv_gate_frame(ui.ctx(), settings);
         egui::Panel::top("larp-sub-tabs").show(ui, |ui| {
             let update = self.update_available(settings);
             ui.horizontal(|ui| {
@@ -649,7 +717,11 @@ impl LarpPage {
             save = true;
         }
         ui.horizontal(|ui| {
-            let enabled = pre.ok && !running && self.launching.is_none() && blocked.is_none();
+            let enabled = pre.ok
+                && !running
+                && self.launching.is_none()
+                && blocked.is_none()
+                && self.nv_gate.is_none();
             let width = if running {
                 ui.available_width() - 70.0
             } else {
@@ -658,7 +730,7 @@ impl LarpPage {
             let button = egui::Button::new(egui::RichText::new("LAUNCH").strong().size(16.0))
                 .min_size(egui::vec2(width, 34.0));
             if ui.add_enabled(enabled, button).clicked() {
-                save |= self.begin_launch(settings, false);
+                save |= self.begin_launch(settings);
             }
             if running && ui.button("Stop").clicked() {
                 self.runner.stop();
@@ -672,10 +744,80 @@ impl LarpPage {
             let color = style::warn(ui);
             ui.add(egui::Label::new(egui::RichText::new(why).small().color(color)).wrap());
             if ui.button("Launch anyway").clicked() {
-                save |= self.begin_launch(settings, true);
+                save |= self.do_launch(settings, true);
             }
         }
         ui.add_space(4.0);
+        save
+    }
+
+    /// What larp's NVIDIA driver step says about a launch now: on an NVIDIA
+    /// card, with larp resolved, the status NotSet and no "don't ask again",
+    /// the launch asks first; a status still being read is waited for.
+    fn nv_decision(&self, settings: &Settings) -> Decision {
+        nv_profile::decide(
+            self.setup.install.vendor == Some(settings::GpuVendor::Nvidia),
+            settings.resolved_larp_exe().is_some(),
+            settings.larp_nv_profile_dont_ask,
+            self.setup.nv.status.as_ref(),
+            self.setup.nv.checking(),
+        )
+    }
+
+    /// LAUNCH was pressed. On an NVIDIA card whose driver profile is not set
+    /// up, larp's one-time question comes first (the launch goes on from it);
+    /// otherwise the launch starts at once.
+    fn begin_launch(&mut self, settings: &mut Settings) -> bool {
+        if self.setup.install.vendor == Some(settings::GpuVendor::Nvidia)
+            && let Some(exe) = settings.resolved_larp_exe()
+        {
+            // Read now when it was not yet (normally it is ready by now).
+            self.setup.nv.request(&exe);
+        }
+        match LaunchGate::begin(self.nv_decision(settings), std::time::Instant::now()) {
+            Some(gate) => {
+                self.nv_gate = Some(gate);
+                false
+            }
+            None => self.do_launch(settings, false),
+        }
+    }
+
+    /// One frame of the question in front of a launch: waits for the status,
+    /// draws the pop-up, and goes on with the launch (or drops it) as the
+    /// buttons say. Returns whether the settings changed.
+    fn nv_gate_frame(&mut self, ctx: &egui::Context, settings: &mut Settings) -> bool {
+        let Some(mut gate) = self.nv_gate.take() else {
+            return false;
+        };
+        let mut save = false;
+        let decision = self.nv_decision(settings);
+        let finished = self.setup.nv.take_result();
+        let mut progress = gate.advance(decision, finished, std::time::Instant::now());
+        if progress == Progress::Pending {
+            let mb = nv_profile::choose_mb(self.setup.install.vram_bytes.unwrap_or(0));
+            if let Some(button) = nv_modal(ctx, &gate, mb) {
+                match gate.press(button, &mut settings.larp_nv_profile_dont_ask) {
+                    Press::StartSet => match settings.resolved_larp_exe() {
+                        Some(exe) => self.setup.nv.start_set(&exe, mb),
+                        None => gate.step = Step::Failed("larp.exe was not found".to_string()),
+                    },
+                    Press::Launch => progress = Progress::Launch,
+                    Press::LaunchAndSave => {
+                        save = true;
+                        progress = Progress::Launch;
+                    }
+                    Press::Cancel => progress = Progress::Cancel,
+                    Press::Nothing => {}
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        match progress {
+            Progress::Pending => self.nv_gate = Some(gate),
+            Progress::Launch => save |= self.do_launch(settings, false),
+            Progress::Cancel => {}
+        }
         save
     }
 
@@ -683,7 +825,7 @@ impl LarpPage {
     /// not the one that launched last, backed up first; a failed backup holds
     /// the launch back (`skip_backup` is "Launch anyway"). After a successful
     /// start the runner is remembered. Returns whether the settings changed.
-    fn begin_launch(&mut self, settings: &mut Settings, skip_backup: bool) -> bool {
+    fn do_launch(&mut self, settings: &mut Settings, skip_backup: bool) -> bool {
         let mut save = false;
         self.launch_error = None;
         self.backup_blocked = None;
@@ -1343,5 +1485,177 @@ mod tests {
             runtime_copied_text(1),
             "Copied 1 runtime files from the installed larp"
         );
+    }
+
+    // -- larp's one-time NVIDIA driver question ---------------------------------
+
+    use crate::larp_nv_profile::Status;
+
+    fn nv_page(vendor: settings::GpuVendor, status: Option<Status>) -> LarpPage {
+        let mut page = LarpPage::new();
+        page.setup.install.vendor = Some(vendor);
+        page.setup.nv.status = status;
+        page
+    }
+
+    #[test]
+    fn the_launch_asks_on_nvidia_only_when_the_profile_is_not_set_and_not_declined_for_good() {
+        let (_dir, mut settings) = fixture();
+        let nvidia = settings::GpuVendor::Nvidia;
+        // NVIDIA, not set up: ask.
+        let page = nv_page(nvidia, Some(Status::NotSet));
+        assert_eq!(page.nv_decision(&settings), Decision::Ask);
+        // Already set, no driver, unknown: launch as usual.
+        for status in [
+            Status::Set(2048),
+            Status::NotNvidia,
+            Status::Unknown("x".into()),
+        ] {
+            let page = nv_page(nvidia, Some(status));
+            assert_eq!(page.nv_decision(&settings), Decision::Go);
+        }
+        // AMD and Intel (any other make) never see it.
+        for vendor in [settings::GpuVendor::Amd, settings::GpuVendor::Other] {
+            let page = nv_page(vendor, Some(Status::NotSet));
+            assert_eq!(page.nv_decision(&settings), Decision::Go);
+        }
+        // "Don't ask again" is remembered.
+        settings.larp_nv_profile_dont_ask = true;
+        let page = nv_page(nvidia, Some(Status::NotSet));
+        assert_eq!(page.nv_decision(&settings), Decision::Go);
+        settings.larp_nv_profile_dont_ask = false;
+        // No larp.exe resolves: nothing to ask about.
+        let none = Settings {
+            larp_home: Some(std::env::temp_dir().join("emu-launcher-no-larp-here")),
+            ..Default::default()
+        };
+        assert_eq!(
+            page_decision(&nv_page(nvidia, Some(Status::NotSet)), &none),
+            Decision::Go
+        );
+        // A status still being read is waited for; unread and not running: go.
+        let page = nv_page(nvidia, None);
+        assert_eq!(page.nv_decision(&settings), Decision::Go);
+    }
+
+    fn page_decision(page: &LarpPage, settings: &Settings) -> Decision {
+        page.nv_decision(settings)
+    }
+
+    #[test]
+    fn the_gate_pop_up_shows_the_question_the_work_and_the_failure() {
+        let (_dir, mut settings) = fixture();
+        let adapters = [card("NVIDIA GeForce RTX 4070", 0x10DE)];
+        let mut page = LarpPage::new();
+        // The question, with the heap for this card (12 GiB: 2048 MiB).
+        page.nv_gate = LaunchGate::begin(Decision::Ask, std::time::Instant::now());
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.lines().any(|l| l == "One-time NVIDIA setup"), "{text}");
+        assert!(
+            text.contains("Before the first launch, larp needs NVIDIA's shader heap raised to"),
+            "{text}"
+        );
+        assert!(text.contains("device-lost crashes (0x887A0005)"), "{text}");
+        for button in ["Set up now", "Not now", "Don't ask again"] {
+            assert!(text.lines().any(|l| l == button), "{button}: {text}");
+        }
+        // While Windows asks.
+        page.nv_gate = Some(LaunchGate {
+            step: Step::Setting,
+        });
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.contains("waiting for Windows permission"), "{text}");
+        assert!(!text.lines().any(|l| l == "Set up now"), "{text}");
+        // A declined prompt: the message, Launch anyway and Cancel.
+        page.nv_gate = Some(LaunchGate {
+            step: Step::Failed(nv_profile::SetResult::Declined.message()),
+        });
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(
+            text.contains("Not set up: Windows permission was declined"),
+            "{text}"
+        );
+        assert!(text.lines().any(|l| l == "Launch anyway"), "{text}");
+        assert!(text.lines().any(|l| l == "Cancel"), "{text}");
+        // The pop-up's text while the status is awaited.
+        let lines = texts_of(|ctx| {
+            nv_modal(
+                ctx,
+                &LaunchGate::begin(Decision::Wait, std::time::Instant::now()).expect("a gate"),
+                2048,
+            );
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "Checking the NVIDIA driver profile…"),
+            "{lines:?}"
+        );
+        // LAUNCH is off while the question is up.
+        page.nv_gate = LaunchGate::begin(Decision::Ask, std::time::Instant::now());
+        assert!(page.nv_gate.is_some());
+    }
+
+    fn texts_of(mut run: impl FnMut(&egui::Context)) -> Vec<String> {
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_string()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| collect(shape, out))
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            output = ctx.run_ui(egui::RawInput::default(), |ui| run(ui.ctx()));
+            output.textures_delta.clear();
+        }
+        let mut lines = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut lines);
+        }
+        lines
+    }
+
+    #[test]
+    fn the_setup_tab_row_is_for_nvidia_with_a_larp_and_hidden_for_amd_and_intel() {
+        let (_dir, mut settings) = fixture();
+        let adapters_nv = [card("NVIDIA GeForce RTX 4070", 0x10DE)];
+        let adapters_amd = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        let adapters_intel = [card("Intel Arc A770", 0x8086)];
+        // Not set (NVIDIA): the row and the button.
+        let mut page = nv_page(settings::GpuVendor::Nvidia, Some(Status::NotSet));
+        page.sub = SubTab::Setup;
+        let text = drawn(&mut page, &mut settings, &adapters_nv);
+        assert!(
+            text.contains("NVIDIA driver profile: not set (the driver's 512 MiB)"),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|l| l == "Set up (asks for admin once)"),
+            "{text}"
+        );
+        // Set: the tick.
+        page.setup.nv.status = Some(Status::Set(2048));
+        let text = drawn(&mut page, &mut settings, &adapters_nv);
+        assert!(
+            text.contains("NVIDIA driver profile: shader heap 2048 MiB ✓"),
+            "{text}"
+        );
+        // No NVIDIA driver on an NVIDIA card: nothing to show.
+        page.setup.nv.status = Some(Status::NotNvidia);
+        let text = drawn(&mut page, &mut settings, &adapters_nv);
+        assert!(!text.contains("NVIDIA driver profile"), "{text}");
+        // AMD and Intel: never.
+        for adapters in [&adapters_amd, &adapters_intel] {
+            let mut page = LarpPage::new();
+            page.sub = SubTab::Setup;
+            page.setup.nv.status = Some(Status::NotSet);
+            let text = drawn(&mut page, &mut settings, adapters);
+            assert!(!text.contains("NVIDIA driver profile"), "{text}");
+            assert!(!text.contains("asks for admin"), "{text}");
+        }
     }
 }

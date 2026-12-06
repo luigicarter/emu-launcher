@@ -354,13 +354,126 @@ fn copy_newer(from: &Path, to: &Path) -> std::io::Result<usize> {
     Ok(copied)
 }
 
+/// Whether `name` is one of the two subtrees of a title folder that follow
+/// the newer copy exactly: `saves` and `storage` (any case).
+fn is_mirrored(name: &str) -> bool {
+    name.eq_ignore_ascii_case("saves") || name.eq_ignore_ascii_case("storage")
+}
+
+/// Makes `to` the same as `from`: every file of `from` is written (over the
+/// one that is there), then everything in `to` that `from` does not have is
+/// deleted. A file in the way of a folder (or the other way round) is
+/// replaced. Files that cannot be read are skipped (and what they would have
+/// replaced is left). Returns how many files were written.
+fn mirror(from: &Path, to: &Path) -> std::io::Result<usize> {
+    std::fs::create_dir_all(to)?;
+    let mut copied = 0;
+    let mut wanted: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(from)? {
+        let Ok(entry) = entry else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        wanted.push(name.to_string_lossy().to_lowercase());
+        let target = to.join(&name);
+        if kind.is_dir() {
+            if target.is_file() {
+                std::fs::remove_file(&target)?;
+            }
+            copied += mirror(&entry.path(), &target).unwrap_or(0);
+        } else {
+            if target.is_dir() {
+                std::fs::remove_dir_all(&target)?;
+            }
+            if std::fs::copy(entry.path(), &target).is_ok() {
+                copied += 1;
+            }
+        }
+    }
+    for entry in std::fs::read_dir(to)? {
+        let Ok(entry) = entry else { continue };
+        if wanted.contains(&entry.file_name().to_string_lossy().to_lowercase()) {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(copied)
+}
+
+/// Brings the newer data root `from` into the shared `to`. For each title
+/// folder (`<root>\<TITLEID>`, the `00000000` system one included) the
+/// `saves` and `storage` subtrees that `from` has are mirrored (the game
+/// rotates its save generations, so a leftover `v5` next to the newer `v6`
+/// would be wrong); everything else (`settings.ini`, `crashes.log`, backups of
+/// them, `temp`) keeps the gentler rule of [`copy_newer`]: the newer file wins,
+/// files only `to` has stay. Nothing outside those two subtrees is deleted.
+/// Returns how many files were written.
+fn merge_data_roots(from: &Path, to: &Path) -> std::io::Result<usize> {
+    std::fs::create_dir_all(to)?;
+    let mut copied = 0;
+    for title in std::fs::read_dir(from)? {
+        let Ok(title) = title else { continue };
+        let Ok(kind) = title.file_type() else {
+            continue;
+        };
+        let target = to.join(title.file_name());
+        if !kind.is_dir() {
+            // A file at the root of the data folder: the gentle rule.
+            copied += copy_newer_file(&title.path(), &target);
+            continue;
+        }
+        std::fs::create_dir_all(&target)?;
+        for entry in std::fs::read_dir(title.path())? {
+            let Ok(entry) = entry else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let inner = target.join(&name);
+            if kind.is_dir() && is_mirrored(&name.to_string_lossy()) {
+                copied += mirror(&entry.path(), &inner).unwrap_or(0);
+            } else if kind.is_dir() {
+                copied += copy_newer(&entry.path(), &inner).unwrap_or(0);
+            } else {
+                copied += copy_newer_file(&entry.path(), &inner);
+            }
+        }
+    }
+    Ok(copied)
+}
+
+/// Copies one file when `to` is not there or is older. Returns 1 when it
+/// wrote the file.
+fn copy_newer_file(from: &Path, to: &Path) -> usize {
+    let source = std::fs::metadata(from)
+        .and_then(|meta| meta.modified())
+        .ok();
+    let newer = match (
+        source,
+        std::fs::metadata(to).and_then(|meta| meta.modified()),
+    ) {
+        (_, Err(_)) => true,
+        (Some(source), Ok(have)) => source > have,
+        (None, Ok(_)) => false,
+    };
+    usize::from(newer && std::fs::copy(from, to).is_ok())
+}
+
 /// "Merge newest": when the package install's own data folder (`package_data`,
 /// where an earlier launcher kept saves) has a save newer than any in the
 /// shared folder (or the shared folder has none), first zips the shared
 /// folder's current contents to `<backups>\saves-<stamp>-before-merge.zip`,
-/// then copies the package data over it (the newer file of each pair wins,
-/// files only the shared folder has stay). `package_data` is never changed.
-/// Nothing is done while `larp_running`.
+/// then brings the package data in ([`merge_data_roots`]): the `saves` and
+/// `storage` subtrees of each title folder become the package data's exactly
+/// (no mix of save generations), the rest follows "the newer file wins, files
+/// only the shared folder has stay". `package_data` is never changed. Nothing
+/// is done while `larp_running`.
 pub fn merge_newest(
     package_data: &Path,
     shared: &Path,
@@ -383,7 +496,7 @@ pub fn merge_newest(
     }
     let backup = backup_saves(shared, backups, "merge", stamp)
         .map_err(|why| format!("could not back up the saves before merging them: {why}"))?;
-    let files = copy_newer(package_data, shared)
+    let files = merge_data_roots(package_data, shared)
         .map_err(|error| format!("copying {}: {error}", package_data.display()))?;
     Ok(Merge::Merged { files, backup })
 }
@@ -1172,5 +1285,321 @@ mod tests {
             std::fs::read_to_string(w.shared.join("T").join("saves").join("slot1")).expect("file"),
             "shared"
         );
+    }
+
+    // -- generations must not mix -----------------------------------------------
+
+    const CONTAINER: &str = "0009000000000001/00000000-0000-0000-0000-00007952987a";
+
+    fn gen_path(root: &Path, title: &str, subtree: &str, generation: &str, file: &str) -> PathBuf {
+        let mut path = root.join(title).join(subtree);
+        for part in CONTAINER.split('/') {
+            path = path.join(part);
+        }
+        path.join("Player~x").join(generation).join(file)
+    }
+
+    fn tree(root: &Path) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("dir").flatten() {
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("inside")
+                    .display()
+                    .to_string();
+                if path.is_dir() {
+                    out.push(format!("{relative}\\"));
+                    walk(root, &path, out);
+                } else {
+                    out.push(relative);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_rotated_save_generation_replaces_the_old_one_instead_of_sitting_next_to_it() {
+        let w = world();
+        // The older shared copy: generation v5. The newer package copy: v6
+        // (the game rotated; v5 is gone there), a newer settings.ini.
+        for file in ["0", "1", "manifest"] {
+            put(
+                &gen_path(&w.shared, "T", "saves", "v5", file),
+                b"old gen",
+                9000,
+            );
+            put(
+                &gen_path(&w.package, "T", "saves", "v6", file),
+                b"new gen",
+                100,
+            );
+        }
+        put(
+            &w.shared.join("T").join("settings.ini"),
+            b"shared ini",
+            9000,
+        );
+        put(
+            &w.package.join("T").join("settings.ini"),
+            b"package ini",
+            100,
+        );
+        let result = merge_newest(&w.package, &w.shared, &w.backups, "20261205-210000", false)
+            .expect("merged");
+        let Merge::Merged { files, backup } = result else {
+            panic!("expected a merge, got {result:?}");
+        };
+        assert_eq!(files, 4, "three generation files and the settings file");
+        // Only v6 is under saves\ now; v5 is gone from the shared folder.
+        assert!(!gen_path(&w.shared, "T", "saves", "v5", "0").exists());
+        assert!(
+            !gen_path(&w.shared, "T", "saves", "v5", "manifest")
+                .parent()
+                .expect("a dir")
+                .exists(),
+            "not even the v5 folder is left"
+        );
+        for file in ["0", "1", "manifest"] {
+            assert_eq!(
+                std::fs::read(gen_path(&w.shared, "T", "saves", "v6", file)).expect("file"),
+                b"new gen"
+            );
+        }
+        assert_eq!(
+            tree(&w.shared.join("T").join("saves")),
+            tree(&w.package.join("T").join("saves"))
+        );
+        // settings.ini is the newer one.
+        assert_eq!(
+            std::fs::read(w.shared.join("T").join("settings.ini")).expect("ini"),
+            b"package ini"
+        );
+        // v5 is inside the backup zip, with the old shared settings.ini.
+        let names = names_in_zip(&backup.expect("a backup"));
+        assert!(
+            names.iter().any(|n| n.ends_with("Player~x/v5/manifest")),
+            "{names:?}"
+        );
+        assert!(names.contains(&"T/settings.ini".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn storage_is_mirrored_too_and_nothing_outside_saves_and_storage_is_deleted() {
+        let w = world();
+        put(&w.package.join("T").join("saves").join("slot"), b"new", 100);
+        put(
+            &w.package
+                .join("T")
+                .join("storage")
+                .join("cloudpers")
+                .join("p2"),
+            b"p2",
+            100,
+        );
+        put(
+            &w.package.join("T").join("settings.ini"),
+            b"package ini",
+            100,
+        );
+        put(
+            &w.package.join("00000000").join("saves").join("sys2"),
+            b"sys2",
+            100,
+        );
+        // Shared: older versions of those, extras inside saves\ and storage\
+        // (to go), and extras elsewhere (to stay).
+        put(&w.shared.join("T").join("saves").join("slot"), b"old", 9000);
+        put(
+            &w.shared.join("T").join("saves").join("gone").join("deep"),
+            b"x",
+            9000,
+        );
+        put(
+            &w.shared
+                .join("T")
+                .join("storage")
+                .join("cloudpers")
+                .join("p1"),
+            b"p1",
+            9000,
+        );
+        put(
+            &w.shared
+                .join("T")
+                .join("storage")
+                .join("cloudcache")
+                .join("c"),
+            b"c",
+            9000,
+        );
+        put(
+            &w.shared.join("T").join("settings.ini"),
+            b"shared ini",
+            9000,
+        );
+        put(&w.shared.join("T").join("settings.ini.bak-1"), b"bak", 9000);
+        put(&w.shared.join("T").join("crashes.log"), b"crashes", 9000);
+        put(
+            &w.shared.join("T").join("temp").join("dump.dmp"),
+            b"dump",
+            9000,
+        );
+        put(
+            &w.shared.join("T").join("other").join("keep"),
+            b"keep",
+            9000,
+        );
+        put(
+            &w.shared.join("00000000").join("saves").join("sys1"),
+            b"sys1",
+            9000,
+        );
+        put(
+            &w.shared.join("00000000").join("crashes.log"),
+            b"sys crashes",
+            9000,
+        );
+        put(
+            &w.shared.join("OnlyHere").join("saves").join("s"),
+            b"s",
+            9000,
+        );
+        merge_newest(&w.package, &w.shared, &w.backups, "20261205-210001", false).expect("merged");
+        let read = |p: PathBuf| std::fs::read_to_string(p).expect("file");
+        // saves\ and storage\ are the package copy's, nothing else in them.
+        assert_eq!(
+            tree(&w.shared.join("T").join("saves")),
+            tree(&w.package.join("T").join("saves"))
+        );
+        assert_eq!(
+            tree(&w.shared.join("T").join("storage")),
+            tree(&w.package.join("T").join("storage"))
+        );
+        assert_eq!(read(w.shared.join("T").join("saves").join("slot")), "new");
+        assert!(
+            !w.shared
+                .join("T")
+                .join("storage")
+                .join("cloudcache")
+                .exists(),
+            "mirrored away"
+        );
+        assert!(
+            !w.shared
+                .join("T")
+                .join("storage")
+                .join("cloudpers")
+                .join("p1")
+                .exists()
+        );
+        // The system folder follows the same rule.
+        assert_eq!(
+            tree(&w.shared.join("00000000").join("saves")),
+            tree(&w.package.join("00000000").join("saves"))
+        );
+        // Outside those two subtrees nothing is deleted; the newer file wins.
+        assert_eq!(read(w.shared.join("T").join("settings.ini")), "package ini");
+        assert_eq!(read(w.shared.join("T").join("settings.ini.bak-1")), "bak");
+        assert_eq!(read(w.shared.join("T").join("crashes.log")), "crashes");
+        assert_eq!(
+            read(w.shared.join("T").join("temp").join("dump.dmp")),
+            "dump"
+        );
+        assert_eq!(read(w.shared.join("T").join("other").join("keep")), "keep");
+        assert_eq!(
+            read(w.shared.join("00000000").join("crashes.log")),
+            "sys crashes"
+        );
+        assert_eq!(
+            read(w.shared.join("OnlyHere").join("saves").join("s")),
+            "s",
+            "a title the newer copy does not have is left alone"
+        );
+        // A title whose newer copy has no saves\ keeps the shared saves\.
+        let w2 = world();
+        put(&w2.package.join("A").join("saves").join("s"), b"new", 100);
+        put(&w2.package.join("B").join("settings.ini"), b"b ini", 100);
+        put(
+            &w2.shared.join("B").join("saves").join("keep"),
+            b"keep",
+            9000,
+        );
+        put(
+            &w2.shared.join("B").join("storage").join("keep"),
+            b"keep",
+            9000,
+        );
+        merge_newest(
+            &w2.package,
+            &w2.shared,
+            &w2.backups,
+            "20261205-210002",
+            false,
+        )
+        .expect("merged");
+        assert!(w2.shared.join("B").join("saves").join("keep").is_file());
+        assert!(w2.shared.join("B").join("storage").join("keep").is_file());
+    }
+
+    #[test]
+    fn a_file_where_the_other_copy_has_a_folder_is_replaced_in_the_mirrored_trees() {
+        let w = world();
+        put(
+            &w.package.join("T").join("saves").join("a").join("deep"),
+            b"folder",
+            100,
+        );
+        put(&w.package.join("T").join("saves").join("b"), b"file", 100);
+        put(
+            &w.shared.join("T").join("saves").join("a"),
+            b"file where a folder goes",
+            9000,
+        );
+        put(
+            &w.shared.join("T").join("saves").join("b").join("deep"),
+            b"folder where a file goes",
+            9000,
+        );
+        merge_newest(&w.package, &w.shared, &w.backups, "20261205-210003", false).expect("merged");
+        assert_eq!(
+            tree(&w.shared.join("T").join("saves")),
+            tree(&w.package.join("T").join("saves"))
+        );
+        assert_eq!(
+            std::fs::read(w.shared.join("T").join("saves").join("b")).expect("file"),
+            b"file"
+        );
+    }
+
+    #[test]
+    fn a_newer_shared_copy_keeps_its_generation_and_nothing_is_touched() {
+        let w = world();
+        put(
+            &gen_path(&w.package, "T", "saves", "v5", "0"),
+            b"old gen",
+            9000,
+        );
+        put(
+            &gen_path(&w.shared, "T", "saves", "v6", "0"),
+            b"new gen",
+            100,
+        );
+        put(
+            &gen_path(&w.shared, "T", "saves", "v5", "0"),
+            b"stale",
+            20000,
+        );
+        let before = tree(&w.shared);
+        assert_eq!(
+            merge_newest(&w.package, &w.shared, &w.backups, "20261205-210004", false),
+            Ok(Merge::Nothing)
+        );
+        assert_eq!(tree(&w.shared), before);
+        assert!(!w.backups.exists(), "no backup either");
     }
 }

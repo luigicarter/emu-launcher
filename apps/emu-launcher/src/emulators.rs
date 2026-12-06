@@ -18,6 +18,10 @@ use crate::style;
 /// runner than the last one the saves are backed up ([`crate::saves`]). A
 /// future layer with a different save format needs its own mapping onto that
 /// folder (or its own backup rule); it must not keep a private copy.
+///
+/// Each translation layer can also have its own first-launch setup step, run
+/// before its first launch (larp: NVIDIA's shader heap driver profile, see
+/// [`crate::larp_nv_profile`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Emulator {
     /// larp, the compatibility layer for one Xbox PC title.

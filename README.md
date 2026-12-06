@@ -32,6 +32,10 @@ anywhere. It keeps its files in `Documents\emu-launcher`.
 - **Settings** → **Game settings** is larp's in-game settings; **Settings** →
   **Flags** is larp's `LARP_*` switches, for fixes and testing, with a Reset
   button.
+- On an **NVIDIA** card, the first launch asks once for a one-time driver setup
+  (it raises NVIDIA's shader heap for larp to avoid crashes). Windows asks for
+  administrator permission for that one step only. **Setup** → **NVIDIA driver
+  profile** does it any time.
 - **Updates**: the launcher and larp each tell you when a new version is out;
   one click updates them.
 - Building larp from source is optional (**Setup** → **Build from source**). A

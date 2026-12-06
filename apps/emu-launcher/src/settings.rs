@@ -595,6 +595,9 @@ pub struct Settings {
     /// Look for larp updates by itself (every six hours).
     #[serde(default = "default_true")]
     pub larp_auto_check: bool,
+    /// larp's one-time NVIDIA driver setup was declined for good ("Don't ask
+    /// again" at the first launch); the Setup tab still offers it.
+    pub larp_nv_profile_dont_ask: bool,
     /// A larp release the user chose to skip: no update pop-up for it again
     /// (the Setup tab still offers it).
     pub larp_skipped_tag: Option<String>,
@@ -644,6 +647,7 @@ impl Default for Settings {
             larp_home: None,
             larp_last_check: None,
             larp_auto_check: true,
+            larp_nv_profile_dont_ask: false,
             larp_skipped_tag: None,
             launcher_skipped_tag: None,
             last_runner: None,
@@ -1139,6 +1143,7 @@ mod tests {
             larp_home: Some(PathBuf::from(r"D:\Tools\larp")),
             larp_last_check: Some(1_800_000_000),
             larp_auto_check: false,
+            larp_nv_profile_dont_ask: true,
             larp_skipped_tag: Some("v1.1.3-amd".to_string()),
             launcher_skipped_tag: Some("v0.2.0".to_string()),
             last_runner: Some("larp v1.1.2-amd AMD package".to_string()),
