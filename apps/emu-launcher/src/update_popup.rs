@@ -1,7 +1,8 @@
 //! The "update available" pop-up: one small modal over the window when the
 //! launcher itself, or the larp that is installed, has a newer release. At
 //! most one at a time, the launcher's first; never while a launch is running
-//! or the first-start save-merge note is up. "Later" closes it until the next
+//! (the one-time save-merge note on the Launch tab does not hold it back).
+//! "Later" closes it until the next
 //! start, "Skip this version" is remembered in settings.toml (the top-bar
 //! update button and the Setup tab still offer that version).
 
@@ -43,8 +44,8 @@ pub fn is_skipped(skipped: Option<&str>, tag: &str) -> bool {
     skipped.is_some_and(|skipped| skipped == tag)
 }
 
-/// Which pop-up shows now: `None` while `blocked` (a launch is running, or the
-/// first-start note is up). An update that is running keeps its pop-up
+/// Which pop-up shows now: `None` while `blocked` (a launch is running). An
+/// update that is running keeps its pop-up
 /// (`forced`). Otherwise the launcher's comes first, then larp's; one that was
 /// skipped or put off with "Later" does not.
 pub fn pick(
@@ -155,8 +156,8 @@ fn progress_bar(ui: &mut egui::Ui, stage: Stage, done: u64, total: u64) {
     ui.add(bar);
 }
 
-/// Draws the pop-up that is due, if any. `blocked`: a launch is running (the
-/// caller also counts the first-start note). Returns whether settings.toml has
+/// Draws the pop-up that is due, if any. `blocked`: a launch is running.
+/// Returns whether settings.toml has
 /// to be saved (a skipped version).
 pub fn show(
     ctx: &egui::Context,
@@ -176,7 +177,6 @@ pub fn show(
     } else {
         None
     };
-    let blocked = blocked || crate::saves::merge_note(settings).is_some();
     let Some(kind) = pick(
         state,
         settings,
@@ -692,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_start_note_holds_the_popup_back_and_a_first_install_gets_none() {
+    fn the_saves_note_does_not_hold_the_popup_back_and_a_first_install_gets_none() {
         let mut settings = settings();
         let mut state = PopupState::default();
         let mut updater = SelfUpdater::new(std::path::PathBuf::from("emu-launcher.exe"));
@@ -700,24 +700,9 @@ mod tests {
         install.vendor = Some(crate::settings::GpuVendor::Amd);
         install.installed = Some(installed("v1.1.2-amd"));
         install.latest = Some(larp_release("v1.1.5-amd", Vec::new()));
-        // The merge note is unseen: no pop-up.
+        // The merge note is unseen: the pop-up shows all the same.
         settings.saves_merged_from = Some("D:\\old\\data".into());
-        let lines = texts(|ctx| {
-            show(
-                ctx,
-                &mut state,
-                &mut settings,
-                &mut updater,
-                &mut install,
-                false,
-            );
-        });
-        assert!(
-            !lines.iter().any(|l| l == "larp update available"),
-            "{lines:?}"
-        );
-        // Seen: the pop-up.
-        settings.saves_note_seen = true;
+        assert!(crate::saves::merge_note(&settings).is_some());
         let lines = texts(|ctx| {
             show(
                 ctx,
@@ -735,5 +720,77 @@ mod tests {
         // Nothing installed: that is an install, offered on the Setup tab only.
         install.installed = None;
         assert!(larp_offer(&install, &settings).is_none());
+    }
+
+    #[test]
+    fn an_unseen_saves_note_does_not_block_either_popup_but_a_running_launch_does() {
+        let mut settings = settings();
+        settings.saves_merged_from = Some("D:\\old\\data".into());
+        assert!(
+            crate::saves::merge_note(&settings).is_some(),
+            "the note is pending"
+        );
+        let state = PopupState::default();
+        // The launcher's update, then larp's: both are picked.
+        assert_eq!(
+            pick(
+                &state,
+                &settings,
+                Some("v0.3.3"),
+                Some("v1.1.5-amd"),
+                None,
+                false
+            ),
+            Some(Kind::Launcher)
+        );
+        assert_eq!(
+            pick(&state, &settings, None, Some("v1.1.5-amd"), None, false),
+            Some(Kind::Larp)
+        );
+        // A launch that runs still blocks them.
+        assert_eq!(
+            pick(
+                &state,
+                &settings,
+                Some("v0.3.3"),
+                Some("v1.1.5-amd"),
+                None,
+                true
+            ),
+            None
+        );
+        // Drawn: the launcher's pop-up shows while the note is pending.
+        let mut state = PopupState::default();
+        let mut updater = SelfUpdater::new(std::path::PathBuf::from("emu-launcher.exe"));
+        updater.available = Some(launcher("v0.3.3"));
+        let mut install = InstallState::default();
+        let lines = texts(|ctx| {
+            show(
+                ctx,
+                &mut state,
+                &mut settings,
+                &mut updater,
+                &mut install,
+                false,
+            );
+        });
+        assert!(
+            lines.iter().any(|l| l == "emu launcher update available"),
+            "{lines:?}"
+        );
+        let lines = texts(|ctx| {
+            show(
+                ctx,
+                &mut state,
+                &mut settings,
+                &mut updater,
+                &mut install,
+                true,
+            );
+        });
+        assert!(
+            !lines.iter().any(|l| l.ends_with("update available")),
+            "{lines:?}"
+        );
     }
 }

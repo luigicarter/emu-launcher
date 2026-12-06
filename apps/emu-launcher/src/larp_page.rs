@@ -191,6 +191,9 @@ pub struct LarpPage {
     /// When the one-time merge of saves was last tried (it waits for larp to
     /// close).
     merge_polled: Option<std::time::Instant>,
+    /// The one-time saves note is up in this session: it counts as seen once
+    /// drawn (so it is not shown at later starts), and stays until OK.
+    saves_note_open: bool,
     /// The Setup sub-tab: larp's clone, update checks and the build.
     pub setup: SetupState,
 }
@@ -231,6 +234,7 @@ impl LarpPage {
             runtime_rx: None,
             runtime_note: None,
             merge_polled: None,
+            saves_note_open: false,
             setup: SetupState::default(),
         }
     }
@@ -938,12 +942,20 @@ impl LarpPage {
         let line = format!("Shared by every translation layer and larp build · {last}");
         let color = style::muted(ui);
         ui.label(egui::RichText::new(line).small().color(color));
-        if let Some(note) = saves::merge_note(settings) {
+        // Shown for the first time: it counts as seen from now on (saved), and
+        // stays up for the rest of this session, or until OK.
+        if !self.saves_note_open && saves::merge_note(settings).is_some() {
+            self.saves_note_open = true;
+            settings.saves_note_seen = true;
+            save = true;
+        }
+        if self.saves_note_open
+            && let Some(note) = saves::merge_note_text(settings)
+        {
             let color = style::accent(ui);
             ui.add(egui::Label::new(egui::RichText::new(note).small().color(color)).wrap());
             if ui.small_button("OK").clicked() {
-                settings.saves_note_seen = true;
-                save = true;
+                self.saves_note_open = false;
             }
         }
         if let Some((tone, message)) = &self.saves_msg {
@@ -1406,9 +1418,52 @@ mod tests {
             "{text}"
         );
         assert!(text.lines().any(|l| l == "OK"), "{text}");
-        settings.saves_note_seen = true;
+        // It counted as seen when it was drawn, and stays up this session.
+        assert!(settings.saves_note_seen);
         let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.contains("Your newest saves"), "{text}");
+        // A later start (a fresh page, the persisted flag): not drawn.
+        let mut later = LarpPage::new();
+        let text = drawn(&mut later, &mut settings, &adapters);
         assert!(!text.contains("Your newest saves"), "{text}");
+    }
+
+    #[test]
+    fn drawing_the_launch_tab_with_an_unseen_note_marks_it_seen_and_asks_for_a_save() {
+        let (_dir, mut settings) = fixture();
+        let adapters = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        settings.saves_merged_from = Some("D:\\old\\data".into());
+        assert!(!settings.saves_note_seen);
+        let mut page = LarpPage::new();
+        let ctx = egui::Context::default();
+        let run = |page: &mut LarpPage, settings: &mut Settings| {
+            let mut asked = false;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    asked |= page.show(ui, settings, &adapters, true);
+                });
+                output.textures_delta.clear();
+            }
+            asked
+        };
+        // The first draw: seen, and the settings have to be saved.
+        assert!(run(&mut page, &mut settings));
+        assert!(settings.saves_note_seen);
+        // Later draws of the same session ask for nothing more.
+        assert!(!run(&mut page, &mut settings));
+        // On another tab it is not drawn, so nothing is marked.
+        let mut fresh_settings = Settings {
+            saves_merged_from: Some("D:\\old\\data".into()),
+            ..settings.clone()
+        };
+        fresh_settings.saves_note_seen = false;
+        let mut other = LarpPage::new();
+        other.sub = SubTab::Setup;
+        assert!(!run(&mut other, &mut fresh_settings));
+        assert!(
+            !fresh_settings.saves_note_seen,
+            "only the Launch tab shows it"
+        );
     }
 
     #[test]

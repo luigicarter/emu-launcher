@@ -552,11 +552,18 @@ pub fn ensure_merged_in(
     }
 }
 
-/// The one-time note on the Launch tab after a merge.
+/// The one-time note on the Launch tab after a merge, until it has been shown
+/// ([`Settings::saves_note_seen`]).
 pub fn merge_note(settings: &Settings) -> Option<String> {
     if settings.saves_note_seen {
         return None;
     }
+    merge_note_text(settings)
+}
+
+/// The note's text, whether or not it was seen (the page keeps showing it for
+/// the rest of the session in which it first appeared).
+pub fn merge_note_text(settings: &Settings) -> Option<String> {
     let from = settings.saves_merged_from.as_deref()?;
     let standard = "AppData\\Local\\larp\\data";
     Some(match settings.saves_merge_backup.as_deref() {
