@@ -182,20 +182,38 @@ pub struct ReleaseNote {
     pub shader: Option<ShaderCache>,
 }
 
-/// The value of a `Shader/pipeline cache (...): FULL|PARTIAL|NONE` line in
-/// release notes: any case, with or without `**` or spaces around it.
+/// What release notes say about the shader cache, from a line such as
+/// `Shader/pipeline cache (from v1.1.7-amd): FULL`, `**Shader Cache Impact vs
+/// v1.1.12-amd: NONE.**`, `Shader Cache Impact: FULL once on first launch` or
+/// `## Shader Cache Compatibility: **NONE** (...)`: a line naming the shader
+/// (or shader/pipeline) cache, then "impact", "compatibility" or a
+/// parenthesis, then a colon; the first word after the colon (marks, quotes
+/// and spaces ignored) is FULL, PARTIAL or NONE. Any case. A line whose first
+/// word is something else (an NVIDIA/AMD split, say) says nothing.
 pub fn parse_shader_cache(body: &str) -> Option<ShaderCache> {
     for line in body.lines() {
-        let line: String = line.replace(['*', '`'], "").to_lowercase();
-        let Some(at) = line.find("shader/pipeline cache") else {
+        let line: String = line.replace(['*', '`', '>', '#', '_'], "").to_lowercase();
+        let Some((at, len)) = ["shader/pipeline cache", "shader cache"]
+            .iter()
+            .find_map(|key| line.find(key).map(|at| (at, key.len())))
+        else {
             continue;
         };
-        let rest = &line[at..];
-        let Some((_, value)) = rest.rsplit_once(':') else {
+        let mut rest = line[at + len..].trim_start();
+        if rest.starts_with('(') {
+            // The parenthesis (what it is measured against) is skipped.
+            let Some(close) = rest.find(')') else {
+                continue;
+            };
+            rest = &rest[close + 1..];
+        } else if !(rest.starts_with("impact") || rest.starts_with("compatibility")) {
+            continue;
+        }
+        let Some((_, value)) = rest.split_once(':') else {
             continue;
         };
         let word: String = value
-            .trim()
+            .trim_start_matches(|c: char| !c.is_ascii_alphabetic())
             .chars()
             .take_while(|c| c.is_ascii_alphabetic())
             .collect();
@@ -409,8 +427,8 @@ pub struct Installed {
 
 /// The tag and build of a package's BUILD.txt first line
 /// (`larp v1.1.2-amd [AMD] - amd-test 3b2e99f ...`): the tag is the word after
-/// `larp`; the build is AMD when the tag ends with `-amd` or the line has
-/// `[AMD]`.
+/// `larp`; the build is AMD when the tag contains `-amd` (`v1.1.12-amd`,
+/// `v1.1.12-amd.2`) or the line has `[AMD]`.
 pub fn parse_build_txt(text: &str) -> Option<(String, Flavor)> {
     let line = text.lines().next()?.trim();
     let mut words = line.split_whitespace();
@@ -418,7 +436,7 @@ pub fn parse_build_txt(text: &str) -> Option<(String, Flavor)> {
         return None;
     }
     let tag = words.next()?.to_string();
-    let amd = tag.to_lowercase().ends_with("-amd") || line.contains("[AMD]");
+    let amd = tag.to_lowercase().contains("-amd") || line.contains("[AMD]");
     Some((tag, if amd { Flavor::Amd } else { Flavor::Standard }))
 }
 
@@ -465,16 +483,41 @@ pub fn package_root(exe: &Path) -> Option<PathBuf> {
         .then(|| root.to_path_buf())
 }
 
-/// The numbers of a tag: `v1.1.2-amd` is `[1, 1, 2]`.
+/// The numbers of a tag: the leading dotted number, then the numbers that
+/// follow a later separator (a hotfix). `v1.1.2-amd` is `[1, 1, 2]`,
+/// `v1.1.12-amd.2` is `[1, 1, 12, 2]` (a hotfix of `v1.1.12-amd`, which is
+/// `[1, 1, 12]`, the same as `v1.1.12`).
 pub fn version_key(tag: &str) -> Vec<u64> {
-    tag.trim()
-        .trim_start_matches(['v', 'V'])
-        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .next()
-        .unwrap_or("")
+    let tag = tag.trim().trim_start_matches(['v', 'V']);
+    let lead_len = tag
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(tag.len());
+    let (lead, rest) = tag.split_at(lead_len);
+    let mut key: Vec<u64> = lead
         .split('.')
         .filter_map(|part| part.parse().ok())
-        .collect()
+        .collect();
+    // The hotfix numbers: digit runs after a separator in what follows.
+    let mut previous = ' ';
+    let mut digits = String::new();
+    for c in rest.chars().chain(Some(' ')) {
+        if c.is_ascii_digit() {
+            if digits.is_empty() && previous.is_ascii_alphanumeric() {
+                // Part of a word (`amd64`, `rc1`): not a separator-led number.
+                digits.push('x');
+            }
+            if !digits.starts_with('x') {
+                digits.push(c);
+            }
+        } else {
+            if !digits.is_empty() && !digits.starts_with('x') {
+                key.extend(digits.parse::<u64>().ok());
+            }
+            digits.clear();
+        }
+        previous = c;
+    }
+    key
 }
 
 /// Compares two tags by their numbers (missing numbers count as 0).
@@ -2109,5 +2152,249 @@ mod tests {
         .expect("the second run");
         println!("AGAIN {}", again.summary());
         assert!(matches!(again, Outcome::UpToDate { .. }));
+    }
+
+    // -- hotfix tags -----------------------------------------------------------------------
+
+    #[test]
+    fn a_hotfix_suffix_makes_a_tag_newer_and_the_rest_compares_as_before() {
+        use std::cmp::Ordering::{Equal, Greater};
+        assert_eq!(version_key("v1.1.12-amd.2"), [1, 1, 12, 2]);
+        assert_eq!(version_key("v1.1.12-amd"), [1, 1, 12]);
+        assert_eq!(compare_versions("v1.1.12-amd.2", "v1.1.12-amd"), Greater);
+        assert_eq!(compare_versions("v1.1.13-amd", "v1.1.12-amd.2"), Greater);
+        assert_eq!(
+            compare_versions("v1.1.12", "v1.1.12-amd"),
+            Equal,
+            "no hotfix"
+        );
+        assert_eq!(
+            compare_versions("v1.0.7-amd-test.2", "v1.0.7-amd-test.1"),
+            Greater
+        );
+        assert_eq!(
+            compare_versions("v0.3.1", "v0.3.0"),
+            Greater,
+            "the launcher's own tags"
+        );
+        assert_eq!(compare_versions("v0.3.0", "0.3.0"), Equal);
+        assert_eq!(
+            compare_versions("v1.1.12-amd.10", "v1.1.12-amd.9"),
+            Greater,
+            "numbers, not text"
+        );
+        // A number inside a word is not a hotfix.
+        assert_eq!(version_key("v1.2.0-amd64"), [1, 2, 0]);
+        assert_eq!(version_key("v1.2.0-rc1"), [1, 2, 0]);
+        // The older checks hold.
+        assert_eq!(compare_versions("v0.10.0", "0.9.0"), Greater);
+        assert_eq!(compare_versions("v1.1.2-amd", "v1.1.2"), Equal);
+    }
+
+    #[test]
+    fn a_hotfix_of_the_installed_release_is_an_update() {
+        let installed = installed("v1.1.12-amd", Flavor::Amd);
+        assert_eq!(
+            decide(
+                Some(&installed),
+                &latest("v1.1.12-amd.2", Flavor::Amd),
+                Flavor::Amd
+            ),
+            Action::Update
+        );
+        assert_eq!(
+            decide(
+                Some(&installed),
+                &latest("v1.1.12-amd", Flavor::Amd),
+                Flavor::Amd
+            ),
+            Action::UpToDate
+        );
+        let hotfixed = self::installed("v1.1.12-amd.2", Flavor::Amd);
+        assert_eq!(
+            decide(
+                Some(&hotfixed),
+                &latest("v1.1.12-amd.2", Flavor::Amd),
+                Flavor::Amd
+            ),
+            Action::UpToDate
+        );
+        assert_eq!(
+            decide(
+                Some(&hotfixed),
+                &latest("v1.1.13-amd", Flavor::Amd),
+                Flavor::Amd
+            ),
+            Action::Update
+        );
+    }
+
+    #[test]
+    fn a_hotfix_release_is_picked_over_the_release_it_fixes() {
+        let digest = "a".repeat(64);
+        let release = |tag: &str, zip: &str, extra_asset: &str| {
+            format!(
+                r#"{{"tag_name":"{tag}","prerelease":true,"draft":false,"published_at":"2026-12-06T01:00:00Z","body":"","assets":[{extra_asset}{{"name":"{zip}","size":1,"browser_download_url":"https://example.invalid/{zip}","digest":"sha256:{digest}"}}]}}"#
+            )
+        };
+        let json = format!(
+            "[{},{}]",
+            release(
+                "v1.1.12-amd.2",
+                "larp-v1.1.12.2-windows-amd-FULL.zip",
+                &format!(
+                    r#"{{"name":"larp-v1.1.12.2-windows-amd-UPDATE.zip","size":1,"browser_download_url":"x","digest":"sha256:{digest}"}},"#
+                )
+            ),
+            release("v1.1.12-amd", "larp-v1.1.12-windows-amd-FULL.zip", "")
+        );
+        let info = pick_release(&json, Flavor::Amd).expect("a release");
+        assert_eq!(info.tag, "v1.1.12-amd.2");
+        assert_eq!(info.asset_name, "larp-v1.1.12.2-windows-amd-FULL.zip");
+        assert_eq!(
+            info.history
+                .iter()
+                .map(|n| n.tag.as_str())
+                .collect::<Vec<_>>(),
+            ["v1.1.12-amd.2", "v1.1.12-amd"]
+        );
+    }
+
+    #[test]
+    fn a_build_txt_with_a_hotfix_tag_is_the_amd_build() {
+        assert_eq!(
+            parse_build_txt("larp v1.1.12-amd.2 [AMD] - amd-test 3b2e99f"),
+            Some(("v1.1.12-amd.2".to_string(), Flavor::Amd))
+        );
+        // The tag alone is enough, without the bracket.
+        assert_eq!(
+            parse_build_txt("larp v1.1.12-amd.2 - x"),
+            Some(("v1.1.12-amd.2".to_string(), Flavor::Amd))
+        );
+        assert_eq!(
+            parse_build_txt("larp v1.1.12.2 [NVIDIA] - x"),
+            Some(("v1.1.12.2".to_string(), Flavor::Standard))
+        );
+    }
+
+    // -- the notes' shader wording ---------------------------------------------------------------
+
+    #[test]
+    fn larps_real_release_note_lines_are_read() {
+        use ShaderCache::{Full, None as No};
+        let p = parse_shader_cache;
+        assert_eq!(
+            p(
+                "> **Shader Cache Impact vs `v1.1.12-amd`: NONE.** If you already ran the earlier build, nothing recompiles."
+            ),
+            Some(No)
+        );
+        assert_eq!(
+            p("> **Shader Cache Impact: FULL once on first launch**"),
+            Some(Full)
+        );
+        assert_eq!(
+            p("## Shader Cache Compatibility: **NONE** (Zero Recompile vs `v1.1.7`–`v1.1.11`!)"),
+            Some(No)
+        );
+        assert_eq!(
+            p("**Shader/pipeline cache (from v1.1.7-amd): FULL** — the shader translator changed"),
+            Some(Full)
+        );
+        // Today's handling of the split line: not a plain value, so unknown.
+        assert_eq!(
+            p(
+                "**Shader/pipeline cache (updating from v1.1.1): NVIDIA zip = NONE** and the AMD zip rebuilds"
+            ),
+            None
+        );
+        // The first word after the colon decides; the text before and after
+        // does not; the earlier forms still work.
+        assert_eq!(
+            p("Shader Cache Impact: partial rebuild of a few shaders"),
+            Some(ShaderCache::Partial)
+        );
+        assert_eq!(p("shader cache impact : **None**"), Some(No));
+        assert_eq!(
+            p("The shader cache is kept: FULL is not needed"),
+            None,
+            "prose is not a verdict"
+        );
+        assert_eq!(p("Shader Cache Impact vs v1.1.12-amd"), None, "no colon");
+        // The lines may sit anywhere in a longer body.
+        let body = "# larp v1.1.12-amd.2\n\nFixes.\n\n> **Shader Cache Impact vs `v1.1.12-amd`: NONE.** Same.\n\nMore.";
+        assert_eq!(p(body), Some(No));
+    }
+
+    #[test]
+    fn the_hotfix_popup_says_no_shader_recompile_when_its_notes_say_none() {
+        let digest = "b".repeat(64);
+        let release = |tag: &str, zip: &str, body: &str| {
+            format!(
+                r#"{{"tag_name":"{tag}","prerelease":true,"draft":false,"body":{},"assets":[{{"name":"{zip}","size":1,"browser_download_url":"x","digest":"sha256:{digest}"}}]}}"#,
+                serde_json::to_string(body).expect("json")
+            )
+        };
+        let json = format!(
+            "[{},{}]",
+            release(
+                "v1.1.12-amd.2",
+                "larp-v1.1.12.2-windows-amd-FULL.zip",
+                "> **Shader Cache Impact vs `v1.1.12-amd`: NONE.** If you already ran it, nothing recompiles."
+            ),
+            release(
+                "v1.1.12-amd",
+                "larp-v1.1.12-windows-amd-FULL.zip",
+                "**Shader/pipeline cache (from v1.1.7-amd): FULL** — the shader translator changed"
+            )
+        );
+        let info = pick_release(&json, Flavor::Amd).expect("a release");
+        assert_eq!(info.tag, "v1.1.12-amd.2");
+        // From v1.1.12-amd only the hotfix is newer, and it says NONE.
+        assert_eq!(
+            shader_line(&info.history, "v1.1.12-amd"),
+            Some("No shader recompile")
+        );
+        // From an older install the earlier FULL counts too.
+        assert_eq!(
+            shader_line(&info.history, "v1.1.7-amd"),
+            Some("First launch after updating recompiles all shaders (a few minutes)")
+        );
+    }
+
+    /// The check and the decision against the live GitHub API for an installed
+    /// state read (only read) from the marker file named by
+    /// `EMU_LAUNCHER_MARKER`. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "asks GitHub for larp's releases; reads the marker named by EMU_LAUNCHER_MARKER"]
+    fn the_real_decision_for_an_installed_marker() {
+        let Some(path) = std::env::var_os("EMU_LAUNCHER_MARKER") else {
+            eprintln!("skipped: EMU_LAUNCHER_MARKER is not set");
+            return;
+        };
+        let text = std::fs::read_to_string(&path).expect("the marker");
+        let installed: Installed = toml::from_str(&text).expect("a marker");
+        println!(
+            "INSTALLED tag={} build={:?}",
+            installed.tag, installed.build
+        );
+        let latest = check_latest(installed.build).expect("the latest release");
+        println!(
+            "LATEST tag={} asset={} size={} history={:?}",
+            latest.tag,
+            latest.asset_name,
+            latest.size,
+            latest
+                .history
+                .iter()
+                .map(|n| (n.tag.as_str(), n.shader))
+                .collect::<Vec<_>>()
+        );
+        let action = decide(Some(&installed), &latest, installed.build);
+        println!("ACTION {action:?} -> {}", latest.tag);
+        println!(
+            "SHADER LINE {:?}",
+            shader_line(&latest.history, &installed.tag)
+        );
     }
 }
