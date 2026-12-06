@@ -531,8 +531,8 @@ impl Owner {
     /// The read-only line the Flags page shows in place of a control.
     pub fn pointer(&self) -> String {
         match self {
-            Owner::GameSetting { label, .. } => format!("Set in Game settings → {label}"),
-            Owner::Launcher { row } => format!("Set on the Launch tab → {row}"),
+            Owner::GameSetting { label, .. } => format!("Set in Game settings › {label}"),
+            Owner::Launcher { row } => format!("Set on the Launch tab › {row}"),
         }
     }
 
@@ -683,8 +683,8 @@ pub fn flags_line(settings: &Settings, ini: Option<&LarpIni>) -> String {
 pub fn launch_note(settings: &Settings, ini: Option<&LarpIni>) -> Option<String> {
     match changed_count(settings, ini) {
         0 => None,
-        1 => Some("1 flag set in Settings → Flags".to_string()),
-        count => Some(format!("{count} flags set in Settings → Flags")),
+        1 => Some("1 flag set in Settings › Flags".to_string()),
+        count => Some(format!("{count} flags set in Settings › Flags")),
     }
 }
 
@@ -1131,7 +1131,7 @@ mod tests {
         );
         assert_eq!(
             launch_note(&settings, None).as_deref(),
-            Some("3 flags set in Settings → Flags")
+            Some("3 flags set in Settings › Flags")
         );
         assert!(reset(&mut settings));
         assert!(settings.larp_flags.is_empty() && settings.larp_flags_off.is_empty());
@@ -1139,7 +1139,7 @@ mod tests {
         set_state(&mut settings, "LARP_X", FlagState::Off);
         assert_eq!(
             launch_note(&settings, None).as_deref(),
-            Some("1 flag set in Settings → Flags")
+            Some("1 flag set in Settings › Flags")
         );
     }
 
@@ -1232,7 +1232,7 @@ mod tests {
     fn without_a_settings_ini_the_fallback_names_point_to_game_settings() {
         for (name, label) in INI_ENV_FALLBACK {
             let owner = owner_of(name, None).unwrap_or_else(|| panic!("{name}"));
-            assert_eq!(owner.pointer(), format!("Set in Game settings → {label}"));
+            assert_eq!(owner.pointer(), format!("Set in Game settings › {label}"));
         }
         assert_eq!(owner_of("LARP_CONTROLS", None), None);
         assert_eq!(owner_of("LARP_HOST_MAX_WAVE", None), None);
@@ -1253,7 +1253,7 @@ mod tests {
         );
         // A name the file has, with its label from the file.
         let texture = owner_of("LARP_TEXTURE_DETAIL", Some(&ini)).expect("an owner");
-        assert_eq!(texture.pointer(), "Set in Game settings → Texture detail");
+        assert_eq!(texture.pointer(), "Set in Game settings › Texture detail");
         assert_eq!(
             texture,
             Owner::GameSetting {
@@ -1274,9 +1274,9 @@ mod tests {
         for ini in [None, Some(&ini)] {
             let display = owner_of("LARP_DISPLAY_MODE", ini).expect("the display mode");
             assert_eq!(display, Owner::Launcher { row: "Display" });
-            assert_eq!(display.pointer(), "Set on the Launch tab → Display");
+            assert_eq!(display.pointer(), "Set on the Launch tab › Display");
             let log = owner_of("LARP_LOG", ini).expect("the log level");
-            assert_eq!(log.pointer(), "Set on the Launch tab → Quiet logs");
+            assert_eq!(log.pointer(), "Set on the Launch tab › Quiet logs");
         }
         // The managed entries say so too, and the overridable ones do not.
         assert_eq!(
@@ -1369,7 +1369,7 @@ mod tests {
         );
         assert_eq!(
             launch_note(&settings, None).as_deref(),
-            Some("2 flags set in Settings → Flags")
+            Some("2 flags set in Settings › Flags")
         );
         // The group lists the unknown one and the stale ones (even LARP_EXPOSURE,
         // which the documentation has), not the documented applied one.

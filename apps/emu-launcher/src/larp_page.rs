@@ -1361,14 +1361,14 @@ mod tests {
             crate::larp_flags::FlagState::Value("8".into()),
         );
         let text = drawn(&mut page, &mut settings, &adapters);
-        assert!(text.contains("1 flag set in Settings → Flags"), "{text}");
+        assert!(text.contains("1 flag set in Settings › Flags"), "{text}");
         crate::larp_flags::set_state(
             &mut settings,
             "LARP_HOST_MAX_WAVE",
             crate::larp_flags::FlagState::Off,
         );
         let text = drawn(&mut page, &mut settings, &adapters);
-        assert!(text.contains("2 flags set in Settings → Flags"), "{text}");
+        assert!(text.contains("2 flags set in Settings › Flags"), "{text}");
     }
 
     #[test]
@@ -1641,7 +1641,7 @@ mod tests {
         page.setup.nv.status = Some(Status::Set(2048));
         let text = drawn(&mut page, &mut settings, &adapters_nv);
         assert!(
-            text.contains("NVIDIA driver profile: shader heap 2048 MiB ✓"),
+            text.contains("NVIDIA driver profile: shader heap 2048 MiB (set)"),
             "{text}"
         );
         // No NVIDIA driver on an NVIDIA card: nothing to show.

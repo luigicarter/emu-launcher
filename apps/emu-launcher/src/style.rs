@@ -68,3 +68,28 @@ pub fn group<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui
         add(ui)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// egui's default fonts lack some arrows and check marks (they draw as an
+    /// empty box): the pages only use characters the fonts have.
+    #[test]
+    fn the_characters_the_pages_use_exist_in_the_default_fonts() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("x");
+        });
+        output.textures_delta.clear();
+        for c in ['›', '·', '…', '—'] {
+            let has = ctx.fonts_mut(|fonts| fonts.has_glyph(&egui::FontId::proportional(14.0), c));
+            assert!(has, "{c} (U+{:04X}) has no glyph", c as u32);
+        }
+        // The ones that were tried and are missing: do not come back.
+        for c in ['→', '✓', '✔'] {
+            let has = ctx.fonts_mut(|fonts| fonts.has_glyph(&egui::FontId::proportional(14.0), c));
+            assert!(!has, "{c} now has a glyph: it may be used again");
+        }
+    }
+}

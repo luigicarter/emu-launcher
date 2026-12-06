@@ -982,7 +982,7 @@ fn log_view(ui: &mut egui::Ui, log: &[String], compact: bool) {
 /// The text of the NVIDIA driver profile row for a status.
 pub fn nv_row_text(status: Option<&Status>) -> Option<String> {
     Some(match status? {
-        Status::Set(mib) => format!("NVIDIA driver profile: shader heap {mib} MiB ✓"),
+        Status::Set(mib) => format!("NVIDIA driver profile: shader heap {mib} MiB (set)"),
         Status::NotSet => "NVIDIA driver profile: not set (the driver's 512 MiB)".to_string(),
         Status::NotNvidia => return None,
         Status::Unknown(_) => "NVIDIA driver profile: could not be read".to_string(),

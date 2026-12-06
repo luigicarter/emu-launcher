@@ -1,4 +1,4 @@
-//! The Flags page (Settings → Flags): larp's `LARP_*` switches, passed to
+//! The Flags page (Settings › Flags): larp's `LARP_*` switches, passed to
 //! larp at launch, for fixes and testing. The list is larp's own
 //! documentation ([`crate::larp_flags`]); the launcher's own switches come
 //! first, then the documentation's sections, then the user's own. Choices are
@@ -928,14 +928,14 @@ mod tests {
         let lines = drawn(&mut state, &mut settings);
         assert!(lines.iter().any(|l| l == "LARP_DISPLAY_MODE"), "{lines:?}");
         assert!(
-            lines.iter().any(|l| l == "Set on the Launch tab → Display"),
+            lines.iter().any(|l| l == "Set on the Launch tab › Display"),
             "{lines:?}"
         );
         assert!(lines.iter().any(|l| l == "LARP_LOG"), "{lines:?}");
         assert!(
             lines
                 .iter()
-                .any(|l| l == "Set on the Launch tab → Quiet logs"),
+                .any(|l| l == "Set on the Launch tab › Quiet logs"),
             "{lines:?}"
         );
         // They still say what the launcher passes, but offer no override and
@@ -961,7 +961,7 @@ mod tests {
         let lines = drawn(&mut state, &mut settings);
         assert!(lines.iter().any(|l| l == "LARP_EXPOSURE"), "{lines:?}");
         assert!(
-            lines.iter().any(|l| l == "Set in Game settings → Exposure"),
+            lines.iter().any(|l| l == "Set in Game settings › Exposure"),
             "{lines:?}"
         );
         assert!(lines.iter().any(|l| l == "Open"), "{lines:?}");
