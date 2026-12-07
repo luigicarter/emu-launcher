@@ -3,6 +3,7 @@
 //! settings.ini).
 
 pub mod emulators;
+pub mod fuzzy;
 pub mod gpu;
 pub mod larp_flags;
 pub mod larp_install;

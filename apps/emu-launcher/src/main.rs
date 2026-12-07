@@ -1,5 +1,5 @@
-//! emu launcher: one standalone window for launching emulators, in plain dark
-//! mode. The top bar has a tab per emulator (larp today) and the active GPU;
+//! emu launcher: one standalone window for launching emulators, in a refined
+//! dark look ([`emu_launcher::style`]). The top bar has a tab per emulator (larp today) and the active GPU;
 //! larp's page has three sub-tabs, Launch, Setup and Settings.
 //!
 //! Two switches run without a window: `--setup-larp` (install or update larp
@@ -150,8 +150,8 @@ fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("emu launcher")
-            .with_inner_size([780.0, 860.0])
-            .with_min_inner_size([560.0, 520.0]),
+            .with_inner_size([980.0, 820.0])
+            .with_min_inner_size([720.0, 600.0]),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -180,6 +180,75 @@ fn main() -> Result<(), eframe::Error> {
             }))
         }),
     )
+}
+
+/// A debug build can fake an available update to show its pop-up:
+/// `EMU_LAUNCHER_DEMO_POPUP=launcher` or `=larp`. Memory only, nothing is
+/// written or downloaded. It does not exist in a release build.
+#[cfg(debug_assertions)]
+fn demo_popup(
+    updater: &mut SelfUpdater,
+    install: &mut larp_install::InstallState,
+    settings: &Settings,
+) {
+    let kind = std::env::var("EMU_LAUNCHER_DEMO_POPUP").ok();
+    fake_update(kind.as_deref(), updater, install, settings);
+}
+
+/// What `EMU_LAUNCHER_DEMO_POPUP` asks for (`launcher` or `larp`; anything
+/// else does nothing).
+#[cfg(debug_assertions)]
+fn fake_update(
+    kind: Option<&str>,
+    updater: &mut SelfUpdater,
+    install: &mut larp_install::InstallState,
+    settings: &Settings,
+) {
+    use emu_launcher::larp_release::{Installed, ReleaseInfo, ReleaseNote, ShaderCache};
+    match kind {
+        Some("launcher") => {
+            updater.available = Some(self_update::LauncherRelease {
+                tag: "v0.4.0".to_string(),
+                html_url: "https://example.invalid/release".to_string(),
+                size: 13_200_000,
+                url: String::new(),
+                sha256: String::new(),
+            });
+        }
+        Some("larp") => {
+            let flavor = install.flavor(settings);
+            install.installed = Some(Installed {
+                tag: "v1.2.0".to_string(),
+                build: flavor,
+                asset: String::new(),
+                sha256: String::new(),
+                installed_at: 0,
+            });
+            install.latest = Some(ReleaseInfo {
+                tag: "v1.2.1".to_string(),
+                name: "v1.2.1".to_string(),
+                flavor,
+                prerelease: false,
+                published_at: "2026-12-05T10:00:00Z".to_string(),
+                html_url: "https://example.invalid/release".to_string(),
+                asset_name: "larp-v1.2.1-windows-FULL.zip".to_string(),
+                size: 121_000_000,
+                url: String::new(),
+                sha256: String::new(),
+                history: vec![
+                    ReleaseNote {
+                        tag: "v1.2.1".to_string(),
+                        shader: Some(ShaderCache::Full),
+                    },
+                    ReleaseNote {
+                        tag: "v1.2.0".to_string(),
+                        shader: Some(ShaderCache::Full),
+                    },
+                ],
+            });
+        }
+        _ => {}
+    }
 }
 
 struct LauncherApp {
@@ -234,9 +303,12 @@ impl eframe::App for LauncherApp {
                 .request_repaint_after(std::time::Duration::from_millis(200));
         }
         let gpu = emulators::gpu_label(&adapters, scanning);
-        egui::Panel::top("emulators").show(ui, |ui| {
-            emulators::top_bar(ui, &mut self.emulator, &gpu, &mut self.updater);
-        });
+        egui::Panel::top("emulators")
+            .frame(emulators::panel_frame())
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                emulators::top_bar(ui, &mut self.emulator, &gpu, &mut self.updater);
+            });
         match self.emulator {
             Emulator::Larp => {
                 save |= self.larp.show(ui, &mut self.settings, &adapters, !scanning);
@@ -245,6 +317,12 @@ impl eframe::App for LauncherApp {
         // The update pop-up, over everything: the launcher's first, then
         // larp's; never while a launch runs.
         let launch_active = self.larp.launch_active();
+        #[cfg(debug_assertions)]
+        demo_popup(
+            &mut self.updater,
+            &mut self.larp.setup.install,
+            &self.settings,
+        );
         save |= update_popup::show(
             ui.ctx(),
             &mut self.popup,
@@ -292,5 +370,34 @@ mod tests {
         ] {
             assert_eq!(mode(args), Mode::Gui, "{args:?}");
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_demo_switch_fakes_an_update_only_for_a_known_kind() {
+        let settings = Settings::default();
+        let fresh = || {
+            (
+                SelfUpdater::new(PathBuf::from("emu-launcher.exe")),
+                larp_install::InstallState::default(),
+            )
+        };
+        let (mut updater, mut install) = fresh();
+        fake_update(None, &mut updater, &mut install, &settings);
+        fake_update(Some("nonsense"), &mut updater, &mut install, &settings);
+        assert!(updater.available.is_none());
+        assert!(update_popup::larp_offer(&install, &settings).is_none());
+        let (mut updater, mut install) = fresh();
+        fake_update(Some("launcher"), &mut updater, &mut install, &settings);
+        assert_eq!(
+            updater.available.as_ref().map(|r| r.tag.as_str()),
+            Some("v0.4.0")
+        );
+        assert!(update_popup::larp_offer(&install, &settings).is_none());
+        let (mut updater, mut install) = fresh();
+        fake_update(Some("larp"), &mut updater, &mut install, &settings);
+        assert!(updater.available.is_none());
+        let offer = update_popup::larp_offer(&install, &settings).map(|r| r.tag.clone());
+        assert_eq!(offer.as_deref(), Some("v1.2.1"));
     }
 }

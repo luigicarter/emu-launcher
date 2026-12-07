@@ -57,21 +57,39 @@ pub fn gpu_label(adapters: &[AdapterInfo], scanning: bool) -> String {
     }
 }
 
-/// The top bar: one tab per emulator; on the right the active GPU, the
-/// launcher's version menu and, when a newer launcher exists, its update
-/// button. A line under the bar carries the update's notes and errors.
+/// The top bar: "emu launcher" and one pill per emulator on the left; on the
+/// right the active GPU as a chip, the launcher's version menu and, when a
+/// newer launcher exists, its update button. The panel around it is
+/// [`panel_frame`]; a line under it carries the update's notes and errors.
 pub fn top_bar(ui: &mut egui::Ui, active: &mut Emulator, gpu: &str, updater: &mut SelfUpdater) {
     ui.horizontal(|ui| {
+        ui.set_min_height(32.0);
+        ui.add(
+            egui::Label::new(style::semibold(ui, "emu launcher", 16.0).color(style::TEXT))
+                .selectable(false),
+        );
+        ui.add_space(8.0);
         for emulator in Emulator::ALL {
-            ui.selectable_value(active, emulator, emulator.name());
+            if style::pill(ui, emulator.name(), *active == emulator).clicked() {
+                *active = emulator;
+            }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let color = style::muted(ui);
-            ui.label(egui::RichText::new(gpu).small().color(color));
+            // Right to left: the update button sits furthest right, then the
+            // version, then the GPU.
             self_update::top_bar_controls(ui, updater);
+            style::chip_with(ui, Some(style::glyph::DISPLAY), gpu, style::Tone::Muted);
         });
     });
     self_update::note_line(ui, updater);
+}
+
+/// The frame of the top bar: its own fill, a little taller than its content,
+/// no separator line under it.
+pub fn panel_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(style::BAR)
+        .inner_margin(egui::Margin::symmetric(style::WINDOW_MARGIN, 10))
 }
 
 #[cfg(test)]

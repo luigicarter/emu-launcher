@@ -141,15 +141,17 @@ fn open_url(url: &str) {
 }
 
 fn small(ui: &mut egui::Ui, text: impl Into<String>, tone: Tone) {
-    let color = tone.color(ui);
-    ui.add(egui::Label::new(egui::RichText::new(text.into()).size(11.5).color(color)).wrap());
+    crate::style::note(ui, text, tone);
 }
 
 /// A progress bar for a running download or unpack.
 fn progress_bar(ui: &mut egui::Ui, stage: Stage, done: u64, total: u64) {
     let fraction = larp_install::stage_fraction(stage, done, total);
     let mut bar = egui::ProgressBar::new(fraction.unwrap_or(0.0))
-        .text(larp_install::stage_text(stage, done, total));
+        .text(larp_install::stage_text(stage, done, total))
+        .fill(crate::style::ACCENT)
+        .corner_radius(egui::CornerRadius::same(crate::style::WIDGET_RADIUS))
+        .desired_height(22.0);
     if fraction.is_none() {
         bar = bar.animate(true);
     }
@@ -188,86 +190,86 @@ pub fn show(
         return false;
     };
     let mut save = false;
-    egui::Modal::new(egui::Id::unique("update-popup")).show(ctx, |ui| {
-        ui.set_width(380.0);
-        match kind {
-            Kind::Launcher => {
-                let Some(latest) = &launcher else { return };
-                ui.heading("emu launcher update available");
-                ui.add_space(6.0);
-                ui.label(launcher_body(&latest.tag, self_update::CURRENT_VERSION));
-                if !latest.html_url.is_empty() && ui.link("What's new").clicked() {
-                    open_url(&latest.html_url);
+    crate::style::modal(ctx, egui::Id::unique("update-popup"), |ui| match kind {
+        Kind::Launcher => {
+            let Some(latest) = &launcher else { return };
+            crate::style::modal_title(ui, "emu launcher update available");
+            ui.label(launcher_body(&latest.tag, self_update::CURRENT_VERSION));
+            if !latest.html_url.is_empty() && ui.link("What's new").clicked() {
+                open_url(&latest.html_url);
+            }
+            ui.add_space(6.0);
+            if let Some((stage, done, total)) = updater.progress() {
+                progress_bar(ui, stage, done, total);
+            } else {
+                crate::style::modal_buttons(ui, |ui| {
+                    if crate::style::primary_button(ui, "Update & restart").clicked() {
+                        updater.start_update();
+                    }
+                    if crate::style::secondary_button(ui, "Later").clicked() {
+                        state.later(Kind::Launcher);
+                    }
+                    if crate::style::secondary_button(ui, "Skip this version").clicked() {
+                        state.skip(Kind::Launcher, settings, &latest.tag);
+                        save = true;
+                    }
+                });
+            }
+            if let Some(note) = &updater.note {
+                small(ui, note.text.clone(), note.tone);
+            }
+        }
+        Kind::Larp => {
+            let Some(latest) = &larp else { return };
+            let installed = install
+                .installed
+                .as_ref()
+                .map(|installed| installed.tag.clone())
+                .unwrap_or_default();
+            crate::style::modal_title(ui, "larp update available");
+            ui.label(larp_body(&latest.tag, &installed));
+            if !latest.html_url.is_empty() && ui.link("What's new").clicked() {
+                open_url(&latest.html_url);
+            }
+            if let Some(line) = release::shader_line(&latest.history, &installed) {
+                ui.add_space(4.0);
+                crate::style::info_line(ui, line);
+            }
+            ui.add_space(6.0);
+            if let Some((stage, done, total)) = install.progress() {
+                progress_bar(ui, stage, done, total);
+                if matches!(
+                    stage,
+                    Stage::Checking | Stage::Downloading | Stage::Unpacking
+                ) && crate::style::secondary_button(ui, "Cancel").clicked()
+                {
+                    install.cancel();
                 }
-                ui.add_space(6.0);
-                if let Some((stage, done, total)) = updater.progress() {
-                    progress_bar(ui, stage, done, total);
-                } else {
-                    ui.horizontal(|ui| {
-                        if ui.button("Update & restart").clicked() {
-                            updater.start_update();
-                        }
-                        if ui.button("Later").clicked() {
-                            state.later(Kind::Launcher);
-                        }
-                        if ui.button("Skip this version").clicked() {
-                            state.skip(Kind::Launcher, settings, &latest.tag);
-                            save = true;
-                        }
-                    });
-                }
-                if let Some(note) = &updater.note {
-                    small(ui, note.text.clone(), note.tone);
+            } else {
+                crate::style::modal_buttons(ui, |ui| {
+                    if ui
+                        .add_enabled_ui(!state.larp_running, |ui| {
+                            crate::style::primary_button(ui, "Update now")
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        install.start_run(settings);
+                    }
+                    if crate::style::secondary_button(ui, "Later").clicked() {
+                        state.later(Kind::Larp);
+                    }
+                    if crate::style::secondary_button(ui, "Skip this version").clicked() {
+                        state.skip(Kind::Larp, settings, &latest.tag);
+                        save = true;
+                    }
+                });
+                if state.larp_running {
+                    small(ui, "Close the game first", Tone::Warn);
                 }
             }
-            Kind::Larp => {
-                let Some(latest) = &larp else { return };
-                let installed = install
-                    .installed
-                    .as_ref()
-                    .map(|installed| installed.tag.clone())
-                    .unwrap_or_default();
-                ui.heading("larp update available");
-                ui.add_space(6.0);
-                ui.label(larp_body(&latest.tag, &installed));
-                if !latest.html_url.is_empty() && ui.link("What's new").clicked() {
-                    open_url(&latest.html_url);
-                }
-                if let Some(line) = release::shader_line(&latest.history, &installed) {
-                    ui.add_space(4.0);
-                    small(ui, line, Tone::Muted);
-                }
-                ui.add_space(6.0);
-                if let Some((stage, done, total)) = install.progress() {
-                    progress_bar(ui, stage, done, total);
-                    if matches!(
-                        stage,
-                        Stage::Checking | Stage::Downloading | Stage::Unpacking
-                    ) && ui.button("Cancel").clicked()
-                    {
-                        install.cancel();
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        let button = egui::Button::new("Update now");
-                        if ui.add_enabled(!state.larp_running, button).clicked() {
-                            install.start_run(settings);
-                        }
-                        if ui.button("Later").clicked() {
-                            state.later(Kind::Larp);
-                        }
-                        if ui.button("Skip this version").clicked() {
-                            state.skip(Kind::Larp, settings, &latest.tag);
-                            save = true;
-                        }
-                    });
-                    if state.larp_running {
-                        small(ui, "Close the game first", Tone::Warn);
-                    }
-                }
-                if let Some(Err(error)) = &install.result {
-                    small(ui, format!("Failed: {error}"), Tone::Bad);
-                }
+            if let Some(Err(error)) = &install.result {
+                small(ui, format!("Failed: {error}"), Tone::Bad);
             }
         }
     });

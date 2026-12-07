@@ -741,41 +741,11 @@ fn open_in_explorer(target: impl AsRef<std::ffi::OsStr>) {
     let _ = std::process::Command::new("explorer").arg(target).spawn();
 }
 
-/// The right end of the top bar: the version menu and, when a newer release
-/// exists, the update button (or the progress of the update). Call inside a
-/// right-to-left layout, after the GPU label.
+/// The right end of the top bar: the update button (or the progress of the
+/// update) and the version menu, drawn right to left (the version chip ends
+/// up left of the button). Call inside a right-to-left layout, before the GPU
+/// chip.
 pub fn top_bar_controls(ui: &mut egui::Ui, updater: &mut SelfUpdater) {
-    let muted = style::muted(ui);
-    ui.menu_button(
-        egui::RichText::new(format!("v{CURRENT_VERSION}"))
-            .small()
-            .color(muted),
-        |ui| {
-            if ui
-                .add_enabled(
-                    !updater.checking() && !updater.updating(),
-                    egui::Button::new("Check for updates"),
-                )
-                .clicked()
-            {
-                updater.start_check(true);
-                ui.close();
-            }
-            if ui.button("Release notes").clicked() {
-                open_in_explorer(RELEASES_PAGE);
-                ui.close();
-            }
-            if ui.button("Open the emu-launcher folder").clicked() {
-                let base = crate::settings::base_dir();
-                let _ = std::fs::create_dir_all(&base);
-                open_in_explorer(base);
-                ui.close();
-            }
-        },
-    );
-    if updater.checking() {
-        ui.add(egui::Spinner::new().size(12.0));
-    }
     if let Some(run) = &updater.run {
         let (done, total) = run.progress.counts();
         let text = match run.progress.stage() {
@@ -783,29 +753,99 @@ pub fn top_bar_controls(ui: &mut egui::Ui, updater: &mut SelfUpdater) {
             Stage::Done => "Restarting…".to_string(),
             _ => progress_text(done, total),
         };
-        let color = style::accent(ui);
-        ui.label(egui::RichText::new(text).small().color(color));
-        ui.add(egui::Spinner::new().size(12.0));
+        ui.add(egui::Spinner::new().size(14.0));
+        ui.label(
+            egui::RichText::new(text)
+                .size(style::size::SMALL)
+                .color(style::ACCENT),
+        );
     } else if let Some(latest) = updater.available.clone() {
-        let accent = style::accent(ui);
-        let button = egui::Button::new(
-            egui::RichText::new(update_button_text(&latest))
-                .strong()
-                .color(accent),
-        )
-        .small();
-        if ui
-            .add_enabled(!updater.checking(), button)
+        let enabled = !updater.checking();
+        let response = ui
+            .add_enabled_ui(enabled, |ui| {
+                style::button(
+                    ui,
+                    style::ButtonKind::Primary,
+                    &update_button_text(&latest),
+                    egui::vec2(0.0, 0.0),
+                    true,
+                    Some(style::glyph::DOWNLOAD),
+                )
+            })
+            .inner
             .on_hover_text(format!(
                 "Download emu launcher {} ({} MB) and restart into it; your settings are kept",
                 latest.tag,
                 latest.size_mb()
-            ))
-            .clicked()
-        {
+            ));
+        if response.clicked() {
             updater.start_update();
         }
     }
+    if updater.checking() {
+        ui.add(egui::Spinner::new().size(14.0));
+    }
+    version_menu(ui, updater);
+}
+
+/// The version chip; clicking it opens the menu.
+fn version_menu(ui: &mut egui::Ui, updater: &mut SelfUpdater) {
+    let text = format!("v{CURRENT_VERSION}");
+    let font = egui::FontId::new(style::size::SMALL, egui::FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.clone(), font, style::MUTED);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(galley.size().x + 28.0, 24.0),
+        egui::Sense::click(),
+    );
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    let fill = if open || response.hovered() {
+        egui::Color32::from_rgb(0x28, 0x30, 0x44)
+    } else {
+        style::RAISED
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(12), fill);
+    let color = if response.hovered() || open {
+        style::TEXT
+    } else {
+        style::MUTED
+    };
+    let galley = ui.painter().layout_no_wrap(
+        text,
+        egui::FontId::new(style::size::SMALL, egui::FontFamily::Proportional),
+        color,
+    );
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x / 2.0,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(pos, galley, color);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_min_width(210.0);
+        if ui
+            .add_enabled(
+                !updater.checking() && !updater.updating(),
+                egui::Button::new("Check for updates"),
+            )
+            .clicked()
+        {
+            updater.start_check(true);
+            ui.close();
+        }
+        if ui.button("Release notes").clicked() {
+            open_in_explorer(RELEASES_PAGE);
+            ui.close();
+        }
+        if ui.button("Open the emu-launcher folder").clicked() {
+            let base = crate::settings::base_dir();
+            let _ = std::fs::create_dir_all(&base);
+            open_in_explorer(base);
+            ui.close();
+        }
+    });
 }
 
 /// The short line under the top bar (errors stay until dismissed).
@@ -813,13 +853,10 @@ pub fn note_line(ui: &mut egui::Ui, updater: &mut SelfUpdater) {
     let Some(note) = updater.note.clone() else {
         return;
     };
-    ui.horizontal(|ui| {
-        let color = note.tone.color(ui);
-        ui.add(egui::Label::new(egui::RichText::new(&note.text).small().color(color)).wrap());
-        if ui.small_button("Dismiss").clicked() {
-            updater.dismiss();
-        }
-    });
+    ui.add_space(4.0);
+    if style::banner(ui, note.tone, &note.text, Some("Dismiss")) {
+        updater.dismiss();
+    }
 }
 
 #[cfg(test)]

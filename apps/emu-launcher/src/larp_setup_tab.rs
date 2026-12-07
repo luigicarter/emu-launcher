@@ -561,18 +561,14 @@ impl Drop for RunGuard {
 // Drawing.
 
 fn small(ui: &mut egui::Ui, text: impl Into<String>, tone: Tone) {
-    let color = tone.color(ui);
-    ui.add(egui::Label::new(egui::RichText::new(text.into()).size(11.0).color(color)).wrap());
+    style::note(ui, text, tone);
 }
 
 fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.label(
-        egui::RichText::new(label)
-            .size(12.0)
-            .color(style::muted(ui)),
-    );
-    ui.horizontal(|ui| add(ui));
-    ui.end_row();
+    style::row(ui, label, |ui| {
+        ui.add_space(0.0);
+        add(ui)
+    });
 }
 
 /// `text` cut to `max` characters with a closing `…`.
@@ -625,10 +621,8 @@ fn larp_card(
     now: u64,
     compact: bool,
 ) {
-    style::group(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.label(egui::RichText::new("larp").strong().size(14.0));
-        ui.add_space(2.0);
+    style::section(ui, "larp", |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
         let Some(repo) = state.repo.clone() else {
             small(
                 ui,
@@ -641,84 +635,88 @@ fn larp_card(
             }
             return;
         };
-        egui::Grid::new("setup-larp")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                row(ui, "Folder", |ui| {
-                    let max = if compact { 30 } else { 54 };
-                    ui.label(
-                        egui::RichText::new(truncate_middle(&repo.display().to_string(), max))
-                            .size(11.5),
-                    )
-                    .on_hover_text(repo.display().to_string());
-                });
-                match (&state.repo_state, &state.repo_error) {
-                    (Some(repo_state), _) => {
-                        row(ui, "Channel", |ui| {
-                            ui.label(egui::RichText::new(channel_text(repo_state)).size(11.5));
-                        });
-                        row(ui, "Installed", |ui| {
-                            let max = if compact { 34 } else { 62 };
-                            ui.label(
-                                egui::RichText::new(installed_text(repo_state, max)).size(11.5),
-                            )
-                            .on_hover_text(installed_text(repo_state, usize::MAX));
-                        });
-                        row(ui, "larp.exe", |ui| {
-                            ui.label(
-                                egui::RichText::new(built_text(repo_state, now))
-                                    .size(11.5)
-                                    .color(style::muted(ui)),
-                            );
-                        });
-                        row(ui, "State", |ui| {
-                            if repo_state.dirty {
-                                let shown: Vec<&str> = repo_state
-                                    .changes
-                                    .iter()
-                                    .take(4)
-                                    .map(String::as_str)
-                                    .collect();
-                                let more = repo_state.changes.len().saturating_sub(shown.len());
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "local changes: {}{}",
-                                        shown.join(", "),
-                                        if more > 0 {
-                                            format!(" and {more} more")
-                                        } else {
-                                            String::new()
-                                        }
-                                    ))
-                                    .size(11.5)
-                                    .color(style::error(ui)),
-                                );
-                            } else {
-                                ui.label(egui::RichText::new("clean").size(11.5).color(style::OK));
-                            }
-                        });
-                    }
-                    (None, Some(error)) => {
-                        row(ui, "State", |ui| {
-                            ui.label(
-                                egui::RichText::new(error)
-                                    .size(11.5)
-                                    .color(style::error(ui)),
-                            );
-                        });
-                    }
-                    (None, None) => {
-                        row(ui, "State", |ui| {
-                            ui.label(
-                                egui::RichText::new("Reading…")
-                                    .size(11.5)
-                                    .color(style::muted(ui)),
-                            );
-                        });
-                    }
-                }
+        ui.scope(|ui| {
+            row(ui, "Folder", |ui| {
+                let max = if compact { 30 } else { 54 };
+                ui.label(
+                    egui::RichText::new(truncate_middle(&repo.display().to_string(), max))
+                        .size(style::size::SMALL),
+                )
+                .on_hover_text(repo.display().to_string());
             });
+            match (&state.repo_state, &state.repo_error) {
+                (Some(repo_state), _) => {
+                    row(ui, "Channel", |ui| {
+                        ui.label(
+                            egui::RichText::new(channel_text(repo_state)).size(style::size::SMALL),
+                        );
+                    });
+                    row(ui, "Installed", |ui| {
+                        let max = if compact { 34 } else { 62 };
+                        ui.label(
+                            egui::RichText::new(installed_text(repo_state, max))
+                                .size(style::size::SMALL),
+                        )
+                        .on_hover_text(installed_text(repo_state, usize::MAX));
+                    });
+                    row(ui, "larp.exe", |ui| {
+                        ui.label(
+                            egui::RichText::new(built_text(repo_state, now))
+                                .size(style::size::SMALL)
+                                .color(style::muted(ui)),
+                        );
+                    });
+                    row(ui, "State", |ui| {
+                        if repo_state.dirty {
+                            let shown: Vec<&str> = repo_state
+                                .changes
+                                .iter()
+                                .take(4)
+                                .map(String::as_str)
+                                .collect();
+                            let more = repo_state.changes.len().saturating_sub(shown.len());
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "local changes: {}{}",
+                                    shown.join(", "),
+                                    if more > 0 {
+                                        format!(" and {more} more")
+                                    } else {
+                                        String::new()
+                                    }
+                                ))
+                                .size(style::size::SMALL)
+                                .color(style::error(ui)),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("clean")
+                                    .size(style::size::SMALL)
+                                    .color(style::OK),
+                            );
+                        }
+                    });
+                }
+                (None, Some(error)) => {
+                    row(ui, "State", |ui| {
+                        ui.label(
+                            egui::RichText::new(error)
+                                .size(style::size::SMALL)
+                                .color(style::error(ui)),
+                        );
+                    });
+                }
+                (None, None) => {
+                    row(ui, "State", |ui| {
+                        ui.label(
+                            egui::RichText::new("Reading…")
+                                .size(style::size::SMALL)
+                                .color(style::muted(ui)),
+                        );
+                    });
+                }
+            }
+        });
         ui.add_space(4.0);
         browse_row(ui, state, settings, compact);
         if let Some(notice) = &state.notice {
@@ -756,10 +754,8 @@ fn updates_card(
     compact: bool,
 ) -> bool {
     let mut save = false;
-    style::group(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.label(egui::RichText::new("Updates").strong().size(14.0));
-        ui.add_space(2.0);
+    style::section(ui, "Updates", |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
         small(
             ui,
             last_checked_text(now, settings.larp_last_check),
@@ -781,7 +777,7 @@ fn updates_card(
                             egui::Label::new(
                                 egui::RichText::new(format!("{}  {}", commit.hash, commit.subject))
                                     .monospace()
-                                    .size(10.5)
+                                    .size(style::size::MONO)
                                     .color(style::muted(ui)),
                             )
                             .truncate(),
@@ -793,7 +789,8 @@ fn updates_card(
         ui.horizontal(|ui| {
             let can_check = state.repo.is_some() && !state.checking() && !state.building();
             if ui
-                .add_enabled(can_check, egui::Button::new("Check now"))
+                .add_enabled_ui(can_check, |ui| style::secondary_button(ui, "Check now"))
+                .inner
                 .clicked()
             {
                 state.start_check();
@@ -882,10 +879,8 @@ fn succeeded_lines(verification: &Verification, now: u64) -> Vec<(Tone, String)>
 
 /// The Build card.
 fn build_card(ui: &mut egui::Ui, state: &mut SetupState, now: u64, compact: bool) {
-    style::group(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.label(egui::RichText::new("Build").strong().size(14.0));
-        ui.add_space(2.0);
+    style::section(ui, "Build", |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
         match &state.tools {
             Some(tools) => {
                 for (name, tool) in [
@@ -901,7 +896,7 @@ fn build_card(ui: &mut egui::Ui, state: &mut SetupState, now: u64, compact: bool
                     let line = ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!("{name}: {text}"))
-                                .size(11.0)
+                                .size(style::size::SMALL)
                                 .color(color),
                         )
                         .truncate(),
@@ -922,7 +917,7 @@ fn build_card(ui: &mut egui::Ui, state: &mut SetupState, now: u64, compact: bool
                 );
             });
             log_view(ui, &state.log, compact);
-            if ui.button("Cancel").clicked() {
+            if style::secondary_button(ui, "Cancel").clicked() {
                 state.cancel_run();
             }
             return;
@@ -932,13 +927,20 @@ fn build_card(ui: &mut egui::Ui, state: &mut SetupState, now: u64, compact: bool
         match state.plan() {
             Some(Plan::Steps(_)) => {
                 let enabled = !state.checking();
-                let button = egui::Button::new(
-                    egui::RichText::new(primary_label(behind))
-                        .strong()
-                        .size(15.0),
-                )
-                .min_size(egui::vec2(ui.available_width(), 30.0));
-                if ui.add_enabled(enabled, button).clicked() {
+                if ui
+                    .add_enabled_ui(enabled, |ui| {
+                        style::button(
+                            ui,
+                            style::ButtonKind::Primary,
+                            primary_label(behind),
+                            egui::vec2(180.0, 38.0),
+                            false,
+                            None,
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
                     state.start_run();
                 }
             }
@@ -956,7 +958,7 @@ fn build_card(ui: &mut egui::Ui, state: &mut SetupState, now: u64, compact: bool
             }
             if matches!(run_state, RunState::Failed { .. })
                 && let Some(dir) = state.log_path.as_deref().and_then(Path::parent)
-                && ui.small_button("Open log folder").clicked()
+                && style::small_button(ui, "Open log folder").clicked()
             {
                 let _ = std::process::Command::new("explorer").arg(dir).spawn();
             }
@@ -971,8 +973,10 @@ fn build_card(ui: &mut egui::Ui, state: &mut SetupState, now: u64, compact: bool
 /// The live log: the last lines in monospace, following the end.
 fn log_view(ui: &mut egui::Ui, log: &[String], compact: bool) {
     let height = if compact { 130.0 } else { 170.0 };
-    egui::Frame::canvas(ui.style())
-        .inner_margin(egui::Margin::same(6))
+    egui::Frame::new()
+        .fill(style::BG)
+        .corner_radius(egui::CornerRadius::same(style::WIDGET_RADIUS))
+        .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("setup-log")
@@ -986,7 +990,7 @@ fn log_view(ui: &mut egui::Ui, log: &[String], compact: bool) {
                             egui::Label::new(
                                 egui::RichText::new(line)
                                     .monospace()
-                                    .size(10.5)
+                                    .size(style::size::MONO)
                                     .color(style::text(ui)),
                             )
                             .truncate(),
@@ -1021,13 +1025,22 @@ fn nvidia_row(ui: &mut egui::Ui, state: &mut SetupState, settings: &Settings) {
         None if state.nv.status.is_none() => "NVIDIA driver profile: checking…".to_string(),
         None => return,
     };
-    ui.add_space(8.0);
-    style::group(ui, |ui| {
-        ui.label(egui::RichText::new(text).size(12.5));
+    let tone = match (&state.nv.status, state.nv.setting() || state.nv.checking()) {
+        (_, true) => Tone::Muted,
+        (Some(Status::Set(_)), _) => Tone::Good,
+        (Some(Status::NotSet), _) => Tone::Warn,
+        (Some(Status::Unknown(_)), _) => Tone::Bad,
+        _ => Tone::Muted,
+    };
+    style::card_untitled(ui, |ui| {
+        style::status_row(ui, tone, &text, None);
         ui.horizontal(|ui| {
             let busy = state.nv.setting() || state.nv.checking();
             if ui
-                .add_enabled(!busy, egui::Button::new("Set up (asks for admin once)"))
+                .add_enabled_ui(!busy, |ui| {
+                    style::secondary_button(ui, "Set up (asks for admin once)")
+                })
+                .inner
                 .clicked()
             {
                 let mb = nv_profile::choose_mb(state.install.vram_bytes.unwrap_or(0));
@@ -1060,26 +1073,29 @@ pub fn setup_tab(
 ) -> bool {
     let mut save = larp_install::install_section(ui, &mut state.install, settings);
     nvidia_row(ui, state, settings);
-    ui.add_space(8.0);
     // A source build is updated here: its section opens by itself.
     let source_build = matches!(
         crate::larp_location::classify(settings),
         crate::larp_location::Kind::Source { .. }
     );
-    egui::CollapsingHeader::new(egui::RichText::new("Build from source (advanced)").strong())
-        .id_salt("setup-build-from-source")
-        .default_open(false)
-        .open((state.advanced_open || source_build).then_some(true))
-        .show(ui, |ui| {
+    style::collapsing_card(
+        ui,
+        "setup-build-from-source",
+        "Build from source (advanced)",
+        None,
+        false,
+        (state.advanced_open || source_build).then_some(true),
+        |ui| {
             larp_card(ui, state, settings, now, compact);
-            ui.add_space(8.0);
+            style::divider(ui);
             let found = state.repo.is_some();
             ui.add_enabled_ui(found, |ui| {
                 save |= updates_card(ui, state, settings, now, compact);
-                ui.add_space(8.0);
+                style::divider(ui);
                 build_card(ui, state, now, compact);
             });
-        });
+        },
+    );
     save
 }
 

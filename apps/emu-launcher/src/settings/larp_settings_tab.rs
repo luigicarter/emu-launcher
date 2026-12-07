@@ -12,6 +12,7 @@ use super::larp_ini::{
     DEFAULT_VALUE, IniError, IniOption, IniSession, LarpIni, POLL_EVERY, running_larp_images,
 };
 use super::{LarpOptions, Settings, truncate_middle};
+use crate::fuzzy::{self, Fields, Hit};
 use crate::style::{self, Tone};
 
 /// What the page keeps: its own widgets. Nothing here is saved.
@@ -21,12 +22,6 @@ pub struct TabState {
     pub filter: String,
     /// The Reset to defaults dialog is open.
     pub confirm_reset: bool,
-    /// Whether each section was open or closed when it last settled (by
-    /// name), outside a filter: egui keeps the toggling itself, this is the
-    /// state a filter puts back when it ends.
-    open: std::collections::HashMap<String, bool>,
-    /// A filter was active on the last pass.
-    was_filtering: bool,
     /// The last failed write: the option's key (empty: not one option's) and
     /// what went wrong, shown under that row.
     pub error: Option<(String, String)>,
@@ -35,14 +30,35 @@ pub struct TabState {
 // ---------------------------------------------------------------------------
 // Pure helpers.
 
-/// Whether an option shows under a filter: every word of the filter (any
-/// case) is in the option's label, key or description. An empty filter
-/// shows everything.
+/// What a query is matched against for an option: its label, key and
+/// environment variable (in full) and its description.
+pub fn option_fields(option: &IniOption) -> Fields<'_> {
+    Fields {
+        label: &option.label,
+        key: &option.key,
+        env: option.env.as_deref().unwrap_or(""),
+        description: &option.description,
+    }
+}
+
+/// Whether an option shows under a search: every word of the query matches
+/// (fuzzily, see [`crate::fuzzy`]) its label, key, environment variable or
+/// description. An empty query shows everything.
 pub fn option_matches(option: &IniOption, filter: &str) -> bool {
-    let haystack = format!("{} {} {}", option.label, option.key, option.description).to_lowercase();
-    filter
-        .split_whitespace()
-        .all(|word| haystack.contains(&word.to_lowercase()))
+    fuzzy::match_fields(filter, &option_fields(option)).is_some()
+}
+
+/// "12 results".
+pub fn results_text(count: usize) -> String {
+    match count {
+        1 => "1 result".to_string(),
+        n => format!("{n} results"),
+    }
+}
+
+/// What the page says when a search finds nothing.
+pub fn no_match_text(query: &str) -> String {
+    format!("No settings match '{}'", query.trim())
 }
 
 /// The heading of a section of the file.
@@ -132,13 +148,13 @@ pub const RUNNING_NOTE: &str = "Read-only while the game runs — use F10 in-gam
 
 /// The muted wrapped small print under a row.
 fn small(ui: &mut egui::Ui, text: String, tone: Tone) {
-    let color = tone.color(ui);
-    ui.add(egui::Label::new(egui::RichText::new(text).size(10.5).color(color)).wrap());
+    style::note(ui, text, tone);
 }
 
-/// One option: its label (the key on hover), its values in a ComboBox with
-/// the current one selected, its description and takes-effect text, the
-/// environment note and the row's last write error. Returns the value
+/// One option: a dot when changed, its label (the key on hover; the matched
+/// letters of a search in the accent colour) with the description muted below,
+/// and its values in a drop-down on the right. `tag` is the section's name
+/// (shown in a search, where the sections are gone). Returns the value
 /// picked, if one was.
 fn option_row(
     ui: &mut egui::Ui,
@@ -146,60 +162,107 @@ fn option_row(
     editable: bool,
     lookup: &dyn Fn(&str) -> Option<OsString>,
     error: Option<&str>,
+    hit: Option<&Hit>,
+    tag: Option<&str>,
 ) -> Option<String> {
     let changed = option.value != DEFAULT_VALUE;
-    let color = if changed {
-        style::accent(ui)
-    } else {
-        style::text(ui)
-    };
     let mut picked = None;
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(&option.label).size(12.5).color(color))
-            .on_hover_text(&option.key);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_enabled_ui(editable, |ui| {
-                egui::ComboBox::from_id_salt(("larp-ini-value", &option.key))
-                    .selected_text(egui::RichText::new(&option.value).color(color))
-                    .show_ui(ui, |ui| {
-                        for value in &option.values {
-                            if ui.selectable_label(*value == option.value, value).clicked()
-                                && *value != option.value
-                            {
-                                picked = Some(value.clone());
-                            }
+    style::hover_row(ui, |ui| {
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        let (slot, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
+                        if changed {
+                            ui.painter()
+                                .circle_filled(slot.center(), 3.5, style::ACCENT);
+                        }
+                        let font =
+                            egui::FontId::new(style::size::BODY, egui::FontFamily::Proportional);
+                        let label = match hit {
+                            Some(hit) if !hit.label.is_empty() => ui.add(
+                                egui::Label::new(fuzzy::highlighted(
+                                    &option.label,
+                                    &hit.label,
+                                    font,
+                                    style::TEXT,
+                                    style::ACCENT,
+                                ))
+                                .selectable(false),
+                            ),
+                            _ => ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&option.label)
+                                        .size(style::size::BODY)
+                                        .color(style::TEXT),
+                                )
+                                .selectable(false),
+                            ),
+                        };
+                        label.on_hover_text(&option.key);
+                        if let Some(tag) = tag {
+                            style::chip(ui, tag, Tone::Muted);
                         }
                     });
-            });
-        });
-    });
-    let about = match (
-        option.description.is_empty(),
-        option.takes_effect.is_empty(),
-    ) {
-        (false, false) => format!("{} {}.", option.description, option.takes_effect),
-        (false, true) => option.description.clone(),
-        (true, false) => format!("{}.", option.takes_effect),
-        (true, true) => String::new(),
-    };
-    if !about.is_empty() {
-        small(ui, about, Tone::Muted);
-    }
-    if let Some(name) = env_override(option, lookup) {
-        small(
-            ui,
-            format!("overridden by {name} in your environment"),
-            Tone::Warn,
+                    let about = match (
+                        option.description.is_empty(),
+                        option.takes_effect.is_empty(),
+                    ) {
+                        (false, false) => {
+                            format!("{} {}.", option.description, option.takes_effect)
+                        }
+                        (false, true) => option.description.clone(),
+                        (true, false) => format!("{}.", option.takes_effect),
+                        (true, true) => String::new(),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if !about.is_empty() {
+                                small(ui, about, Tone::Muted);
+                            }
+                            if let Some(name) = env_override(option, lookup) {
+                                small(
+                                    ui,
+                                    format!("overridden by {name} in your environment"),
+                                    Tone::Warn,
+                                );
+                            }
+                            if let Some(error) = error {
+                                small(ui, format!("Not saved: {error}"), Tone::Bad);
+                            }
+                        });
+                    });
+                });
+            },
+            |ui| {
+                ui.add_enabled_ui(editable, |ui| {
+                    egui::ComboBox::from_id_salt(("larp-ini-value", &option.key))
+                        .selected_text(&option.value)
+                        .width(190.0)
+                        .show_ui(ui, |ui| {
+                            for value in &option.values {
+                                if ui.selectable_label(*value == option.value, value).clicked()
+                                    && *value != option.value
+                                {
+                                    picked = Some(value.clone());
+                                }
+                            }
+                        });
+                });
+            },
         );
-    }
-    if let Some(error) = error {
-        small(ui, format!("Not saved: {error}"), Tone::Bad);
-    }
-    ui.add_space(4.0);
+    });
     picked
 }
 
-/// The sections and their rows. Returns the writes the user's picks ask for.
+/// The sections and their rows, or — while the search has words — one ranked
+/// list of the options that match, each with its section as a tag. Returns the
+/// writes the user's picks ask for.
 fn sections(
     ui: &mut egui::Ui,
     state: &mut TabState,
@@ -207,78 +270,104 @@ fn sections(
     editable: bool,
     lookup: &dyn Fn(&str) -> Option<OsString>,
 ) -> Vec<(String, String)> {
-    let filtering = !state.filter.trim().is_empty();
+    let query = state.filter.trim().to_string();
     let mut writes = Vec::new();
-    let mut shown = false;
-    for (index, section) in ini.sections().iter().enumerate() {
-        let matching: Vec<&IniOption> = ini
-            .options()
-            .iter()
-            .filter(|option| option.section == index && option_matches(option, &state.filter))
-            .collect();
-        if filtering && matching.is_empty() {
-            continue;
+    if !query.is_empty() {
+        let ranked = fuzzy::rank(ini.options(), &query, option_fields);
+        if ranked.is_empty() {
+            small(ui, no_match_text(&query), Tone::Muted);
+            return writes;
         }
-        shown = true;
-        // A filter opens every section that has a match, and when it ends
-        // each section goes back to how it was; otherwise egui's own state
-        // (a click, or the default) decides.
-        let remembered = state
-            .open
-            .get(&section.name)
-            .copied()
-            .unwrap_or_else(|| section_default_open(&section.name));
-        let forced = if filtering {
-            Some(true)
-        } else if state.was_filtering {
-            Some(remembered)
-        } else {
-            None
-        };
-        let response = egui::CollapsingHeader::new(
-            egui::RichText::new(section_title(&section.name))
-                .strong()
-                .size(13.0),
-        )
-        .id_salt(("larp-ini-section", &section.name))
-        .default_open(section_default_open(&section.name))
-        .open(forced)
-        .show(ui, |ui| {
-            if !section.note.is_empty() {
-                small(ui, section.note.clone(), Tone::Muted);
-                ui.add_space(4.0);
-            }
-            for option in &matching {
+        small(ui, results_text(ranked.len()), Tone::Muted);
+        style::card_untitled(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for (position, (index, hit)) in ranked.iter().enumerate() {
+                let option = &ini.options()[*index];
+                if position > 0 {
+                    style::divider(ui);
+                }
                 let error = state
                     .error
                     .as_ref()
                     .filter(|(key, _)| *key == option.key)
                     .map(|(_, message)| message.as_str());
-                if let Some(value) = option_row(ui, option, editable, lookup, error) {
+                let tag = ini
+                    .sections()
+                    .get(option.section)
+                    .map(|section| section_title(&section.name));
+                let tag = tag
+                    .as_deref()
+                    .map(|title| title.split(" — ").next().unwrap_or(title));
+                if let Some(value) = option_row(ui, option, editable, lookup, error, Some(hit), tag)
+                {
                     writes.push((option.key.clone(), value));
                 }
             }
         });
-        if forced.is_none() {
-            if response.openness >= 1.0 {
-                state.open.insert(section.name.clone(), true);
-            } else if response.openness <= 0.0 {
-                state.open.insert(section.name.clone(), false);
-            }
-        }
+        return writes;
     }
-    state.was_filtering = filtering;
-    if !shown {
-        small(ui, "No settings match.".to_string(), Tone::Muted);
+    for (index, section) in ini.sections().iter().enumerate() {
+        let rows: Vec<&IniOption> = ini
+            .options()
+            .iter()
+            .filter(|option| option.section == index)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let changed = rows
+            .iter()
+            .filter(|option| option.value != DEFAULT_VALUE)
+            .count();
+        let meta = if changed > 0 {
+            format!("{} options · {changed} changed", rows.len())
+        } else {
+            format!("{} options", rows.len())
+        };
+        let color = if changed > 0 {
+            style::ACCENT
+        } else {
+            style::MUTED
+        };
+        let title = section_title(&section.name);
+        style::collapsing_card(
+            ui,
+            ("larp-ini-section", &section.name),
+            &title,
+            Some((meta.as_str(), color)),
+            section_default_open(&section.name),
+            None,
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if !section.note.is_empty() {
+                    small(ui, section.note.clone(), Tone::Muted);
+                }
+                for (position, option) in rows.iter().enumerate() {
+                    if position > 0 {
+                        style::divider(ui);
+                    }
+                    let error = state
+                        .error
+                        .as_ref()
+                        .filter(|(key, _)| *key == option.key)
+                        .map(|(_, message)| message.as_str());
+                    if let Some(value) = option_row(ui, option, editable, lookup, error, None, None)
+                    {
+                        writes.push((option.key.clone(), value));
+                    }
+                }
+            },
+        );
     }
     writes
 }
 
-/// Draws the Game settings tab: the file's path, the count of changed
-/// options and the Reset button; the filter; the sections. Changes are
-/// written at once. `child_running` is whether the launcher's own larp child
-/// runs; `compact` is for the narrow window. Returns whether settings.toml
-/// has to be saved (a migration or a reset moved launcher fields).
+/// Draws the Game settings tab: the search with the count of changed options
+/// and the Reset button; the file's path; the sections (or the ranked
+/// results of a search). Changes are written at once. `child_running` is
+/// whether the launcher's own larp child runs; `compact` is for the narrow
+/// window. Returns whether settings.toml has to be saved (a migration or a
+/// reset moved launcher fields).
 pub fn game_settings_tab(
     ui: &mut egui::Ui,
     state: &mut TabState,
@@ -300,70 +389,52 @@ pub fn game_settings_tab(
         Some(path) => path.display().to_string(),
         None => "settings.ini (not made yet)".to_string(),
     };
-    let max = if compact { 30 } else { 56 };
+    let max = if compact { 30 } else { 80 };
     let mut reset_clicked = false;
-    let top = |ui: &mut egui::Ui, reset_clicked: &mut bool| {
-        ui.label(
-            egui::RichText::new(truncate_middle(&path_text, max))
-                .size(11.0)
-                .color(style::muted(ui)),
-        )
-        .on_hover_text(&path_text);
-        if let Some(count) = count {
-            ui.label(egui::RichText::new(changed_text(count)).size(11.5));
-        }
+    ui.horizontal(|ui| {
+        ui.set_min_height(36.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add_enabled(editable, egui::Button::new("Reset to defaults"))
+                .add_enabled_ui(editable, |ui| style::danger_button(ui, "Reset to defaults"))
+                .inner
                 .clicked()
             {
-                *reset_clicked = true;
+                reset_clicked = true;
             }
-        });
-    };
-    if compact {
-        ui.label(
-            egui::RichText::new(truncate_middle(&path_text, max))
-                .size(11.0)
-                .color(style::muted(ui)),
-        )
-        .on_hover_text(&path_text);
-        ui.horizontal(|ui| {
             if let Some(count) = count {
-                ui.label(egui::RichText::new(changed_text(count)).size(11.5));
+                ui.label(
+                    egui::RichText::new(changed_text(count))
+                        .size(style::size::FIELD)
+                        .color(if count > 0 {
+                            style::ACCENT
+                        } else {
+                            style::MUTED
+                        }),
+                );
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(editable, egui::Button::new("Reset to defaults"))
-                    .clicked()
-                {
-                    reset_clicked = true;
-                }
-            });
+            style::search_field(ui, &mut state.filter, "Search settings…");
         });
-    } else {
-        ui.horizontal(|ui| top(ui, &mut reset_clicked));
-    }
+    });
+    style::path_text(
+        ui,
+        &truncate_middle(&path_text, max),
+        &path_text,
+        style::MUTED,
+    );
     if reset_clicked {
         state.confirm_reset = true;
     }
     if session.ini().is_none() {
-        small(ui, MISSING_NOTE.to_string(), Tone::Muted);
+        style::banner(ui, Tone::Muted, MISSING_NOTE, None);
     } else if session.busy() {
-        small(ui, RUNNING_NOTE.to_string(), Tone::Warn);
+        style::banner(ui, Tone::Warn, RUNNING_NOTE, None);
     }
     if let Some((key, message)) = &state.error
         && key.is_empty()
     {
-        small(ui, format!("Not saved: {message}"), Tone::Bad);
+        style::banner(ui, Tone::Bad, &format!("Not saved: {message}"), None);
     }
     ui.add_space(4.0);
-    ui.add(
-        egui::TextEdit::singleline(&mut state.filter)
-            .hint_text("Filter settings…")
-            .desired_width(f32::INFINITY),
-    );
-    ui.add_space(6.0);
 
     let lookup = |name: &str| std::env::var_os(name);
     let writes = match session.ini().cloned() {
@@ -374,23 +445,18 @@ pub fn game_settings_tab(
 
     if state.confirm_reset {
         let mut decision = None;
-        egui::Window::new("Reset to defaults")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ui.ctx(), |ui| {
-                ui.set_max_width(320.0);
-                ui.add(egui::Label::new(RESET_TEXT).wrap());
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        decision = Some(false);
-                    }
-                    if ui.button("Reset").clicked() {
-                        decision = Some(true);
-                    }
-                });
+        style::modal(ui.ctx(), egui::Id::unique("larp-settings-reset"), |ui| {
+            style::modal_title(ui, "Reset to defaults");
+            ui.add(egui::Label::new(RESET_TEXT).wrap());
+            style::modal_buttons(ui, |ui| {
+                if style::danger_button(ui, "Reset").clicked() {
+                    decision = Some(true);
+                }
+                if style::secondary_button(ui, "Cancel").clicked() {
+                    decision = Some(false);
+                }
             });
+        });
         match decision {
             Some(true) => {
                 match reset_to_defaults(settings, session) {
@@ -745,7 +811,7 @@ mod tests {
             assert!(page.contains("settings.ini"), "{page}");
             // Tested is open with its note and rows; Untested is a collapsed
             // heading.
-            assert!(page.contains("Tested"), "{page}");
+            assert!(page.contains("TESTED"), "{page}");
             assert!(
                 page.contains("Settings whose effect was read in the title's code."),
                 "{page}"
@@ -754,7 +820,7 @@ mod tests {
             assert!(page.contains("Output size the title renders at."), "{page}");
             assert!(page.contains("Takes effect at the next start"), "{page}");
             assert!(
-                page.contains("Untested — effect on PC not verified by larp"),
+                page.contains("UNTESTED — EFFECT ON PC NOT VERIFIED BY LARP"),
                 "{page}"
             );
             assert!(!page.contains("Desired frame rate"), "collapsed: {page}");
@@ -776,7 +842,7 @@ mod tests {
             // No match: a line says so.
             state.filter = "zzz".to_string();
             let page = drawn(&mut state, &mut world.settings, &mut session, compact);
-            assert!(page.contains("No settings match."), "{page}");
+            assert!(page.contains("No settings match 'zzz'"), "{page}");
             // Clearing the filter puts the sections back: Tested open,
             // Untested closed again.
             state.filter.clear();

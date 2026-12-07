@@ -103,49 +103,46 @@ fn rows(settings: &Settings) -> [Row; 3] {
     ]
 }
 
+/// How many characters of a path fit in `width` points in the monospace face.
+fn chars_for(width: f32) -> usize {
+    ((width / 7.4).floor() as usize).max(14)
+}
+
 /// Draws the three path rows — "Game folder", "Game exe", "larp.exe" — each
-/// with a Browse… button (and an Auto button where something explicit is
-/// set). `compact` is for the narrow window: shorter paths, small buttons.
-/// Returns what was clicked, if anything.
+/// with the path (cut in the middle to fit, whole on hover) and a Browse…
+/// button (and an Auto button where something explicit is set), right
+/// aligned. `compact` is for the narrow window: the buttons are the same, the
+/// paths cut shorter. Returns what was clicked, if anything.
 pub fn path_rows(ui: &mut egui::Ui, settings: &Settings, compact: bool) -> Option<PathAction> {
-    let max = if compact { 26 } else { 52 };
     let mut action = None;
-    egui::Grid::new("larp-paths")
-        .num_columns(3)
-        .spacing([12.0, 7.0])
-        .show(ui, |ui| {
-            for row in rows(settings) {
-                ui.label(
-                    egui::RichText::new(row.label)
-                        .size(12.0)
-                        .color(style::muted(ui)),
-                );
-                ui.label(
-                    egui::RichText::new(truncate_middle(&row.text, max))
-                        .size(11.5)
-                        .color(row.tone.color(ui)),
-                )
-                .on_hover_text(&row.text);
-                ui.horizontal(|ui| {
-                    let button = |ui: &mut egui::Ui, text: &str| {
-                        if compact {
-                            ui.small_button(text).clicked()
-                        } else {
-                            ui.button(text).clicked()
-                        }
-                    };
-                    if button(ui, "Browse…") {
+    for row in rows(settings) {
+        style::row(ui, row.label, |ui| {
+            let width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, style::ROW_HEIGHT),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if style::small_button(ui, "Browse…").clicked() {
                         action = Some(row.browse);
                     }
                     if let Some(clear) = row.clear
-                        && button(ui, "Auto")
+                        && style::small_button(ui, "Auto").clicked()
                     {
                         action = Some(clear);
                     }
-                });
-                ui.end_row();
-            }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let room = ui.available_width();
+                        let max = chars_for(room).min(if compact { 26 } else { 80 });
+                        let color = match row.tone {
+                            Tone::Normal => style::TEXT,
+                            other => other.palette(),
+                        };
+                        style::path_text(ui, &truncate_middle(&row.text, max), &row.text, color);
+                    });
+                },
+            );
         });
+    }
     action
 }
 
@@ -159,7 +156,7 @@ fn offered<T: Copy + PartialEq>(choices: &[T], current: T, offer: impl Fn(T) -> 
         .collect()
 }
 
-/// One option as a row of selectable labels, or — `as_combo` — a ComboBox.
+/// One option as a segmented control, or — `as_combo` — a drop-down.
 /// Returns whether the choice changed.
 fn choice<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
@@ -173,6 +170,7 @@ fn choice<T: Copy + PartialEq>(
     if as_combo {
         egui::ComboBox::from_id_salt(id)
             .selected_text(label(*current))
+            .width(210.0)
             .show_ui(ui, |ui| {
                 for &candidate in shown {
                     if ui
@@ -186,18 +184,11 @@ fn choice<T: Copy + PartialEq>(
                 }
             });
     } else {
-        ui.horizontal(|ui| {
-            for &candidate in shown {
-                if ui
-                    .selectable_label(*current == candidate, label(candidate))
-                    .clicked()
-                    && *current != candidate
-                {
-                    *current = candidate;
-                    changed = true;
-                }
-            }
-        });
+        let options: Vec<(T, &str)> = shown
+            .iter()
+            .map(|&candidate| (candidate, label(candidate)))
+            .collect();
+        changed = style::segmented(ui, id, current, &options);
     }
     changed
 }
@@ -222,11 +213,10 @@ fn nvidia_note(ui: &mut egui::Ui, label: &str, nvidia: Option<bool>) {
     } else {
         "the card in use is not one"
     };
-    let color = style::warn(ui);
-    ui.label(
-        egui::RichText::new(format!("{label} needs an NVIDIA card; {why}."))
-            .size(10.5)
-            .color(color),
+    style::note(
+        ui,
+        format!("{label} needs an NVIDIA card; {why}."),
+        Tone::Warn,
     );
 }
 
@@ -374,25 +364,16 @@ pub fn options(
     part: Part,
 ) -> Edits {
     let mut changed = false;
-    let muted = style::muted(ui);
     let before = effective(options, file.ini);
     let mut view = before;
     let editable = file.editable();
     let nvidia_ok = nvidia_choices_apply(vendor, nvidia);
     // The orange notes wait until the scan is done.
     let note = nvidia.is_some() && !nvidia_ok;
-    egui::Grid::new(("larp-options", part == Part::Graphics))
-        .num_columns(2)
-        .spacing([12.0, 7.0])
-        .show(ui, |ui| {
-            let label = |text: &str| {
-                egui::RichText::new(text.to_string())
-                    .size(12.0)
-                    .color(muted)
-            };
-
-            if part == Part::Graphics {
-                ui.label(label("Display"));
+    {
+        let ui = &mut *ui;
+        if part == Part::Graphics {
+            style::row(ui, "Display", |ui| {
                 changed |= choice(
                     ui,
                     "larp-display",
@@ -401,9 +382,10 @@ pub fn options(
                     &LarpDisplay::ALL,
                     LarpDisplay::label,
                 );
-                ui.end_row();
+            });
+            style::divider(ui);
 
-                ui.label(label("FPS cap"));
+            style::row(ui, "FPS cap", |ui| {
                 ui.add_enabled_ui(editable, |ui| {
                     choice(
                         ui,
@@ -414,14 +396,15 @@ pub fn options(
                         LarpFpsCap::label,
                     )
                 });
-                ui.end_row();
+            });
+            style::divider(ui);
 
-                ui.label(label("Upscaler"));
+            style::row(ui, "Upscaler", |ui| {
                 ui.vertical(|ui| {
                     let shown = offered(&LarpUpscaler::ALL, view.upscaler, |choice| {
                         !choice.needs_nvidia() || nvidia_ok
                     });
-                    // Long labels: always a ComboBox.
+                    // Long labels: always a drop-down.
                     ui.add_enabled_ui(editable, |ui| {
                         choice(
                             ui,
@@ -436,10 +419,11 @@ pub fn options(
                         nvidia_note(ui, view.upscaler.label(), nvidia);
                     }
                 });
-                ui.end_row();
+            });
 
-                if view.upscaler != LarpUpscaler::Off {
-                    ui.label(label("Upscaler quality"));
+            if view.upscaler != LarpUpscaler::Off {
+                style::divider(ui);
+                style::row(ui, "Upscaler quality", |ui| {
                     ui.add_enabled_ui(editable, |ui| {
                         choice(
                             ui,
@@ -450,10 +434,11 @@ pub fn options(
                             LarpUpscalerQuality::label,
                         )
                     });
-                    ui.end_row();
-                }
+                });
+            }
+            style::divider(ui);
 
-                ui.label(label("Frame generation"));
+            style::row(ui, "Frame generation", |ui| {
                 ui.vertical(|ui| {
                     let shown = offered(&LarpFrameGen::ALL, view.frame_generation, |choice| {
                         !choice.needs_nvidia() || nvidia_ok
@@ -472,12 +457,13 @@ pub fn options(
                         nvidia_note(ui, view.frame_generation.label(), nvidia);
                     }
                 });
-                ui.end_row();
+            });
 
-                // Reflex is NVIDIA's: its row shows on an NVIDIA card, and on
-                // any other while a choice is saved (with the note).
-                if vendor == Some(GpuVendor::Nvidia) || view.reflex != LarpReflex::GameDefault {
-                    ui.label(label("Reflex"));
+            // Reflex is NVIDIA's: its row shows on an NVIDIA card, and on
+            // any other while a choice is saved (with the note).
+            if vendor == Some(GpuVendor::Nvidia) || view.reflex != LarpReflex::GameDefault {
+                style::divider(ui);
+                style::row(ui, "Reflex", |ui| {
                     ui.vertical(|ui| {
                         ui.add_enabled_ui(editable, |ui| {
                             choice(
@@ -493,13 +479,13 @@ pub fn options(
                             nvidia_note(ui, "Reflex", nvidia);
                         }
                     });
-                    ui.end_row();
-                }
+                });
             }
-            // The Memory group: larp's profile, the textures preset, then
-            // the quiet-logs switch.
-            if part == Part::Memory {
-                ui.label(label("Profile"));
+        }
+        // The Memory group: larp's profile, the textures preset, then
+        // the quiet-logs switch.
+        if part == Part::Memory {
+            style::row(ui, "Profile", |ui| {
                 changed |= choice(
                     ui,
                     "larp-profile",
@@ -508,9 +494,10 @@ pub fn options(
                     &LarpProfile::ALL,
                     LarpProfile::label,
                 );
-                ui.end_row();
+            });
+            style::divider(ui);
 
-                ui.label(label("Textures"));
+            style::row(ui, "Textures", |ui| {
                 ui.vertical(|ui| {
                     ui.add_enabled_ui(editable, |ui| {
                         choice(
@@ -524,16 +511,17 @@ pub fn options(
                     });
                     hint(ui, TEXTURES_HINT);
                 });
-                ui.end_row();
+            });
+            style::divider(ui);
 
-                ui.label("");
+            style::row(ui, "", |ui| {
                 ui.vertical(|ui| {
                     changed |= ui.checkbox(&mut options.quiet_logs, "Quiet logs").changed();
                     hint(ui, QUIET_LOGS_HINT);
                 });
-                ui.end_row();
-            }
-        });
+            });
+        }
+    }
     if part == Part::Graphics {
         hint(ui, OPTIONS_NOTE);
         if file.ini.is_none() {
@@ -593,20 +581,14 @@ pub fn graphics_options(
         }
     }
     if let Some(error) = &session.error {
-        let color = style::error(ui);
-        ui.label(
-            egui::RichText::new(format!("settings.ini: {error}"))
-                .size(10.5)
-                .color(color),
-        );
+        style::note(ui, format!("settings.ini: {error}"), Tone::Bad);
     }
     save
 }
 
 /// The muted small print under a Memory option; it wraps.
 fn hint(ui: &mut egui::Ui, text: &str) {
-    let color = style::muted(ui);
-    ui.add(egui::Label::new(egui::RichText::new(text).size(10.5).color(color)).wrap());
+    style::note(ui, text, Tone::Muted);
 }
 
 /// What the Textures row says.

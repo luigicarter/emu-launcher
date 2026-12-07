@@ -42,8 +42,9 @@ pub fn primary_label(
     }
 }
 
-/// What the installed package brings, as one line.
-pub fn included_text(included: &Included) -> String {
+/// What the installed package brings, as short names (the chips of the
+/// Setup tab).
+pub fn included_items(included: &Included) -> Vec<&'static str> {
     let mut parts = Vec::new();
     match (included.fsr_upscaling, included.fsr_frame_generation) {
         (true, true) => parts.push("FSR upscaling + frame generation"),
@@ -63,6 +64,12 @@ pub fn included_text(included: &Included) -> String {
     if included.shaders {
         parts.push("replacement shaders");
     }
+    parts
+}
+
+/// What the installed package brings, as one line.
+pub fn included_text(included: &Included) -> String {
+    let parts = included_items(included);
     if parts.is_empty() {
         "Included: nothing found beside larp.exe".to_string()
     } else {
@@ -519,8 +526,7 @@ impl InstallState {
 // Drawing.
 
 fn small(ui: &mut egui::Ui, text: impl Into<String>, tone: Tone) {
-    let color = tone.color(ui);
-    ui.add(egui::Label::new(egui::RichText::new(text.into()).size(11.0).color(color)).wrap());
+    style::note(ui, text, tone);
 }
 
 /// Opens a folder in Explorer.
@@ -567,13 +573,38 @@ fn found_list(ui: &mut egui::Ui, state: &mut InstallState, settings: &mut Settin
     for candidate in &found {
         ui.horizontal(|ui| {
             small(ui, candidate.text(), Tone::Normal);
-            if ui.small_button("Use this one").clicked() {
+            if style::small_button(ui, "Use this one").clicked() {
                 state.use_candidate(settings, candidate);
                 used = true;
             }
         });
     }
     used
+}
+
+/// The "Installed …" line: the tag and the build, or that nothing is.
+pub fn installed_line(installed: Option<&Installed>) -> String {
+    match installed {
+        Some(installed) => format!("Installed {} ({})", installed.tag, installed.build.label()),
+        None => "Not installed".to_string(),
+    }
+}
+
+/// The "Latest …" line: the newest release's tag and date.
+pub fn latest_line(latest: &ReleaseInfo) -> String {
+    format!("Latest {} · {}", latest.tag, latest.date())
+}
+
+/// A compact path in the monospace face, cut in the middle, the whole path on
+/// hover.
+fn path_value(ui: &mut egui::Ui, path: &Path, max: usize) {
+    let full = path.display().to_string();
+    style::path_text(
+        ui,
+        &settings::truncate_middle(&full, max),
+        &full,
+        style::TEXT,
+    );
 }
 
 /// Draws "larp for this PC". Returns whether settings.toml has to be saved.
@@ -586,8 +617,8 @@ pub fn install_section(
     let flavor = state.flavor(settings);
     let kind = location::classify(settings);
     let root = settings.larp_install_root();
-    style::group(ui, |ui| {
-        ui.label(egui::RichText::new("larp for this PC").strong());
+    style::card(ui, "larp for this PC", |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
         let busy = state.running() || state.pending_run;
         // The GPU and the build.
         let gpu = match (&state.gpu_name, state.scanned) {
@@ -595,9 +626,21 @@ pub fn install_section(
             (None, false) => "Detecting GPU…".to_string(),
             (None, true) => "No GPU found".to_string(),
         };
-        small(ui, format!("GPU: {gpu}"), Tone::Muted);
-        ui.horizontal(|ui| {
-            ui.label("larp build");
+        style::row(ui, "GPU", |ui| {
+            let width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, style::ROW_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(gpu.clone()).size(style::size::BODY))
+                            .truncate(),
+                    );
+                },
+            );
+        });
+        style::divider(ui);
+        style::row(ui, "larp build", |ui| {
             let current = match settings.larp_build {
                 LarpBuild::Auto => format!("Automatic ({})", flavor.label()),
                 other => other.label().to_string(),
@@ -605,6 +648,7 @@ pub fn install_section(
             ui.add_enabled_ui(!busy, |ui| {
                 egui::ComboBox::from_id_salt("larp-build")
                     .selected_text(current)
+                    .width(210.0)
                     .show_ui(ui, |ui| {
                         for choice in LarpBuild::ALL {
                             let label = match choice {
@@ -625,11 +669,11 @@ pub fn install_section(
                     });
             });
         });
+        style::divider(ui);
         match &kind {
             Kind::Source { clone, .. } => {
                 // A source build: updated by "Update & build" below, never by
                 // the download.
-                ui.add_space(2.0);
                 ui.label(format!(
                     "Your larp is a source build at {}",
                     clone.display()
@@ -641,7 +685,10 @@ pub fn install_section(
                 );
                 ui.add_space(4.0);
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Switch to the official download…"))
+                    .add_enabled_ui(!busy, |ui| {
+                        style::secondary_button(ui, "Switch to the official download…")
+                    })
+                    .inner
                     .clicked()
                 {
                     let start = pick_start(settings, Pick::InstallHere);
@@ -649,18 +696,19 @@ pub fn install_section(
                 }
             }
             Kind::Missing { old } => {
-                ui.add_space(2.0);
-                small(ui, location::moved_message(old), Tone::Warn);
+                style::banner(ui, Tone::Warn, &location::moved_message(old), None);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Find it…"))
+                        .add_enabled_ui(!busy, |ui| style::secondary_button(ui, "Find it…"))
+                        .inner
                         .clicked()
                     {
                         let start = pick_start(settings, Pick::HaveLarp);
                         state.start_pick(Pick::HaveLarp, start);
                     }
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Install again…"))
+                        .add_enabled_ui(!busy, |ui| style::secondary_button(ui, "Install again…"))
+                        .inner
                         .clicked()
                     {
                         let start = pick_start(settings, Pick::InstallHere);
@@ -670,17 +718,12 @@ pub fn install_section(
                 save |= found_list(ui, state, settings);
             }
             Kind::None => {
-                small(ui, "larp is not installed", Tone::Muted);
-                ui.add_space(2.0);
+                style::status_row(ui, Tone::Muted, "larp is not installed", None);
                 match (&state.latest, &state.check_error) {
                     (Some(latest), _) if latest.flavor == flavor => {
                         ui.horizontal(|ui| {
-                            small(
-                                ui,
-                                format!("Latest: {} · {}", latest.tag, latest.date()),
-                                Tone::Normal,
-                            );
-                            if ui.link("release page").clicked() {
+                            small(ui, latest_line(latest), Tone::Normal);
+                            if ui.link("release notes").clicked() {
                                 open_url(&latest.html_url);
                             }
                         });
@@ -688,15 +731,22 @@ pub fn install_section(
                     (_, Some(error)) => small(ui, error.clone(), Tone::Muted),
                     _ => {}
                 }
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let label = install_button_label(state.latest.as_ref(), flavor);
-                    let button = egui::Button::new(egui::RichText::new(label).strong());
-                    if ui.add_enabled(!busy, button).clicked() {
+                    if ui
+                        .add_enabled_ui(!busy, |ui| style::primary_button(ui, &label))
+                        .inner
+                        .clicked()
+                    {
                         let start = pick_start(settings, Pick::InstallHere);
                         state.start_pick(Pick::InstallHere, start);
                     }
                     if ui
-                        .add_enabled(!busy, egui::Button::new("I already have larp…"))
+                        .add_enabled_ui(!busy, |ui| {
+                            style::secondary_button(ui, "I already have larp…")
+                        })
+                        .inner
                         .clicked()
                     {
                         let start = pick_start(settings, Pick::HaveLarp);
@@ -707,78 +757,85 @@ pub fn install_section(
             }
             Kind::Package { .. } | Kind::Custom { .. } => {
                 // The install folder: where the package is, wherever that is.
-                ui.horizontal(|ui| {
-                    ui.label("Install folder");
-                    let color = style::muted(ui);
-                    ui.label(
-                        egui::RichText::new(settings::truncate_middle(
-                            &root.display().to_string(),
-                            50,
-                        ))
-                        .small()
-                        .color(color),
-                    )
-                    .on_hover_text(root.display().to_string());
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Open folder").clicked() {
-                        open_folder(&root);
-                    }
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Use a different larp…"))
-                        .clicked()
-                    {
-                        let start = pick_start(settings, Pick::HaveLarp);
-                        state.start_pick(Pick::HaveLarp, start);
-                    }
+                style::row(ui, "Install folder", |ui| {
+                    let width = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, style::ROW_HEIGHT),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui
+                                .add_enabled_ui(!busy, |ui| {
+                                    style::small_button(ui, "Use a different larp…")
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                let start = pick_start(settings, Pick::HaveLarp);
+                                state.start_pick(Pick::HaveLarp, start);
+                            }
+                            if style::small_button(ui, "Open").clicked() {
+                                open_folder(&root);
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let max = ((ui.available_width() / 7.4) as usize).clamp(14, 70);
+                                    path_value(ui, &root, max);
+                                },
+                            );
+                        },
+                    );
                 });
             }
         }
         if matches!(kind, Kind::Package { .. } | Kind::Custom { .. }) {
+            style::divider(ui);
             // Installed and latest.
-            match &state.installed {
-                Some(installed) => {
-                    small(
-                        ui,
-                        format!(
-                            "Installed: {} ({} build)",
-                            installed.tag,
-                            installed.build.label()
-                        ),
-                        Tone::Normal,
-                    );
-                }
-                None => small(ui, "Installed: not installed", Tone::Muted),
-            }
-            match (&state.latest, &state.check_error) {
-                (Some(latest), _) if latest.flavor == flavor => {
-                    ui.horizontal(|ui| {
-                        small(
-                            ui,
-                            format!("Latest: {} · {}", latest.tag, latest.date()),
-                            Tone::Normal,
-                        );
-                        if ui.link("release page").clicked() {
-                            open_url(&latest.html_url);
+            style::row(ui, "Version", |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add_space(5.0);
+                    let installed = installed_line(state.installed.as_ref());
+                    match &state.installed {
+                        Some(_) => ui.label(egui::RichText::new(installed)),
+                        None => ui.label(style::small_text(installed, Tone::Muted)),
+                    };
+                    match (&state.latest, &state.check_error) {
+                        (Some(latest), _) if latest.flavor == flavor => {
+                            ui.horizontal(|ui| {
+                                small(ui, latest_line(latest), Tone::Muted);
+                                if ui.link("release notes").clicked() {
+                                    open_url(&latest.html_url);
+                                }
+                            });
+                        }
+                        (_, Some(error)) => small(ui, error.clone(), Tone::Muted),
+                        _ => small(ui, "Latest not checked yet", Tone::Muted),
+                    }
+                });
+            });
+            if let Some(included) = &state.included {
+                style::divider(ui);
+                style::row(ui, "Included", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let items = included_items(included);
+                        if items.is_empty() {
+                            small(ui, "nothing found beside larp.exe", Tone::Muted);
+                        }
+                        for item in items {
+                            style::chip(ui, item, Tone::Muted);
                         }
                     });
-                }
-                (_, Some(error)) => small(ui, error.clone(), Tone::Muted),
-                _ => small(ui, "Latest: not checked yet", Tone::Muted),
-            }
-            if let Some(included) = &state.included {
-                small(ui, included_text(included), Tone::Muted);
+                });
             }
             if let Some(other) = other_larp_exe(settings, state.installed_exe.as_deref()) {
-                small(
-                    ui,
-                    format!(
-                        "The launcher is set to use another larp.exe ({}), not the installed one.",
-                        other.display()
-                    ),
-                    Tone::Warn,
+                ui.add_space(2.0);
+                let text = format!(
+                    "The launcher is set to use another larp.exe ({}), not the installed one.",
+                    other.display()
                 );
-                if ui.button("Use the installed larp").clicked() {
+                if style::banner(ui, Tone::Warn, &text, Some("Use the installed larp")) {
                     settings.larp_exe = None;
                     save = true;
                 }
@@ -786,12 +843,15 @@ pub fn install_section(
         }
         // The one button, or the progress.
         let has_primary = matches!(kind, Kind::Package { .. } | Kind::Custom { .. });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         if let Some(run) = &state.run {
             let (done, total) = run.progress.counts();
             let stage = run.progress.stage();
             let mut bar = egui::ProgressBar::new(stage_fraction(stage, done, total).unwrap_or(0.0))
-                .text(stage_text(stage, done, total));
+                .text(stage_text(stage, done, total))
+                .fill(style::ACCENT)
+                .corner_radius(egui::CornerRadius::same(style::WIDGET_RADIUS))
+                .desired_height(22.0);
             if stage_fraction(stage, done, total).is_none() {
                 bar = bar.animate(true);
             }
@@ -801,7 +861,8 @@ pub fn install_section(
                 Stage::Checking | Stage::Downloading | Stage::Unpacking
             );
             if ui
-                .add_enabled(can_cancel, egui::Button::new("Cancel"))
+                .add_enabled_ui(can_cancel, |ui| style::secondary_button(ui, "Cancel"))
+                .inner
                 .clicked()
             {
                 state.cancel();
@@ -810,18 +871,39 @@ pub fn install_section(
             let action = state.action(settings);
             let (label, enabled) = primary_label(action, state.latest.as_ref(), flavor);
             let enabled = enabled && !state.checking();
-            let button = egui::Button::new(egui::RichText::new(label).strong().size(15.0))
-                .min_size(egui::vec2(ui.available_width(), 30.0));
-            if ui.add_enabled(enabled, button).clicked() {
-                if action.is_none() {
-                    state.start_check(settings, true);
-                } else {
-                    state.start_run(settings);
-                }
-            }
             ui.horizontal(|ui| {
+                let clicked = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        style::button(
+                            ui,
+                            style::ButtonKind::Primary,
+                            &label,
+                            egui::vec2(180.0, 38.0),
+                            false,
+                            (action.is_some()).then_some(style::glyph::DOWNLOAD),
+                        )
+                    })
+                    .inner
+                    .clicked();
+                if clicked {
+                    if action.is_none() {
+                        state.start_check(settings, true);
+                    } else {
+                        state.start_run(settings);
+                    }
+                }
                 if ui
-                    .add_enabled(!state.checking(), egui::Button::new("Check now"))
+                    .add_enabled_ui(!state.checking(), |ui| {
+                        style::button(
+                            ui,
+                            style::ButtonKind::Secondary,
+                            "Check now",
+                            egui::vec2(0.0, 38.0),
+                            false,
+                            Some(style::glyph::REFRESH),
+                        )
+                    })
+                    .inner
                     .clicked()
                 {
                     state.start_check(settings, true);
@@ -841,9 +923,15 @@ pub fn install_section(
             small(ui, text.clone(), *tone);
         }
         match &state.result {
-            Some(Ok(line)) => small(ui, line.clone(), Tone::Good),
-            Some(Err(error)) if error == UNREACHABLE => small(ui, error.clone(), Tone::Muted),
-            Some(Err(error)) => small(ui, format!("Failed: {error}"), Tone::Bad),
+            Some(Ok(line)) => {
+                style::banner(ui, Tone::Good, line, None);
+            }
+            Some(Err(error)) if error == UNREACHABLE => {
+                style::banner(ui, Tone::Muted, error, None);
+            }
+            Some(Err(error)) => {
+                style::banner(ui, Tone::Bad, &format!("Failed: {error}"), None);
+            }
             None => {}
         }
     });
@@ -1239,8 +1327,9 @@ mod tests {
         state.tick(&mut settings, 0);
         // Nothing installed: it asks where, with the two buttons.
         let text = drawn(&mut state, &mut settings);
-        assert!(text.lines().any(|l| l == "larp for this PC"), "{text}");
-        assert!(text.contains("GPU: AMD Radeon RX 9070 XT"), "{text}");
+        assert!(text.lines().any(|l| l == "LARP FOR THIS PC"), "{text}");
+        assert!(text.lines().any(|l| l == "GPU"), "{text}");
+        assert!(text.contains("AMD Radeon RX 9070 XT"), "{text}");
         assert!(text.contains("Automatic (AMD)"), "{text}");
         assert!(text.contains("larp is not installed"), "{text}");
         assert!(text.lines().any(|l| l == "Install larp…"), "{text}");
@@ -1265,19 +1354,19 @@ mod tests {
         )
         .expect("build");
         let text = drawn(&mut state, &mut settings);
-        assert!(text.contains("Installed: not installed"), "{text}");
-        assert!(text.contains("Latest: not checked yet"), "{text}");
+        assert!(text.contains("Not installed"), "{text}");
+        assert!(text.contains("Latest not checked yet"), "{text}");
         assert!(text.lines().any(|l| l == "Find the latest larp"), "{text}");
         assert!(
-            text.contains("Use a different larp…") && text.contains("Open folder"),
+            text.contains("Use a different larp…") && text.lines().any(|l| l == "Open"),
             "{text}"
         );
         assert!(!text.contains("Browse folder…"), "{text}");
         // After a check: the install button with the size.
         state.latest = Some(info("v1.1.2-amd", Flavor::Amd, 121_000_000));
         let text = drawn(&mut state, &mut settings);
-        assert!(text.contains("Latest: v1.1.2-amd · 2026-12-05"), "{text}");
-        assert!(text.contains("release page"), "{text}");
+        assert!(text.contains("Latest v1.1.2-amd · 2026-12-05"), "{text}");
+        assert!(text.contains("release notes"), "{text}");
         assert!(
             text.lines()
                 .any(|l| l == "Install larp v1.1.2-amd (121 MB)"),
@@ -1300,13 +1389,17 @@ mod tests {
             shaders: true,
         });
         let text = drawn(&mut state, &mut settings);
-        assert!(text.contains("Installed: v1.1.2-amd (AMD build)"), "{text}");
-        assert!(
-            text.contains(
-                "Included: FSR upscaling + frame generation, DLSS upscaling + frame generation"
-            ),
-            "{text}"
-        );
+        assert!(text.contains("Installed v1.1.2-amd (AMD)"), "{text}");
+        // What is included is a row of chips.
+        assert!(text.lines().any(|l| l == "Included"), "{text}");
+        for chip in [
+            "FSR upscaling + frame generation",
+            "DLSS upscaling + frame generation",
+            "D3D12 runtime",
+            "replacement shaders",
+        ] {
+            assert!(text.lines().any(|l| l == chip), "{chip}: {text}");
+        }
         assert!(text.lines().any(|l| l == "Up to date"), "{text}");
         // Another larp.exe is in use: the note and its button.
         state.installed_exe = Some(dir.path().join("larp").join("bin").join("larp.exe"));
@@ -1872,10 +1965,10 @@ mod tests {
             assert!(!text.contains("GitHub"), "{error:?}: {text}");
             assert!(!text.contains("Failed"), "{error:?}: {text}");
             assert!(
-                text.contains("Installed: v1.0.0-amd (AMD build)"),
+                text.contains("Installed v1.0.0-amd (AMD)"),
                 "the last known state stays: {text}"
             );
-            assert!(text.contains("Latest: not checked yet"), "{text}");
+            assert!(text.contains("Latest not checked yet"), "{text}");
         }
     }
 

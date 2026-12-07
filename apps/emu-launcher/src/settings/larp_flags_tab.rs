@@ -4,7 +4,7 @@
 //! first, then the documentation's sections, then the user's own. Choices are
 //! saved at once in settings.toml and apply at the next launch.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use eframe::egui;
 
 use super::larp_ini::LarpIni;
 use super::{Settings, truncate_middle};
+use crate::fuzzy::{self, Fields, Hit};
 use crate::larp_flags::{self as flags, Catalog, Control, Flag, FlagState, Managed};
 use crate::style::{self, Tone};
 
@@ -40,21 +41,40 @@ pub struct FlagsState {
     fetch_tried: HashSet<PathBuf>,
     /// The last download's failure, shown under the source line.
     pub fetch_error: Option<String>,
-    /// Whether each group was open when it last settled (outside a filter).
-    open: HashMap<String, bool>,
-    was_filtering: bool,
 }
 
 // ---------------------------------------------------------------------------
 // Pure helpers.
 
-/// Whether a switch shows under a filter: every word of the filter (any case)
-/// is in its name or description.
+/// Whether a switch shows under a search: every word of the query matches
+/// (fuzzily, see [`crate::fuzzy`]) its name or its description. An empty
+/// query shows everything.
 pub fn flag_matches(name: &str, description: &str, filter: &str) -> bool {
-    let haystack = format!("{name} {description}").to_lowercase();
-    filter
-        .split_whitespace()
-        .all(|word| haystack.contains(&word.to_lowercase()))
+    fuzzy::match_fields(filter, &flag_fields(name, description)).is_some()
+}
+
+/// What a query is matched against for a switch: its name (as the label, key
+/// and variable alike) and its description.
+pub fn flag_fields<'a>(name: &'a str, description: &'a str) -> Fields<'a> {
+    Fields {
+        label: name,
+        key: name,
+        env: name,
+        description,
+    }
+}
+
+/// "12 results".
+pub fn results_text(count: usize) -> String {
+    match count {
+        1 => "1 result".to_string(),
+        n => format!("{n} results"),
+    }
+}
+
+/// What the page says when a search finds nothing.
+pub fn no_match_text(query: &str) -> String {
+    format!("No flags match '{}'", query.trim())
 }
 
 /// The text a row's choice box shows for the user's state.
@@ -106,18 +126,6 @@ pub fn description_of(flag: Option<&Flag>, managed: Option<&Managed>) -> String 
         (Some(flag), None) => flag.description_text(),
         (None, Some(managed)) => managed.summary.to_string(),
         (None, None) => "Not in larp's list; passed as you typed it.".to_string(),
-    }
-}
-
-/// The group a row filter leaves open: a group opens when the filter matches
-/// inside it, and goes back to how it was when the filter ends.
-fn forced_open(filtering: bool, was_filtering: bool, remembered: bool) -> Option<bool> {
-    if filtering {
-        Some(true)
-    } else if was_filtering {
-        Some(remembered)
-    } else {
-        None
     }
 }
 
@@ -185,13 +193,49 @@ pub const RESET_TEXT: &str = "Clear every flag you set (values and \"off\" choic
 pub const INTRO: &str = "larp's LARP_* switches, passed to larp when you launch. For fixes and testing; changes apply at the next launch.";
 
 fn small(ui: &mut egui::Ui, text: impl Into<String>, tone: Tone) {
-    let color = tone.color(ui);
-    ui.add(egui::Label::new(egui::RichText::new(text.into()).size(10.5).color(color)).wrap());
+    style::note(ui, text, tone);
 }
 
-/// One switch: its name, the control, a reset when changed, the automatic
-/// value or larp's default and the description.
+/// A flag's name in the monospace face: the matched letters of a search in the
+/// accent colour.
+fn name_label(ui: &mut egui::Ui, name: &str, color: egui::Color32, hit: Option<&Hit>) {
+    let font = egui::FontId::new(style::size::MONO + 0.5, egui::FontFamily::Monospace);
+    match hit {
+        Some(hit) if !hit.label.is_empty() => {
+            ui.add(
+                egui::Label::new(fuzzy::highlighted(
+                    name,
+                    &hit.label,
+                    font,
+                    color,
+                    style::ACCENT,
+                ))
+                .selectable(false),
+            );
+        }
+        _ => {
+            ui.add(
+                egui::Label::new(egui::RichText::new(name).font(font).color(color))
+                    .selectable(false),
+            );
+        }
+    }
+}
+
+/// The dot slot at the left of a row: filled in the accent colour when the
+/// row is changed.
+fn changed_dot(ui: &mut egui::Ui, changed: bool) {
+    let (slot, _) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
+    if changed {
+        ui.painter()
+            .circle_filled(slot.center(), 3.5, style::ACCENT);
+    }
+}
+
+/// One switch: a dot when changed, its name, the control, a reset when
+/// changed, the automatic value or larp's default and the description.
 /// Returns whether the user's choice changed.
+#[allow(clippy::too_many_arguments)]
 fn flag_row(
     ui: &mut egui::Ui,
     name: &str,
@@ -199,107 +243,122 @@ fn flag_row(
     managed: Option<&Managed>,
     settings: &mut Settings,
     automatic: &[(String, String)],
+    hit: Option<&Hit>,
+    tag: Option<&str>,
 ) -> bool {
     let state = flags::state_of(settings, name);
     let changed = state != FlagState::Default;
-    let color = if changed {
-        style::accent(ui)
-    } else {
-        style::text(ui)
-    };
     let mut next: Option<FlagState> = None;
     let control = control_of(flag, managed);
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(name)
-                .monospace()
-                .size(12.0)
-                .color(color),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if changed && ui.small_button("Reset").clicked() {
-                next = Some(FlagState::Default);
-            }
-            match &control {
-                Control::Choices(choices) => {
-                    let default = default_label(flag, managed.is_some());
-                    egui::ComboBox::from_id_salt(("larp-flag", name))
-                        .selected_text(
-                            egui::RichText::new(state_label(&state, &default)).color(color),
-                        )
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(state == FlagState::Default, &default)
-                                .clicked()
-                            {
-                                next = Some(FlagState::Default);
+    style::hover_row(ui, |ui| {
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        changed_dot(ui, changed);
+                        name_label(ui, name, style::TEXT, hit);
+                        if let Some(tag) = tag {
+                            style::chip(ui, tag, Tone::Muted);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if managed.is_some() {
+                                let inherited =
+                                    std::env::var_os(name).is_some_and(|value| !value.is_empty());
+                                small(
+                                    ui,
+                                    flags::automatic_text(name, automatic, inherited),
+                                    Tone::Muted,
+                                );
                             }
-                            for choice in choices {
-                                let on = state == FlagState::Value(choice.clone());
-                                if ui.selectable_label(on, choice).clicked() {
-                                    next = Some(FlagState::Value(choice.clone()));
-                                }
+                            if let Some(flag) = flag {
+                                small(
+                                    ui,
+                                    format!("larp default: {}", flag.default_text()),
+                                    Tone::Muted,
+                                );
                             }
-                            // A value typed into settings.toml by hand.
-                            if let FlagState::Value(value) = &state
-                                && !choices.contains(value)
-                            {
-                                let _ = ui.selectable_label(true, value);
-                            }
-                            if managed.is_some()
-                                && ui
-                                    .selectable_label(state == FlagState::Off, "Off (not passed)")
-                                    .clicked()
-                            {
-                                next = Some(FlagState::Off);
-                            }
+                            small(ui, description_of(flag, managed), Tone::Muted);
                         });
-                }
-                Control::Text { hint } => {
-                    if managed.is_some() {
-                        let mut off = state == FlagState::Off;
-                        if ui.checkbox(&mut off, "Off").changed() {
-                            next = Some(if off {
-                                FlagState::Off
-                            } else {
-                                FlagState::Default
+                    });
+                });
+            },
+            |ui| {
+                match &control {
+                    Control::Choices(choices) => {
+                        let default = default_label(flag, managed.is_some());
+                        egui::ComboBox::from_id_salt(("larp-flag", name))
+                            .selected_text(state_label(&state, &default))
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(state == FlagState::Default, &default)
+                                    .clicked()
+                                {
+                                    next = Some(FlagState::Default);
+                                }
+                                for choice in choices {
+                                    let on = state == FlagState::Value(choice.clone());
+                                    if ui.selectable_label(on, choice).clicked() {
+                                        next = Some(FlagState::Value(choice.clone()));
+                                    }
+                                }
+                                // A value typed into settings.toml by hand.
+                                if let FlagState::Value(value) = &state
+                                    && !choices.contains(value)
+                                {
+                                    let _ = ui.selectable_label(true, value);
+                                }
+                                if managed.is_some()
+                                    && ui
+                                        .selectable_label(
+                                            state == FlagState::Off,
+                                            "Off (not passed)",
+                                        )
+                                        .clicked()
+                                {
+                                    next = Some(FlagState::Off);
+                                }
                             });
+                    }
+                    Control::Text { hint } => {
+                        let mut text = match &state {
+                            FlagState::Value(value) => value.clone(),
+                            _ => String::new(),
+                        };
+                        let edit = ui.add_enabled(
+                            state != FlagState::Off,
+                            egui::TextEdit::singleline(&mut text)
+                                .hint_text(truncate_middle(hint, 28))
+                                .margin(egui::Margin::symmetric(10, 7))
+                                .desired_width(160.0),
+                        );
+                        if edit.changed() {
+                            next = Some(FlagState::Value(text));
+                        }
+                        if managed.is_some() {
+                            let mut off = state == FlagState::Off;
+                            if ui.checkbox(&mut off, "Off").changed() {
+                                next = Some(if off {
+                                    FlagState::Off
+                                } else {
+                                    FlagState::Default
+                                });
+                            }
                         }
                     }
-                    let mut text = match &state {
-                        FlagState::Value(value) => value.clone(),
-                        _ => String::new(),
-                    };
-                    let edit = ui.add_enabled(
-                        state != FlagState::Off,
-                        egui::TextEdit::singleline(&mut text)
-                            .hint_text(truncate_middle(hint, 28))
-                            .desired_width(190.0),
-                    );
-                    if edit.changed() {
-                        next = Some(FlagState::Value(text));
-                    }
                 }
-            }
-        });
+                if changed && style::small_button(ui, "Reset").clicked() {
+                    next = Some(FlagState::Default);
+                }
+            },
+        );
     });
-    if managed.is_some() {
-        let inherited = std::env::var_os(name).is_some_and(|value| !value.is_empty());
-        small(
-            ui,
-            flags::automatic_text(name, automatic, inherited),
-            Tone::Muted,
-        );
-    }
-    if let Some(flag) = flag {
-        small(
-            ui,
-            format!("larp default: {}", flag.default_text()),
-            Tone::Muted,
-        );
-    }
-    small(ui, description_of(flag, managed), Tone::Muted);
-    ui.add_space(4.0);
     match next {
         Some(next) => flags::set_state(settings, name, next),
         None => false,
@@ -316,56 +375,87 @@ fn pointer_row(
     owner: &flags::Owner,
     automatic: Option<String>,
     description: String,
+    hit: Option<&Hit>,
+    tag: Option<&str>,
 ) -> Option<String> {
     let mut open = None;
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(name)
-                .monospace()
-                .size(12.0)
-                .color(style::muted(ui)),
+    style::hover_row(ui, |ui| {
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        changed_dot(ui, false);
+                        name_label(ui, name, style::MUTED, hit);
+                        if let Some(tag) = tag {
+                            style::chip(ui, tag, Tone::Muted);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(14.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if let Some(automatic) = automatic {
+                                small(ui, automatic, Tone::Muted);
+                            }
+                            small(ui, description, Tone::Muted);
+                        });
+                    });
+                });
+            },
+            |ui| {
+                if let flags::Owner::GameSetting { label, .. } = owner
+                    && style::small_button(ui, "Open").clicked()
+                {
+                    open = Some(label.clone());
+                }
+                ui.label(
+                    egui::RichText::new(owner.pointer())
+                        .size(style::size::FIELD)
+                        .color(style::MUTED),
+                );
+            },
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let flags::Owner::GameSetting { label, .. } = owner
-                && ui.small_button("Open").clicked()
-            {
-                open = Some(label.clone());
-            }
-            let color = style::muted(ui);
-            ui.label(egui::RichText::new(owner.pointer()).size(11.5).color(color));
-        });
     });
-    if let Some(automatic) = automatic {
-        small(ui, automatic, Tone::Muted);
-    }
-    small(ui, description, Tone::Muted);
-    ui.add_space(4.0);
     open
 }
 
-/// One group: a collapsing header whose openness the filter may force.
+/// The rows of a group, with thin dividers between them.
+fn rows_in<T>(
+    ui: &mut egui::Ui,
+    rows: impl IntoIterator<Item = T>,
+    mut draw: impl FnMut(&mut egui::Ui, T),
+) {
+    for (position, row) in rows.into_iter().enumerate() {
+        if position > 0 {
+            style::divider(ui);
+        }
+        draw(ui, row);
+    }
+}
+
+/// One group: a collapsible card with the rows' count on its header.
 fn group(
     ui: &mut egui::Ui,
     state: &mut FlagsState,
     title: &str,
+    meta: &str,
     default_open: bool,
-    filtering: bool,
     add: impl FnOnce(&mut egui::Ui, &mut FlagsState),
 ) {
-    let remembered = state.open.get(title).copied().unwrap_or(default_open);
-    let forced = forced_open(filtering, state.was_filtering, remembered);
-    let response = egui::CollapsingHeader::new(egui::RichText::new(title).strong().size(13.0))
-        .id_salt(("larp-flags-group", title))
-        .default_open(default_open)
-        .open(forced)
-        .show(ui, |ui| add(ui, state));
-    if forced.is_none() {
-        if response.openness >= 1.0 {
-            state.open.insert(title.to_string(), true);
-        } else if response.openness <= 0.0 {
-            state.open.insert(title.to_string(), false);
-        }
-    }
+    style::collapsing_card(
+        ui,
+        ("larp-flags-group", title),
+        title,
+        Some((meta, style::MUTED)),
+        default_open,
+        None,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            add(ui, state)
+        },
+    );
 }
 
 /// What a pass of the page asks of its caller.
@@ -378,9 +468,102 @@ pub struct FlagsOutput {
     pub open_game_setting: Option<String>,
 }
 
+/// Where a row of a search came from.
+enum Source<'a> {
+    /// A switch the launcher sets on its own.
+    Managed(&'static Managed),
+    /// One of larp's documented switches.
+    Doc(&'a Flag),
+    /// A switch the user added.
+    Custom,
+}
+
+/// One candidate of a search.
+struct Entry<'a> {
+    name: String,
+    description: String,
+    group: String,
+    source: Source<'a>,
+}
+
+/// A switch the user added: its name, its value box and Remove. A name that
+/// is really another setting is shown with why it is not applied. Returns
+/// whether settings.toml changed.
+fn custom_row(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    name: &str,
+    ini: Option<&LarpIni>,
+    hit: Option<&Hit>,
+    tag: Option<&str>,
+) -> bool {
+    let mut save = false;
+    // Stored for a name that is really another setting: not applied; shown
+    // with why, and a way to remove it.
+    let stale = flags::owner_of(name, ini);
+    style::hover_row(ui, |ui| {
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        changed_dot(ui, stale.is_none());
+                        let color = if stale.is_some() {
+                            style::WARN
+                        } else {
+                            style::TEXT
+                        };
+                        name_label(ui, name, color, hit);
+                        if let Some(tag) = tag {
+                            style::chip(ui, tag, Tone::Muted);
+                        }
+                    });
+                    if let Some(owner) = &stale {
+                        ui.horizontal(|ui| {
+                            ui.add_space(14.0);
+                            small(
+                                ui,
+                                format!("Not applied: {}", owner.refusal(name)),
+                                Tone::Warn,
+                            );
+                        });
+                    }
+                });
+            },
+            |ui| {
+                if style::small_button(ui, "Remove").clicked() {
+                    flags::set_state(settings, name, FlagState::Default);
+                    save = true;
+                }
+                if stale.is_none() {
+                    let mut text = match flags::state_of(settings, name) {
+                        FlagState::Value(value) => value,
+                        _ => String::new(),
+                    };
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut text)
+                                .margin(egui::Margin::symmetric(10, 7))
+                                .desired_width(160.0),
+                        )
+                        .changed()
+                    {
+                        // Emptied: kept as a blank value until removed.
+                        settings.larp_flags.insert(name.to_string(), text);
+                        save = true;
+                    }
+                }
+            },
+        );
+    });
+    save
+}
+
 /// Draws the Flags page. `ini` is larp's settings.ini as last read: the
 /// options it names an environment variable for are not flags (they are
-/// shown as pointers to Game settings).
+/// shown as pointers to Game settings). While the search has words the
+/// groups give way to one ranked list of the matching switches.
 pub fn flags_tab(
     ui: &mut egui::Ui,
     state: &mut FlagsState,
@@ -404,171 +587,262 @@ pub fn flags_tab(
         small(ui, "Getting larp's list for your release…", Tone::Muted);
     }
     if let Some(error) = &state.fetch_error {
-        small(
+        style::banner(
             ui,
-            format!("Could not get larp's list for your release ({error}); using the list above."),
             Tone::Warn,
+            &format!("Could not get larp's list for your release ({error}); using the list above."),
+            None,
         );
     }
-    ui.add_space(4.0);
+    ui.add_space(2.0);
     let count = flags::changed_count(settings, ini);
     let stored = !flags::set_names(settings).is_empty();
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("{count} changed from default")).size(11.5));
+        ui.set_min_height(36.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add_enabled(stored, egui::Button::new("Reset flags to defaults"))
+                .add_enabled_ui(stored, |ui| {
+                    style::danger_button(ui, "Reset flags to defaults")
+                })
+                .inner
                 .clicked()
             {
                 state.confirm_reset = true;
             }
+            ui.label(
+                egui::RichText::new(format!("{count} changed from default"))
+                    .size(style::size::FIELD)
+                    .color(if count > 0 {
+                        style::ACCENT
+                    } else {
+                        style::MUTED
+                    }),
+            );
+            style::search_field(ui, &mut state.filter, "Search flags…");
         });
     });
-    ui.add(
-        egui::TextEdit::singleline(&mut state.filter)
-            .hint_text("Filter flags…")
-            .desired_width(f32::INFINITY),
-    );
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
-    let filter = state.filter.clone();
-    let filtering = !filter.trim().is_empty();
-    let mut shown = false;
+    let query = state.filter.trim().to_string();
+    let custom_all = flags::custom_names(settings, &catalog, ini);
 
-    // Set by the launcher.
-    let managed_rows: Vec<&'static Managed> = flags::MANAGED
-        .iter()
-        .filter(|entry| {
+    if !query.is_empty() {
+        // One flat list, best match first, each row tagged with its group.
+        let mut entries: Vec<Entry<'_>> = Vec::new();
+        for entry in flags::MANAGED.iter() {
             let doc = catalog.flag(entry.name);
-            flag_matches(entry.name, &description_of(doc, Some(entry)), &filter)
-        })
-        .collect();
-    if !filtering || !managed_rows.is_empty() {
-        shown = true;
-        group(
-            ui,
-            state,
-            "Set by the launcher",
-            true,
-            filtering,
-            |ui, _| {
-                for entry in &managed_rows {
-                    let doc = catalog.flag(entry.name);
-                    if let Some(owner) = flags::owner_of(entry.name, ini) {
-                        let inherited =
-                            std::env::var_os(entry.name).is_some_and(|value| !value.is_empty());
+            entries.push(Entry {
+                name: entry.name.to_string(),
+                description: description_of(doc, Some(entry)),
+                group: "Set by the launcher".to_string(),
+                source: Source::Managed(entry),
+            });
+        }
+        for section in &catalog.sections {
+            for flag in section
+                .flags
+                .iter()
+                .filter(|flag| flags::managed(&flag.name).is_none())
+            {
+                entries.push(Entry {
+                    name: flag.name.clone(),
+                    description: flag.description_text(),
+                    group: section.title.clone(),
+                    source: Source::Doc(flag),
+                });
+            }
+        }
+        for name in &custom_all {
+            entries.push(Entry {
+                name: name.clone(),
+                description: String::new(),
+                group: "Your own flags".to_string(),
+                source: Source::Custom,
+            });
+        }
+        let ranked = fuzzy::rank(&entries, &query, |entry| {
+            flag_fields(&entry.name, &entry.description)
+        });
+        if ranked.is_empty() {
+            small(ui, no_match_text(&query), Tone::Muted);
+        } else {
+            small(ui, results_text(ranked.len()), Tone::Muted);
+            style::card_untitled(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                rows_in(ui, &ranked, |ui, (index, hit)| {
+                    let entry = &entries[*index];
+                    let tag = Some(entry.group.as_str());
+                    let hit = Some(hit);
+                    match &entry.source {
+                        Source::Managed(managed) => {
+                            let doc = catalog.flag(managed.name);
+                            if let Some(owner) = flags::owner_of(managed.name, ini) {
+                                let inherited = std::env::var_os(managed.name)
+                                    .is_some_and(|value| !value.is_empty());
+                                open_game_setting = pointer_row(
+                                    ui,
+                                    managed.name,
+                                    &owner,
+                                    Some(flags::automatic_text(
+                                        managed.name,
+                                        &automatic,
+                                        inherited,
+                                    )),
+                                    description_of(doc, Some(managed)),
+                                    hit,
+                                    tag,
+                                )
+                                .or(open_game_setting.take());
+                            } else {
+                                save |= flag_row(
+                                    ui,
+                                    managed.name,
+                                    doc,
+                                    Some(managed),
+                                    settings,
+                                    &automatic,
+                                    hit,
+                                    tag,
+                                );
+                            }
+                        }
+                        Source::Doc(flag) => {
+                            if let Some(owner) = flags::owner_of(&flag.name, ini) {
+                                open_game_setting = pointer_row(
+                                    ui,
+                                    &flag.name,
+                                    &owner,
+                                    None,
+                                    flag.description_text(),
+                                    hit,
+                                    tag,
+                                )
+                                .or(open_game_setting.take());
+                            } else {
+                                save |= flag_row(
+                                    ui,
+                                    &flag.name,
+                                    Some(flag),
+                                    None,
+                                    settings,
+                                    &automatic,
+                                    hit,
+                                    tag,
+                                );
+                            }
+                        }
+                        Source::Custom => {
+                            save |= custom_row(ui, settings, &entry.name, ini, hit, tag);
+                        }
+                    }
+                });
+            });
+        }
+    } else {
+        // Set by the launcher.
+        let managed_rows: Vec<&'static Managed> = flags::MANAGED.iter().collect();
+        let meta = format!("{} flags", managed_rows.len());
+        group(ui, state, "Set by the launcher", &meta, true, |ui, _| {
+            rows_in(ui, &managed_rows, |ui, entry| {
+                let doc = catalog.flag(entry.name);
+                if let Some(owner) = flags::owner_of(entry.name, ini) {
+                    let inherited =
+                        std::env::var_os(entry.name).is_some_and(|value| !value.is_empty());
+                    open_game_setting = pointer_row(
+                        ui,
+                        entry.name,
+                        &owner,
+                        Some(flags::automatic_text(entry.name, &automatic, inherited)),
+                        description_of(doc, Some(entry)),
+                        None,
+                        None,
+                    )
+                    .or(open_game_setting.take());
+                } else {
+                    save |= flag_row(
+                        ui,
+                        entry.name,
+                        doc,
+                        Some(entry),
+                        settings,
+                        &automatic,
+                        None,
+                        None,
+                    );
+                }
+            });
+        });
+
+        // larp's own sections.
+        for section in &catalog.sections {
+            let rows: Vec<&Flag> = section
+                .flags
+                .iter()
+                .filter(|flag| flags::managed(&flag.name).is_none())
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let meta = format!("{} flags", rows.len());
+            group(ui, state, &section.title, &meta, false, |ui, _| {
+                rows_in(ui, &rows, |ui, flag| {
+                    if let Some(owner) = flags::owner_of(&flag.name, ini) {
                         open_game_setting = pointer_row(
                             ui,
-                            entry.name,
+                            &flag.name,
                             &owner,
-                            Some(flags::automatic_text(entry.name, &automatic, inherited)),
-                            description_of(doc, Some(entry)),
+                            None,
+                            flag.description_text(),
+                            None,
+                            None,
                         )
                         .or(open_game_setting.take());
                     } else {
-                        save |= flag_row(ui, entry.name, doc, Some(entry), settings, &automatic);
+                        save |= flag_row(
+                            ui,
+                            &flag.name,
+                            Some(flag),
+                            None,
+                            settings,
+                            &automatic,
+                            None,
+                            None,
+                        );
                     }
-                }
-            },
-        );
-    }
-
-    // larp's own sections.
-    for section in &catalog.sections {
-        let rows: Vec<&Flag> = section
-            .flags
-            .iter()
-            .filter(|flag| flags::managed(&flag.name).is_none())
-            .filter(|flag| flag_matches(&flag.name, &flag.description_text(), &filter))
-            .collect();
-        if rows.is_empty() {
-            continue;
+                });
+            });
         }
-        shown = true;
-        group(ui, state, &section.title, false, filtering, |ui, _| {
-            for flag in &rows {
-                if let Some(owner) = flags::owner_of(&flag.name, ini) {
-                    open_game_setting =
-                        pointer_row(ui, &flag.name, &owner, None, flag.description_text())
-                            .or(open_game_setting.take());
-                } else {
-                    save |= flag_row(ui, &flag.name, Some(flag), None, settings, &automatic);
-                }
-            }
-        });
-    }
 
-    // Your own flags: set names that the list and the launcher do not know.
-    let custom: Vec<String> = flags::custom_names(settings, &catalog, ini)
-        .into_iter()
-        .filter(|name| flag_matches(name, "", &filter))
-        .collect();
-    if !filtering || !custom.is_empty() {
-        shown = true;
-        let any = !flags::custom_names(settings, &catalog, ini).is_empty();
-        group(ui, state, "Your own flags", any, filtering, |ui, state| {
+        // Your own flags: set names that the list and the launcher do not know.
+        let any = !custom_all.is_empty();
+        let meta = format!("{} flags", custom_all.len());
+        group(ui, state, "Your own flags", &meta, any, |ui, state| {
             small(
                 ui,
                 "Switches larp has that are not in its list: a name and a value.",
                 Tone::Muted,
             );
-            for name in &custom {
-                // Stored for a name that is really another setting: not
-                // applied; shown with why, and a way to remove it.
-                let stale = flags::owner_of(name, ini);
-                ui.horizontal(|ui| {
-                    let color = if stale.is_some() {
-                        style::warn(ui)
-                    } else {
-                        style::accent(ui)
-                    };
-                    ui.label(
-                        egui::RichText::new(name)
-                            .monospace()
-                            .size(12.0)
-                            .color(color),
-                    );
-                    if stale.is_none() {
-                        let mut text = match flags::state_of(settings, name) {
-                            FlagState::Value(value) => value,
-                            _ => String::new(),
-                        };
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut text).desired_width(160.0))
-                            .changed()
-                        {
-                            // Emptied: kept as a blank value until removed.
-                            settings.larp_flags.insert(name.clone(), text);
-                            save = true;
-                        }
-                    }
-                    if ui.small_button("Remove").clicked() {
-                        flags::set_state(settings, name, FlagState::Default);
-                        save = true;
-                    }
-                });
-                if let Some(owner) = &stale {
-                    small(
-                        ui,
-                        format!("Not applied: {}", owner.refusal(name)),
-                        Tone::Warn,
-                    );
-                }
+            rows_in(ui, &custom_all, |ui, name| {
+                save |= custom_row(ui, settings, name, ini, None, None);
+            });
+            if any {
+                style::divider(ui);
             }
-            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.new_name)
                         .hint_text("LARP_NAME")
                         .font(egui::TextStyle::Monospace)
-                        .desired_width(190.0),
+                        .margin(egui::Margin::symmetric(10, 7))
+                        .desired_width(210.0),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut state.new_value)
                         .hint_text("value")
-                        .desired_width(120.0),
+                        .margin(egui::Margin::symmetric(10, 7))
+                        .desired_width(140.0),
                 );
-                if ui.button("Add a flag").clicked() {
+                if style::primary_button(ui, "Add a flag").clicked() {
                     match flags::add_custom(settings, &state.new_name, &state.new_value, ini) {
                         Ok(()) => {
                             state.new_name.clear();
@@ -585,30 +859,21 @@ pub fn flags_tab(
             }
         });
     }
-    state.was_filtering = filtering;
-    if !shown {
-        small(ui, "No flags match.", Tone::Muted);
-    }
 
     if state.confirm_reset {
         let mut decision = None;
-        egui::Window::new("Reset flags to defaults")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ui.ctx(), |ui| {
-                ui.set_max_width(320.0);
-                ui.add(egui::Label::new(RESET_TEXT).wrap());
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        decision = Some(false);
-                    }
-                    if ui.button("Reset").clicked() {
-                        decision = Some(true);
-                    }
-                });
+        style::modal(ui.ctx(), egui::Id::unique("larp-flags-reset"), |ui| {
+            style::modal_title(ui, "Reset flags to defaults");
+            ui.add(egui::Label::new(RESET_TEXT).wrap());
+            style::modal_buttons(ui, |ui| {
+                if style::danger_button(ui, "Reset").clicked() {
+                    decision = Some(true);
+                }
+                if style::secondary_button(ui, "Cancel").clicked() {
+                    decision = Some(false);
+                }
             });
+        });
         match decision {
             Some(true) => {
                 save |= flags::reset(settings);
@@ -741,15 +1006,6 @@ mod tests {
     }
 
     #[test]
-    fn a_filter_opens_groups_and_the_end_of_it_restores_them() {
-        assert_eq!(forced_open(true, false, false), Some(true));
-        assert_eq!(forced_open(true, true, true), Some(true));
-        assert_eq!(forced_open(false, true, false), Some(false));
-        assert_eq!(forced_open(false, true, true), Some(true));
-        assert_eq!(forced_open(false, false, true), None);
-    }
-
-    #[test]
     fn the_page_shows_the_intro_the_source_the_groups_and_the_reset() {
         let mut state = FlagsState::default();
         let mut settings = Settings::default();
@@ -776,7 +1032,10 @@ mod tests {
             "Mods, AMD Workarounds, Performance & Diagnostics",
             "Your own flags",
         ] {
-            assert!(lines.iter().any(|l| l == group), "{group}: {lines:?}");
+            assert!(
+                lines.iter().any(|l| *l == group.to_uppercase()),
+                "{group}: {lines:?}"
+            );
         }
         // The launcher's group is open: its rows show, with the automatic
         // value; the documentation's groups are closed.
@@ -794,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn a_filter_opens_the_group_it_matches_inside_and_hides_the_rest() {
+    fn a_search_gives_one_ranked_list_with_group_tags_and_a_count() {
         let mut state = FlagsState {
             filter: "pipeline".into(),
             ..Default::default()
@@ -809,6 +1068,8 @@ mod tests {
             lines.iter().any(|l| l == "larp default: 0 (off)"),
             "{lines:?}"
         );
+        // The row carries its group's name as a tag; the groups themselves
+        // (collapsible cards) are gone.
         assert!(
             lines
                 .iter()
@@ -816,17 +1077,64 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            !lines.iter().any(|l| l == "Input, Mouse & DualSense"),
+            !lines
+                .iter()
+                .any(|l| l == "MODS, AMD WORKAROUNDS, PERFORMANCE & DIAGNOSTICS"),
             "{lines:?}"
         );
         assert!(
-            !lines.iter().any(|l| l == "Set by the launcher"),
-            "{lines:?}"
+            lines
+                .iter()
+                .any(|l| l.ends_with(" results") || l == "1 result"),
+            "the count: {lines:?}"
         );
-        assert!(!lines.iter().any(|l| l == "Your own flags"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l == "YOUR OWN FLAGS"), "{lines:?}");
         state.filter = "zzz-nothing".into();
         let lines = drawn(&mut state, &mut settings);
-        assert!(lines.iter().any(|l| l == "No flags match."), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l == "No flags match 'zzz-nothing'"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_fuzzy_search_finds_a_flag_by_its_letters_and_by_a_typo() {
+        let mut settings = Settings::default();
+        let mut by_letters = FlagsState {
+            filter: "pipwait".into(),
+            ..Default::default()
+        };
+        let lines = drawn(&mut by_letters, &mut settings);
+        assert!(
+            lines.iter().any(|l| l == "LARP_PIPELINE_WAIT_MS"),
+            "{lines:?}"
+        );
+        let mut typo = FlagsState {
+            filter: "pipelin".into(),
+            ..Default::default()
+        };
+        let lines = drawn(&mut typo, &mut settings);
+        assert!(
+            lines.iter().any(|l| l == "LARP_PIPELINE_WAIT_MS"),
+            "{lines:?}"
+        );
+        // The best match comes first.
+        let catalog = FlagsState::default().catalog();
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        for entry in flags::MANAGED.iter() {
+            candidates.push((entry.name.to_string(), String::new()));
+        }
+        for section in &catalog.sections {
+            for flag in &section.flags {
+                candidates.push((flag.name.clone(), flag.description_text()));
+            }
+        }
+        let ranked = fuzzy::rank(
+            &candidates,
+            "LARP_PIPELINE_WAIT_MS",
+            |(name, description)| flag_fields(name, description),
+        );
+        assert_eq!(candidates[ranked[0].0].0, "LARP_PIPELINE_WAIT_MS");
     }
 
     #[test]
