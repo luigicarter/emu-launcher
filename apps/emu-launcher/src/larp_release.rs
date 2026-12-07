@@ -1032,6 +1032,10 @@ pub fn install_zip(
         }
         return Err(error);
     }
+    // What is installed now is no "other version": a kept entry of the same
+    // tag (left by an earlier switch) goes, before the new one is stored so it
+    // does not count towards the limit.
+    drop_kept_tag(home, &installed.tag);
     if let (Some(pending), Some(outgoing)) = (&pending, &outgoing) {
         match finish_keep(home, pending, &old_bin, outgoing) {
             Ok(tag) => report.kept_version = Some(tag),
@@ -1283,6 +1287,15 @@ fn finish_keep(
     std::fs::rename(pending, &target).map_err(|e| fail("naming the entry", e))?;
     prune_versions(home);
     Ok(outgoing.tag.clone())
+}
+
+/// Deletes the kept entry of `tag`, wherever it is stored.
+fn drop_kept_tag(home: &Path, tag: &str) {
+    for kept in kept_versions(home) {
+        if kept.tag == tag {
+            let _ = std::fs::remove_dir_all(&kept.path);
+        }
+    }
 }
 
 /// Deletes every kept version beyond the newest [`KEEP_VERSIONS`].
@@ -2634,6 +2647,26 @@ mod tests {
         let kept = kept_versions(&home);
         assert_eq!(kept.len(), 1, "v1 is still kept: {:?}", list_files(&home));
         assert_eq!(read(kept[0].path.join("bin").join("larp.exe")), "MZ v1");
+    }
+
+    #[test]
+    fn reinstalling_the_installed_tag_drops_its_kept_entry() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        install_version(dir.path(), &home, "vA");
+        install_version(dir.path(), &home, "vB");
+        switch_to_version(&home, "vA", &[]).expect("back to A");
+        let tags = |home: &Path| -> Vec<String> {
+            kept_versions(home).into_iter().map(|k| k.tag).collect()
+        };
+        assert_eq!(tags(&home), ["vB"]);
+        // B comes again from a package: A is stored, B is no longer "other".
+        let report = install_version(dir.path(), &home, "vB");
+        assert_eq!(report.kept_version.as_deref(), Some("vA"));
+        assert_eq!(tags(&home), ["vA"]);
+        assert_eq!(read_installed(&home), Some(marker("vB")));
+        assert!(kept_versions(&home).iter().all(|k| k.tag != "vB"));
+        assert!(!home.join(VERSIONS_DIR).join("vB").exists());
     }
 
     #[test]

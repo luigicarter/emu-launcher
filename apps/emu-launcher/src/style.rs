@@ -1105,12 +1105,27 @@ pub fn play_button(
     });
     let icon_w = icon_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
     let mut x = rect.center().x - (galley.size().x + icon_w) / 2.0;
+    // On the gradient the label gets a soft dark shadow (white on the cyan
+    // stop alone reads poorly): drawn first, a pixel lower, then the label.
+    let shadow = Color32::from_black_alpha(110);
+    let shadow_offset = vec2(0.0, 1.0);
     if let Some(icon_galley) = icon_galley {
         let pos = egui::pos2(x, rect.center().y - icon_galley.size().y / 2.0);
         x += icon_galley.size().x + 10.0;
+        if enabled {
+            ui.painter().galley_with_override_text_color(
+                pos + shadow_offset,
+                icon_galley.clone(),
+                shadow,
+            );
+        }
         ui.painter().galley(pos, icon_galley, color);
     }
     let pos = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
+    if enabled {
+        ui.painter()
+            .galley_with_override_text_color(pos + shadow_offset, galley.clone(), shadow);
+    }
     ui.painter().galley(pos, galley, color);
     let response = if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)

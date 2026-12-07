@@ -1107,7 +1107,14 @@ pub fn versions_section(ui: &mut egui::Ui, state: &mut InstallState, settings: &
     }
     let blocked = state.switch_blocked();
     let offset = local_offset();
-    let kept = state.kept.clone();
+    // Never the version that is installed (a stale entry is no choice).
+    let installed_tag = state.installed.as_ref().map(|i| i.tag.as_str());
+    let kept: Vec<KeptVersion> = state
+        .kept
+        .iter()
+        .filter(|version| Some(version.tag.as_str()) != installed_tag)
+        .cloned()
+        .collect();
     let mut asked: Option<String> = None;
     style::card(ui, "Other versions on this PC", |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
