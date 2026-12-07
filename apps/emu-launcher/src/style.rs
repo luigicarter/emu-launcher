@@ -2,7 +2,7 @@
 //! (loaded from the Windows fonts folder, with a silent fallback to egui's own
 //! fonts), the egui style that goes with them, and the few widgets every page
 //! draws with: cards, chips, buttons, a segmented control, status rows,
-//! banners and the big green play button.
+//! banners and the big play button (an animated gradient).
 //!
 //! There is no theme: [`apply`] only picks dark mode and sets all of this.
 
@@ -42,10 +42,9 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x5B, 0x8C, 0xFF);
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x7A, 0xA2, 0xFF);
 /// The accent pressed.
 pub const ACCENT_DOWN: Color32 = Color32::from_rgb(0x4A, 0x78, 0xE6);
-/// The play button.
-pub const PLAY: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
-pub const PLAY_HOVER: Color32 = Color32::from_rgb(0x2D, 0xD3, 0x6A);
-pub const PLAY_DOWN: Color32 = Color32::from_rgb(0x1E, 0xAE, 0x53);
+/// The other two colours of the play button's gradient (with [`ACCENT`]).
+pub const VIOLET: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
+pub const CYAN: Color32 = Color32::from_rgb(0x22, 0xD3, 0xEE);
 /// Good, warning, bad.
 pub const GOOD: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
 pub const WARN: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
@@ -952,14 +951,93 @@ pub fn icon_button(ui: &mut Ui, glyph: char, text: &str) -> egui::Response {
     )
 }
 
-/// The big green LAUNCH button, `size` large. Disabled it is grey and shows
-/// `reason` on hover; only an enabled one can be clicked.
+// ---------------------------------------------------------------------------
+// The play button's gradient.
+
+/// The stops of the play button's gradient (position, colour). The last is the
+/// first again, so the gradient repeats without a seam.
+pub const GRADIENT_STOPS: [(f32, Color32); 4] =
+    [(0.0, ACCENT), (0.33, VIOLET), (0.66, CYAN), (1.0, ACCENT)];
+
+/// The gradient's colour at `t`, which wraps around (`0.0` and `1.0` are the
+/// same): a straight blend between the two stops around it.
+pub fn gradient_at(t: f32) -> Color32 {
+    let t = t.rem_euclid(1.0);
+    for pair in GRADIENT_STOPS.windows(2) {
+        let ((from_at, from), (to_at, to)) = (pair[0], pair[1]);
+        if t <= to_at {
+            let along = ((t - from_at) / (to_at - from_at)).clamp(0.0, 1.0);
+            return from.lerp_to_gamma(to, along);
+        }
+    }
+    GRADIENT_STOPS[3].1
+}
+
+/// How many texels the gradient's texture has: one loop, and a few hundred
+/// are plenty for a button.
+const GRADIENT_TEXELS: usize = 512;
+/// How much of the loop one button shows.
+const GRADIENT_SPAN: f32 = 0.6;
+/// Seconds per loop at rest and under the pointer.
+const LOOP_SECONDS: f32 = 6.0;
+const LOOP_SECONDS_HOVER: f32 = 3.0;
+/// How often an animating button asks for a new frame (about 30 a second).
+const FRAME_GAP: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// The gradient as a 512 x 1 texture that repeats, made once per context.
+fn gradient_texture(ctx: &egui::Context) -> egui::TextureId {
+    let key = egui::Id::unique("play-gradient-texture");
+    if let Some(handle) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return handle.id();
+    }
+    let pixels: Vec<Color32> = (0..GRADIENT_TEXELS)
+        .map(|i| gradient_at((i as f32 + 0.5) / GRADIENT_TEXELS as f32))
+        .collect();
+    let image = egui::ColorImage::new([GRADIENT_TEXELS, 1], pixels);
+    let handle = ctx.load_texture(
+        "play-gradient",
+        image,
+        egui::TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::Repeat,
+            mipmap_mode: None,
+        },
+    );
+    let id = handle.id();
+    ctx.data_mut(|d| d.insert_temp(key, handle));
+    id
+}
+
+/// Whether the play button may animate (and so ask for frames): only while
+/// the window is focused and not minimised and no larp of this install runs.
+/// Anything else draws it still and asks for nothing.
+pub fn play_animates(focused: Option<bool>, minimized: Option<bool>, larp_running: bool) -> bool {
+    focused == Some(true) && minimized != Some(true) && !larp_running
+}
+
+/// The gradient's phase (0..1) after `dt` seconds: one loop per
+/// [`LOOP_SECONDS`], twice as fast under the pointer.
+pub fn next_phase(phase: f32, dt: f32, hovered: bool) -> f32 {
+    let seconds = if hovered {
+        LOOP_SECONDS_HOVER
+    } else {
+        LOOP_SECONDS
+    };
+    (phase + dt / seconds).rem_euclid(1.0)
+}
+
+/// The big LAUNCH button, `size` large, filled with a gradient that glides
+/// sideways while `animate` (see [`play_animates`]) and glows softly under it.
+/// Disabled it is flat and shows `reason` on hover; only an enabled one can
+/// be clicked.
 pub fn play_button(
     ui: &mut Ui,
     label: &str,
     size: egui::Vec2,
     enabled: bool,
     reason: Option<&str>,
+    animate: bool,
 ) -> egui::Response {
     let sense = if enabled {
         Sense::click()
@@ -969,16 +1047,50 @@ pub fn play_button(
     let (rect, response) = ui.allocate_exact_size(size, sense);
     let down = enabled && response.is_pointer_button_down_on();
     let hover = enabled && response.hovered();
-    let (fill, color) = if !enabled {
-        (Color32::from_rgb(0x22, 0x28, 0x37), FAINT)
-    } else if down {
-        (PLAY_DOWN, Color32::WHITE)
-    } else if hover {
-        (PLAY_HOVER, Color32::WHITE)
+    let radius = CornerRadius::same(10);
+    let color = if enabled { Color32::WHITE } else { MUTED };
+    if enabled {
+        // The phase carries over frames, and stands still when not animating.
+        let key = egui::Id::unique("play-gradient-phase");
+        let mut phase = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+        if animate {
+            let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
+            phase = next_phase(phase, dt, hover);
+            ui.ctx().data_mut(|d| d.insert_temp(key, phase));
+            ui.ctx().request_repaint_after(FRAME_GAP);
+        }
+        let painter = ui.painter().with_clip_rect(rect.expand(40.0));
+        painter.add(
+            egui::epaint::Shadow {
+                offset: [0, 4],
+                blur: 18,
+                spread: 0,
+                color: with_alpha(VIOLET, if hover { 80 } else { 55 }),
+            }
+            .as_shape(rect, radius),
+        );
+        let uv = Rect::from_min_max(
+            egui::pos2(phase, 0.0),
+            egui::pos2(phase + GRADIENT_SPAN, 1.0),
+        );
+        painter.add(
+            egui::epaint::RectShape::filled(rect, radius, Color32::WHITE)
+                .with_texture(gradient_texture(ui.ctx()), uv),
+        );
+        if down {
+            painter.rect_filled(rect, radius, Color32::from_black_alpha(30));
+        } else if hover {
+            painter.rect_filled(rect, radius, Color32::from_white_alpha(14));
+        }
     } else {
-        (PLAY, Color32::WHITE)
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
+        ui.painter().rect(
+            rect,
+            radius,
+            RAISED,
+            Stroke::new(1.0, BORDER),
+            egui::StrokeKind::Inside,
+        );
+    }
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         semibold_font(ui.ctx(), self::size::PLAY),
@@ -1406,7 +1518,8 @@ mod tests {
         assert_eq!(CARD, Color32::from_rgb(0x18, 0x1D, 0x29));
         assert_eq!(RAISED, Color32::from_rgb(0x1E, 0x24, 0x33));
         assert_eq!(ACCENT, Color32::from_rgb(0x5B, 0x8C, 0xFF));
-        assert_eq!(PLAY, Color32::from_rgb(0x22, 0xC5, 0x5E));
+        assert_eq!(VIOLET, Color32::from_rgb(0x8B, 0x5C, 0xF6));
+        assert_eq!(CYAN, Color32::from_rgb(0x22, 0xD3, 0xEE));
         let style = build_style(egui::Style::default());
         let v = &style.visuals;
         assert_eq!(v.panel_fill, BG);
@@ -1441,7 +1554,14 @@ mod tests {
                 status_row(ui, Tone::Good, "Found it", Some("(1)"));
                 chip(ui, "v1.2.1 · AMD", Tone::Muted);
                 clicked |= banner(ui, Tone::Warn, "careful", Some("OK"));
-                play_button(ui, "LAUNCH", vec2(220.0, 48.0), false, Some("why not"));
+                play_button(
+                    ui,
+                    "LAUNCH",
+                    vec2(220.0, 48.0),
+                    false,
+                    Some("why not"),
+                    false,
+                );
                 primary_button(ui, "Go");
             });
         });
@@ -1486,6 +1606,7 @@ mod tests {
                 vec2(220.0, 48.0),
                 false,
                 Some("Pick the game folder first"),
+                true,
             );
             assert!(!response.clicked());
             assert!(!response.sense.interactive() || !response.sense.senses_click());
@@ -1493,6 +1614,87 @@ mod tests {
         });
         output.textures_delta.clear();
         assert!(hover_text.is_some());
+    }
+
+    #[test]
+    fn the_gradient_loops_without_a_seam_and_hits_its_stops() {
+        // The seam: the end of the loop is its start.
+        assert_eq!(gradient_at(0.0), ACCENT);
+        assert_eq!(gradient_at(1.0), gradient_at(0.0));
+        assert_eq!(gradient_at(2.0), ACCENT, "it wraps");
+        assert_eq!(gradient_at(-1.0), ACCENT);
+        // Just either side of the seam is the same colour, nearly.
+        let close = |a: Color32, b: Color32| {
+            a.to_array()
+                .iter()
+                .zip(b.to_array())
+                .all(|(x, y)| x.abs_diff(y) <= 3)
+        };
+        assert!(close(gradient_at(0.001), gradient_at(0.999)));
+        // The stops.
+        assert_eq!(gradient_at(0.33), VIOLET);
+        assert_eq!(gradient_at(0.66), CYAN);
+        assert_eq!(GRADIENT_STOPS[0].1, Color32::from_rgb(0x5B, 0x8C, 0xFF));
+        assert_eq!(GRADIENT_STOPS[1].1, Color32::from_rgb(0x8B, 0x5C, 0xF6));
+        assert_eq!(GRADIENT_STOPS[2].1, Color32::from_rgb(0x22, 0xD3, 0xEE));
+        // Between two stops it is between their colours.
+        let middle = gradient_at(0.165);
+        assert_eq!(middle, ACCENT.lerp_to_gamma(VIOLET, 0.5));
+        let (lo, hi) = (ACCENT.r().min(VIOLET.r()), ACCENT.r().max(VIOLET.r()));
+        assert!((lo..=hi).contains(&middle.r()));
+        assert_eq!(middle.a(), 255);
+        // Every sample is opaque.
+        for i in 0..=100 {
+            assert_eq!(gradient_at(i as f32 / 100.0).a(), 255);
+        }
+    }
+
+    #[test]
+    fn the_phase_runs_one_loop_per_six_seconds_and_per_three_under_the_pointer() {
+        let mut phase = 0.0;
+        for _ in 0..60 {
+            phase = next_phase(phase, 0.1, false);
+        }
+        assert!(phase < 0.001 || phase > 0.999, "{phase}");
+        let half = next_phase(0.0, 3.0, false);
+        assert!((half - 0.5).abs() < 1e-6, "{half}");
+        let hovered = next_phase(0.0, 1.5, true);
+        assert!((hovered - 0.5).abs() < 1e-6, "{hovered}");
+        assert!((0.0..1.0).contains(&next_phase(0.9, 5.0, true)));
+    }
+
+    #[test]
+    fn the_play_button_animates_only_in_front_and_while_larp_is_not_running() {
+        assert!(play_animates(Some(true), Some(false), false));
+        assert!(play_animates(Some(true), None, false));
+        // Not focused, unknown focus, minimised, or larp running: still.
+        assert!(!play_animates(Some(false), Some(false), false));
+        assert!(!play_animates(None, None, false));
+        assert!(!play_animates(Some(true), Some(true), false));
+        assert!(!play_animates(Some(true), Some(false), true));
+    }
+
+    /// The frames a play button asks for: some while it animates, none
+    /// otherwise (disabled, or told not to).
+    #[test]
+    fn the_play_button_asks_for_frames_only_while_animating() {
+        let asked = |enabled: bool, animate: bool| -> bool {
+            let ctx = egui::Context::default();
+            let mut output = egui::FullOutput::default();
+            for _ in 0..6 {
+                output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    play_button(ui, "LAUNCH", vec2(220.0, 48.0), enabled, None, animate);
+                });
+                output.textures_delta.clear();
+            }
+            output
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay < std::time::Duration::from_secs(1))
+        };
+        assert!(asked(true, true));
+        assert!(!asked(true, false));
+        assert!(!asked(false, true));
     }
 
     #[test]
@@ -1543,7 +1745,7 @@ mod tests {
                         false,
                         Some(glyph::DOWNLOAD),
                     );
-                    play_button(ui, "LAUNCH", vec2(220.0, 48.0), true, None);
+                    play_button(ui, "LAUNCH", vec2(220.0, 48.0), true, None, true);
                     icon(ui, glyph::SETTINGS);
                 });
                 collapsing_card(

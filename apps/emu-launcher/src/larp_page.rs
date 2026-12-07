@@ -804,6 +804,16 @@ impl LarpPage {
                 .find(|(holds, _)| !holds)
                 .map(|(_, text)| text.clone())
         };
+        // The button's gradient moves only while the window is in front and
+        // no larp of this install runs (it asks for frames only then).
+        let animate = {
+            let viewport = ui.ctx().input(|i| i.viewport().clone());
+            style::play_animates(
+                viewport.focused,
+                viewport.minimized,
+                running || self.setup.install.larp_running || self.setup.larp_running,
+            )
+        };
         let button_width = 220.0;
         let stop_width = if running { 84.0 } else { 0.0 };
         let total = ui.available_width();
@@ -851,6 +861,7 @@ impl LarpPage {
                     egui::vec2(button_width, 48.0),
                     enabled,
                     reason.as_deref(),
+                    animate,
                 )
                 .clicked()
                 {
