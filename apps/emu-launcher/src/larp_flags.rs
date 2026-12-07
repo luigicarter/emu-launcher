@@ -7,7 +7,7 @@
 //!
 //! The bundled list, `assets/larp-environment-variables.md`, is larp's
 //! documentation at tag v1.1.2-amd
-//! (<https://raw.githubusercontent.com/gamingwithhomie/larp/v1.1.2-amd/docs/environment-variables.md>),
+//! (<https://raw.githubusercontent.com/larpcity/larp/v1.1.2-amd/docs/environment-variables.md>),
 //! copied verbatim; larp is GPL-3.0-or-later, and so is this launcher.
 
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ pub const DOC_PATH: &str = "docs/environment-variables.md";
 
 /// Where larp's documentation for a tag is on GitHub (raw).
 pub fn doc_url(tag: &str) -> String {
-    format!("https://raw.githubusercontent.com/gamingwithhomie/larp/{tag}/{DOC_PATH}")
+    format!("https://raw.githubusercontent.com/larpcity/larp/{tag}/{DOC_PATH}")
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,7 +1035,7 @@ mod tests {
         assert!(lines[0].contains("the bundled list is used"), "{lines:?}");
         assert_eq!(
             doc_url("v1.1.2-amd"),
-            "https://raw.githubusercontent.com/gamingwithhomie/larp/v1.1.2-amd/docs/environment-variables.md"
+            "https://raw.githubusercontent.com/larpcity/larp/v1.1.2-amd/docs/environment-variables.md"
         );
     }
 

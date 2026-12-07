@@ -16,8 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The list of larp's releases, newest first.
-pub const RELEASES_URL: &str =
-    "https://api.github.com/repos/gamingwithhomie/larp/releases?per_page=30";
+pub const RELEASES_URL: &str = "https://api.github.com/repos/larpcity/larp/releases?per_page=30";
 
 /// The file the launcher writes in larp's home after an install.
 pub const MARKER_NAME: &str = ".emu-launcher-install.toml";
