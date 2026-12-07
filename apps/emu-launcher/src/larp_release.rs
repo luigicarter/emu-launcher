@@ -26,7 +26,13 @@ pub const MARKER_NAME: &str = ".emu-launcher-install.toml";
 const KEPT_FILES: [&str; 2] = ["options.ini", "controls.ini"];
 
 /// Top-level names that are the user's: never written from a package.
-const NEVER_TOUCHED: [&str; 4] = ["cache", "data", "logs", "game-dir.txt"];
+const NEVER_TOUCHED: [&str; 5] = ["cache", "data", "logs", "game-dir.txt", VERSIONS_DIR];
+
+/// The folder of larp's home where the versions an install replaced are kept.
+pub const VERSIONS_DIR: &str = ".versions";
+
+/// How many replaced versions are kept.
+pub const KEEP_VERSIONS: usize = 3;
 
 // ---------------------------------------------------------------------------
 // Errors.
@@ -803,6 +809,11 @@ pub struct InstallReport {
     pub files: usize,
     /// Top-level files that were kept as the user had them.
     pub kept: Vec<String>,
+    /// The tag of the replaced version that was stored under `.versions`, so
+    /// the user can switch back to it.
+    pub kept_version: Option<String>,
+    /// Why the replaced version was not stored (the install went through).
+    pub keep_note: Option<String>,
 }
 
 /// The entry's path inside the package: the zip's own `enclosed_name` (which
@@ -900,7 +911,10 @@ fn copy_dir_all(from: &Path, to: &Path) -> std::io::Result<usize> {
 ///   removed upstream disappear;
 /// - copies the other top-level files over, but keeps an existing
 ///   `options.ini` and `controls.ini` and never touches `cache`, `data`,
-///   `logs` or `game-dir.txt`;
+///   `logs`, `game-dir.txt` or `.versions`;
+/// - stores the version it replaces under `.versions` (see
+///   [`kept_versions`]), unless it is the same tag or storing fails: the
+///   install goes through either way ([`InstallReport::keep_note`]);
 /// - writes the marker (`installed`).
 ///
 /// A failure before the swap leaves the home as it was.
@@ -918,6 +932,7 @@ pub fn install_zip(
     if crate::settings::larp_ini::larp_busy(false, Some(&own_exe), running_images) {
         return Err(ReleaseError::LarpRunning);
     }
+    let old_installed = read_installed(home);
     std::fs::create_dir_all(home).map_err(|e| io_error("making the install folder", e))?;
     let staging = home.join(".staging");
     let old_bin = home.join(".old-bin");
@@ -940,6 +955,7 @@ pub fn install_zip(
 
     // The swap of bin\.
     let bin = home.join("bin");
+    let outgoing = outgoing_version(&bin, old_installed.as_ref(), installed);
     let _ = std::fs::remove_dir_all(&old_bin);
     let had_bin = bin.exists();
     if had_bin && let Err(error) = std::fs::rename(&bin, &old_bin) {
@@ -959,28 +975,498 @@ pub fn install_zip(
         files,
         ..Default::default()
     };
-    let entries = std::fs::read_dir(&staging).map_err(|e| io_error("reading the package", e))?;
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let lower = name.to_lowercase();
-        if NEVER_TOUCHED.contains(&lower.as_str()) || lower == "bin" {
-            continue;
+    let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&staging)
+        .map_err(|e| io_error("reading the package", e))?
+        .filter_map(Result::ok)
+        .collect();
+    // The version being replaced is stored under `.versions` (before the
+    // loop below overwrites its top-level files). A failure here never stops
+    // the install.
+    let pending = match outgoing.as_ref().filter(|_| had_bin) {
+        Some(_) => {
+            let mut names: Vec<String> = entries
+                .iter()
+                .filter(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+                    top_level_action(&name, is_dir, home.join(&name).exists()) == TopLevel::Write
+                })
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.push(MARKER_NAME.to_string());
+            match stage_keep(home, &names) {
+                Ok(dir) => Some(dir),
+                Err(why) => {
+                    report.keep_note = Some(why);
+                    None
+                }
+            }
         }
-        let target = home.join(&name);
-        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if !is_dir && KEPT_FILES.contains(&lower.as_str()) && target.exists() {
-            report.kept.push(name);
-            continue;
+        None => None,
+    };
+    let copied = (|| -> Result<(), ReleaseError> {
+        for entry in &entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let target = home.join(&name);
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            match top_level_action(&name, is_dir, target.exists()) {
+                TopLevel::Skip => continue,
+                TopLevel::Keep => {
+                    report.kept.push(name);
+                    continue;
+                }
+                TopLevel::Write => {}
+            }
+            if is_dir {
+                copy_dir_all(&entry.path(), &target)
+                    .map_err(|e| io_error("copying a folder", e))?;
+            } else {
+                std::fs::copy(entry.path(), &target).map_err(|e| io_error("copying a file", e))?;
+            }
         }
-        if is_dir {
-            copy_dir_all(&entry.path(), &target).map_err(|e| io_error("copying a folder", e))?;
-        } else {
-            std::fs::copy(entry.path(), &target).map_err(|e| io_error("copying a file", e))?;
+        Ok(())
+    })();
+    if let Err(error) = copied {
+        if let Some(pending) = &pending {
+            let _ = std::fs::remove_dir_all(pending);
+        }
+        return Err(error);
+    }
+    if let (Some(pending), Some(outgoing)) = (&pending, &outgoing) {
+        match finish_keep(home, pending, &old_bin, outgoing) {
+            Ok(tag) => report.kept_version = Some(tag),
+            Err(why) => {
+                let _ = std::fs::remove_dir_all(pending);
+                report.keep_note = Some(why);
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&old_bin);
     let _ = std::fs::remove_dir_all(&staging);
     write_marker(home, installed)?;
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Kept versions.
+
+/// The file in a kept version's folder that says what it is.
+const VERSION_FILE: &str = "version.toml";
+/// Where a store entry is put together before it gets its final name.
+const PENDING_DIR: &str = ".pending";
+/// The kept version's top-level files of the home (and its marker).
+const FILES_DIR: &str = "files";
+
+/// What `version.toml` of a kept version says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VersionFile {
+    tag: String,
+    build: Flavor,
+    /// Unix seconds (UTC) when it was stored.
+    saved_at: u64,
+    #[serde(default)]
+    bytes: u64,
+}
+
+/// A version of larp the launcher replaced and kept, under
+/// `<home>\.versions\<tag>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptVersion {
+    pub tag: String,
+    pub build: Flavor,
+    /// Unix seconds (UTC) when it was stored.
+    pub saved_at: u64,
+    pub bytes: u64,
+    pub path: PathBuf,
+}
+
+/// What an install does to the top-level entry `name` of the package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopLevel {
+    /// Not copied (`bin` is swapped separately; the user's own entries and
+    /// the store are never touched).
+    Skip,
+    /// An existing `options.ini` or `controls.ini`: kept as the user has it.
+    Keep,
+    /// Copied over the home's.
+    Write,
+}
+
+fn top_level_action(name: &str, is_dir: bool, target_exists: bool) -> TopLevel {
+    let lower = name.to_lowercase();
+    if NEVER_TOUCHED.contains(&lower.as_str()) || lower == "bin" {
+        TopLevel::Skip
+    } else if !is_dir && KEPT_FILES.contains(&lower.as_str()) && target_exists {
+        TopLevel::Keep
+    } else {
+        TopLevel::Write
+    }
+}
+
+/// The version a replacement puts away.
+struct Outgoing {
+    tag: String,
+    build: Flavor,
+}
+
+/// Seconds since the epoch of a UTC civil date and time.
+pub fn unix_from_utc(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
+}
+
+/// `(year, month, day, hour, minute, second)` of unix seconds, UTC.
+pub fn utc_parts(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (
+        year,
+        month,
+        day,
+        (rest / 3600) as u32,
+        (rest % 3600 / 60) as u32,
+        (rest % 60) as u32,
+    )
+}
+
+/// `YYYYMMDD-HHMMSS` (UTC) of unix seconds.
+fn utc_stamp(secs: u64) -> String {
+    let (y, mo, d, h, mi, s) = utc_parts(i64::try_from(secs).unwrap_or(0));
+    format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
+}
+
+/// A tag as a folder name: letters, digits, `.`, `-`, `_` and `+` stay, the
+/// rest becomes `_`; no leading dot, at most 64 characters.
+fn folder_name(tag: &str) -> String {
+    let mut name: String = tag
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if name.starts_with('.') {
+        name.replace_range(..1, "_");
+    }
+    if name.is_empty() {
+        name.push('_');
+    }
+    name
+}
+
+/// What an install of `incoming` over `current` replaces and has to store:
+/// nothing without a `larp.exe` in `bin` or for the same tag; an unreadable
+/// version gets the name `unknown-YYYYMMDD-HHMMSS`.
+fn outgoing_version(
+    bin: &Path,
+    current: Option<&Installed>,
+    incoming: &Installed,
+) -> Option<Outgoing> {
+    if !bin.join("larp.exe").is_file() {
+        return None;
+    }
+    match current {
+        Some(current) if current.tag == incoming.tag => None,
+        Some(current) => Some(Outgoing {
+            tag: current.tag.clone(),
+            build: current.build,
+        }),
+        None => Some(Outgoing {
+            tag: format!("unknown-{}", utc_stamp(crate::larp_update::unix_now())),
+            build: incoming.build,
+        }),
+    }
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => dir_size(&entry.path()),
+            _ => entry.metadata().map_or(0, |meta| meta.len()),
+        })
+        .sum()
+}
+
+/// Copies the top-level `names` of the home that exist (files and folders)
+/// into `to`.
+fn copy_top_level(home: &Path, names: &[String], to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for name in names {
+        let from = home.join(name);
+        let target = to.join(name);
+        if from.is_dir() {
+            copy_dir_all(&from, &target)?;
+        } else if from.is_file() {
+            std::fs::copy(&from, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Starts a store entry: `<home>\.versions\.pending\files` with copies of the
+/// home's top-level `names` that an install or switch is about to overwrite.
+/// Returns the pending folder; the error is a short note.
+fn stage_keep(home: &Path, names: &[String]) -> Result<PathBuf, String> {
+    let pending = home.join(VERSIONS_DIR).join(PENDING_DIR);
+    let _ = std::fs::remove_dir_all(&pending);
+    let result = copy_top_level(home, names, &pending.join(FILES_DIR));
+    match result {
+        Ok(()) => Ok(pending),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&pending);
+            Err(format!("could not keep the old version: {error}"))
+        }
+    }
+}
+
+/// Completes a store entry: moves `old_bin` into `pending`, writes its
+/// `version.toml`, gives it its name (replacing an entry of the same tag) and
+/// keeps only the newest [`KEEP_VERSIONS`]. Returns the tag.
+fn finish_keep(
+    home: &Path,
+    pending: &Path,
+    old_bin: &Path,
+    outgoing: &Outgoing,
+) -> Result<String, String> {
+    let fail = |what: &str, error: std::io::Error| {
+        format!("could not keep the old version: {what}: {error}")
+    };
+    std::fs::rename(old_bin, pending.join("bin")).map_err(|e| fail("moving bin", e))?;
+    let newest = kept_versions(home)
+        .iter()
+        .map(|kept| kept.saved_at)
+        .max()
+        .unwrap_or(0);
+    // Strictly newer than every stored one, so "the newest" is always clear.
+    let saved_at = crate::larp_update::unix_now().max(newest + 1);
+    let file = VersionFile {
+        tag: outgoing.tag.clone(),
+        build: outgoing.build,
+        saved_at,
+        bytes: dir_size(pending),
+    };
+    let text =
+        toml::to_string(&file).map_err(|e| format!("could not keep the old version: {e}"))?;
+    std::fs::write(pending.join(VERSION_FILE), text)
+        .map_err(|e| fail("writing version.toml", e))?;
+    // An entry of the same tag, wherever it is, makes room.
+    for kept in kept_versions(home) {
+        if kept.tag == outgoing.tag && kept.path != pending {
+            let _ = std::fs::remove_dir_all(&kept.path);
+        }
+    }
+    let target = home.join(VERSIONS_DIR).join(folder_name(&outgoing.tag));
+    let _ = std::fs::remove_dir_all(&target);
+    std::fs::rename(pending, &target).map_err(|e| fail("naming the entry", e))?;
+    prune_versions(home);
+    Ok(outgoing.tag.clone())
+}
+
+/// Deletes every kept version beyond the newest [`KEEP_VERSIONS`].
+fn prune_versions(home: &Path) {
+    for kept in kept_versions(home).into_iter().skip(KEEP_VERSIONS) {
+        let _ = std::fs::remove_dir_all(&kept.path);
+    }
+}
+
+/// The versions kept in `home`, the most recently saved first. A folder
+/// without `bin\larp.exe` or a readable `version.toml` is not one.
+pub fn kept_versions(home: &Path) -> Vec<KeptVersion> {
+    let Ok(entries) = std::fs::read_dir(home.join(VERSIONS_DIR)) else {
+        return Vec::new();
+    };
+    let mut list: Vec<KeptVersion> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.join("bin").join("larp.exe").is_file() {
+                return None;
+            }
+            let text = std::fs::read_to_string(path.join(VERSION_FILE)).ok()?;
+            let file: VersionFile = toml::from_str(&text).ok()?;
+            Some(KeptVersion {
+                tag: file.tag,
+                build: file.build,
+                saved_at: file.saved_at,
+                bytes: file.bytes,
+                path,
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| b.saved_at.cmp(&a.saved_at).then_with(|| a.tag.cmp(&b.tag)));
+    list
+}
+
+/// What a switch to a kept version did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SwitchReport {
+    /// The version now installed.
+    pub tag: String,
+    /// The version that was installed before, when it could be read.
+    pub from: Option<String>,
+    /// The tag of the replaced version, stored so the user can switch back.
+    pub kept_version: Option<String>,
+    /// Why the replaced version was not stored (the switch went through).
+    pub keep_note: Option<String>,
+}
+
+/// Puts the kept version `tag` in place of the installed one, without a
+/// download:
+///
+/// - refuses while a larp.exe of this home runs and for a source clone;
+/// - puts the installed version away as a kept version (so the user can go
+///   forward again), swaps `bin\` by renames (put back if anything fails),
+///   restores the kept version's top-level files and its marker, and removes
+///   its store entry;
+/// - never touches `options.ini`, `controls.ini`, `cache`, `data`, `logs` or
+///   `game-dir.txt`.
+pub fn switch_to_version(
+    home: &Path,
+    tag: &str,
+    running_images: &[PathBuf],
+) -> Result<SwitchReport, ReleaseError> {
+    if home.join(".larp-root").is_file() {
+        return Err(ReleaseError::SourceClone);
+    }
+    let own_exe = home.join("bin").join("larp.exe");
+    if crate::settings::larp_ini::larp_busy(false, Some(&own_exe), running_images) {
+        return Err(ReleaseError::LarpRunning);
+    }
+    let target = kept_versions(home)
+        .into_iter()
+        .find(|kept| kept.tag == tag)
+        .ok_or_else(|| ReleaseError::Io(format!("larp {tag} is no longer kept")))?;
+    let current = read_installed(home);
+    if current.as_ref().is_some_and(|current| current.tag == tag) {
+        return Err(ReleaseError::Io(format!("larp {tag} is already installed")));
+    }
+    let target_files = target.path.join(FILES_DIR);
+    let target_bin = target.path.join("bin");
+    let stored_names: Vec<String> = std::fs::read_dir(&target_files)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let bin = home.join("bin");
+    let old_bin = home.join(".old-bin");
+    let incoming = Installed {
+        tag: target.tag.clone(),
+        build: target.build,
+        asset: String::new(),
+        sha256: String::new(),
+        installed_at: 0,
+    };
+    let outgoing = outgoing_version(&bin, current.as_ref(), &incoming);
+    let mut report = SwitchReport {
+        tag: target.tag.clone(),
+        from: current.as_ref().map(|current| current.tag.clone()),
+        ..Default::default()
+    };
+
+    // The installed version's copies of what the switch overwrites.
+    let mut names = stored_names.clone();
+    names.push(MARKER_NAME.to_string());
+    let pending = match &outgoing {
+        Some(_) => match stage_keep(home, &names) {
+            Ok(dir) => Some(dir),
+            Err(why) => {
+                report.keep_note = Some(why);
+                None
+            }
+        },
+        None => None,
+    };
+    let drop_pending = || {
+        if let Some(pending) = &pending {
+            let _ = std::fs::remove_dir_all(pending);
+        }
+    };
+
+    // The swap of bin\.
+    let _ = std::fs::remove_dir_all(&old_bin);
+    let had_bin = bin.exists();
+    if had_bin && let Err(error) = std::fs::rename(&bin, &old_bin) {
+        drop_pending();
+        return Err(io_error("moving the old bin folder aside", error));
+    }
+    if let Err(error) = std::fs::rename(&target_bin, &bin) {
+        if had_bin {
+            let _ = std::fs::rename(&old_bin, &bin);
+        }
+        drop_pending();
+        return Err(io_error("putting the kept bin folder in place", error));
+    }
+
+    // Its top-level files and marker.
+    let restored = (|| -> Result<(), ReleaseError> {
+        for name in &stored_names {
+            let from = target_files.join(name);
+            let to = home.join(name);
+            if from.is_dir() {
+                copy_dir_all(&from, &to).map_err(|e| io_error("restoring a folder", e))?;
+            } else {
+                std::fs::copy(&from, &to).map_err(|e| io_error("restoring a file", e))?;
+            }
+        }
+        if !stored_names.iter().any(|name| name == MARKER_NAME) {
+            write_marker(home, &incoming)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = restored {
+        // Back to what was: the kept bin returns to its entry, the old one
+        // to its place, the overwritten files from their copies.
+        let _ = std::fs::rename(&bin, &target_bin);
+        if had_bin {
+            let _ = std::fs::rename(&old_bin, &bin);
+        }
+        if let Some(pending) = &pending {
+            let _ = copy_top_level(&pending.join(FILES_DIR), &names, home);
+        }
+        drop_pending();
+        return Err(error);
+    }
+
+    // The entry is used up (its bin has moved out); the old version takes a
+    // place of its own.
+    let _ = std::fs::remove_dir_all(&target.path);
+    if let (Some(pending), Some(outgoing)) = (&pending, &outgoing) {
+        match finish_keep(home, pending, &old_bin, outgoing) {
+            Ok(tag) => report.kept_version = Some(tag),
+            Err(why) => {
+                let _ = std::fs::remove_dir_all(pending);
+                report.keep_note = Some(why);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&old_bin);
+    prune_versions(home);
     Ok(report)
 }
 
@@ -1017,6 +1503,11 @@ pub enum Outcome {
         tag: String,
         report: InstallReport,
     },
+    /// A kept version was put back ([`switch_to_version`]).
+    Restored {
+        from: String,
+        tag: String,
+    },
 }
 
 impl Outcome {
@@ -1030,6 +1521,10 @@ impl Outcome {
             Outcome::Updated { from, tag, report } => {
                 format!("larp updated from {from} to {tag} ({} files)", report.files)
             }
+            Outcome::Restored { from, tag } if from.is_empty() => {
+                format!("larp switched to {tag}")
+            }
+            Outcome::Restored { from, tag } => format!("larp switched from {from} to {tag}"),
             Outcome::Switched { from, tag, report } => {
                 format!(
                     "larp switched from {from} to {tag} ({} files)",
@@ -1102,6 +1597,14 @@ pub fn run_setup(
     // The Flags page lists larp's own switches for this release; failing to
     // save that list changes nothing about the install.
     crate::larp_flags::refresh_saved_doc(&request.home, &tag, log);
+    if let Some(kept) = &report.kept_version {
+        log(&format!(
+            "kept {kept} (the last {KEEP_VERSIONS} versions stay) so you can switch back"
+        ));
+    }
+    if let Some(note) = &report.keep_note {
+        log(note);
+    }
     Ok(match action {
         Action::Update => Outcome::Updated { from, tag, report },
         Action::Switch => Outcome::Switched { from, tag, report },
@@ -1869,6 +2372,352 @@ mod tests {
         );
         assert_eq!(list_files(&clone), [".larp-root"]);
         let _ = before;
+    }
+
+    fn install_version(dir: &Path, home: &Path, version: &str) -> InstallReport {
+        let zip = full_package(dir, version, &[]);
+        install_zip(&zip, home, &marker(version), &[], &Progress::default()).expect("installed")
+    }
+
+    fn read(path: PathBuf) -> String {
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    #[test]
+    fn an_install_over_an_install_stores_the_version_it_replaced() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        let first = install_version(dir.path(), &home, "v1.1.1-amd");
+        assert_eq!((first.kept_version, first.keep_note), (None, None));
+        assert!(
+            !home.join(VERSIONS_DIR).exists(),
+            "nothing to keep at first"
+        );
+        std::fs::write(home.join("options.ini"), "my options").expect("options");
+        let second = install_version(dir.path(), &home, "v1.1.2-amd");
+        assert_eq!(
+            second.kept_version.as_deref(),
+            Some("v1.1.1-amd"),
+            "{:?}",
+            second.keep_note
+        );
+        assert_eq!(second.keep_note, None);
+        assert!(!home.join(".old-bin").exists() && !home.join(".staging").exists());
+        let stored = home.join(VERSIONS_DIR).join("v1.1.1-amd");
+        assert_eq!(read(stored.join("bin").join("larp.exe")), "MZ v1.1.1-amd");
+        assert!(stored.join("bin/D3D12/D3D12Core.dll").is_file());
+        // The top-level files the install overwrote, and the marker.
+        let files = stored.join(FILES_DIR);
+        assert_eq!(read(files.join("README.txt")), "readme v1.1.1-amd");
+        assert!(read(files.join("BUILD.txt")).contains("v1.1.1-amd"));
+        assert!(files.join("controls.example.ini").is_file());
+        assert_eq!(
+            toml::from_str::<Installed>(&read(files.join(MARKER_NAME))).expect("marker"),
+            marker("v1.1.1-amd")
+        );
+        // Never the user's options.ini (kept in place by the install).
+        assert!(!files.join("options.ini").exists());
+        // version.toml and the list.
+        let kept = kept_versions(&home);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            (kept[0].tag.as_str(), kept[0].build, kept[0].path.as_path()),
+            ("v1.1.1-amd", Flavor::Amd, stored.as_path())
+        );
+        assert!(kept[0].bytes > 0 && kept[0].saved_at > 1_700_000_000);
+        let text = read(stored.join(VERSION_FILE));
+        assert!(text.contains("tag = \"v1.1.1-amd\"") && text.contains("build = \"Amd\""));
+        // The new install is in place.
+        assert_eq!(read_installed(&home), Some(marker("v1.1.2-amd")));
+        assert_eq!(read(home.join("bin").join("larp.exe")), "MZ v1.1.2-amd");
+    }
+
+    #[test]
+    fn five_installs_leave_the_three_most_recent_versions() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        for version in ["v1", "v2", "v3", "v4", "v5"] {
+            install_version(dir.path(), &home, version);
+        }
+        let tags: Vec<String> = kept_versions(&home).into_iter().map(|k| k.tag).collect();
+        assert_eq!(tags, ["v4", "v3", "v2"], "newest saved first");
+        assert_eq!(KEEP_VERSIONS, 3);
+        let mut folders: Vec<String> = std::fs::read_dir(home.join(VERSIONS_DIR))
+            .expect("store")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        folders.sort();
+        assert_eq!(
+            folders,
+            ["v2", "v3", "v4"],
+            "v1 and any pending folder are gone"
+        );
+        assert_eq!(read_installed(&home), Some(marker("v5")));
+    }
+
+    #[test]
+    fn a_reinstall_of_the_same_tag_stores_nothing() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        install_version(dir.path(), &home, "v1");
+        let again = install_version(dir.path(), &home, "v1");
+        assert_eq!((again.kept_version, again.keep_note), (None, None));
+        assert!(kept_versions(&home).is_empty());
+        assert!(!home.join(VERSIONS_DIR).exists());
+        assert!(!home.join(".old-bin").exists());
+    }
+
+    #[test]
+    fn an_unreadable_version_is_stored_as_unknown_with_a_date() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        std::fs::create_dir_all(home.join("bin")).expect("bin");
+        std::fs::write(home.join("bin").join("larp.exe"), "MZ mystery").expect("exe");
+        let report = install_version(dir.path(), &home, "v1");
+        let tag = report.kept_version.expect("stored");
+        assert!(tag.starts_with("unknown-"), "{tag}");
+        let stamp = tag.trim_start_matches("unknown-");
+        assert!(
+            stamp.len() == 15
+                && stamp.as_bytes()[8] == b'-'
+                && stamp.chars().filter(char::is_ascii_digit).count() == 14,
+            "{stamp}"
+        );
+        assert_eq!(kept_versions(&home).len(), 1);
+    }
+
+    #[test]
+    fn the_utc_stamp_is_the_calendar_date_and_time() {
+        assert_eq!(utc_stamp(0), "19700101-000000");
+        assert_eq!(utc_stamp(1_785_000_000), "20260725-172000");
+        for secs in [0_i64, 951_782_400, 1_785_000_123, 4_102_444_799] {
+            let (y, mo, d, h, mi, s) = utc_parts(secs);
+            assert_eq!(unix_from_utc(y, mo, d, h, mi, s), secs);
+        }
+        assert_eq!(utc_parts(951_782_400).0, 2000);
+        assert_eq!(folder_name("v1.2.0-amd"), "v1.2.0-amd");
+        assert_eq!(folder_name("../x\\y:z"), "_._x_y_z");
+        assert_eq!(folder_name("..").len(), 2);
+        assert!(!folder_name("..").starts_with('.'));
+    }
+
+    /// Lays the user's own things in a home.
+    fn user_things(home: &Path) {
+        for dir in ["cache", "data/7952987A", "logs"] {
+            std::fs::create_dir_all(home.join(dir)).expect("dir");
+        }
+        std::fs::write(home.join("cache/shaders.bin"), "cache").expect("cache");
+        std::fs::write(home.join("data/7952987A/settings.ini"), "mine").expect("data");
+        std::fs::write(home.join("logs/run.log"), "log").expect("log");
+        std::fs::write(home.join("game-dir.txt"), "D:\\Games\\Example").expect("game dir");
+        std::fs::write(home.join("controls.ini"), "my controls").expect("controls");
+        std::fs::write(home.join("options.ini"), "my options").expect("options");
+    }
+
+    fn assert_user_things(home: &Path) {
+        assert_eq!(read(home.join("cache/shaders.bin")), "cache");
+        assert_eq!(read(home.join("data/7952987A/settings.ini")), "mine");
+        assert_eq!(read(home.join("logs/run.log")), "log");
+        assert_eq!(read(home.join("game-dir.txt")), "D:\\Games\\Example");
+        assert_eq!(read(home.join("controls.ini")), "my controls");
+        assert_eq!(read(home.join("options.ini")), "my options");
+    }
+
+    #[test]
+    fn switching_swaps_the_bins_stores_the_current_one_and_restores_the_marker() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        install_version(dir.path(), &home, "v1");
+        user_things(&home);
+        install_version(dir.path(), &home, "v2");
+        install_version(dir.path(), &home, "v3");
+        assert_user_things(&home);
+        let tags = |home: &Path| -> Vec<String> {
+            kept_versions(home).into_iter().map(|k| k.tag).collect()
+        };
+        assert_eq!(tags(&home), ["v2", "v1"]);
+
+        let report = switch_to_version(&home, "v1", &[]).expect("switched");
+        assert_eq!(report.tag, "v1");
+        assert_eq!(report.from.as_deref(), Some("v3"));
+        assert_eq!(report.kept_version.as_deref(), Some("v3"));
+        assert_eq!(report.keep_note, None);
+        assert_eq!(read_installed(&home), Some(marker("v1")));
+        assert_eq!(read(home.join("bin").join("larp.exe")), "MZ v1");
+        assert_eq!(read(home.join("README.txt")), "readme v1");
+        assert!(read(home.join("BUILD.txt")).contains("v1"));
+        // v1 is used up, v3 is kept, v2 stays.
+        assert_eq!(tags(&home), ["v3", "v2"]);
+        assert_eq!(
+            read(home.join(VERSIONS_DIR).join("v3/bin/larp.exe")),
+            "MZ v3"
+        );
+        assert!(
+            !home.join(".old-bin").exists() && !home.join(VERSIONS_DIR).join(".pending").exists()
+        );
+        assert_user_things(&home);
+
+        // And forward again.
+        let forward = switch_to_version(&home, "v3", &[]).expect("forward");
+        assert_eq!(forward.kept_version.as_deref(), Some("v1"));
+        assert_eq!(read_installed(&home), Some(marker("v3")));
+        assert_eq!(read(home.join("bin").join("larp.exe")), "MZ v3");
+        assert_eq!(read(home.join("README.txt")), "readme v3");
+        assert_eq!(tags(&home), ["v1", "v2"]);
+        assert_user_things(&home);
+
+        // What is gone, or already installed, is refused with no change.
+        assert!(matches!(
+            switch_to_version(&home, "v9", &[]),
+            Err(ReleaseError::Io(_))
+        ));
+        assert!(matches!(
+            switch_to_version(&home, "v3", &[]),
+            Err(ReleaseError::Io(_))
+        ));
+        assert_eq!(read_installed(&home), Some(marker("v3")));
+    }
+
+    #[test]
+    fn a_switch_is_refused_while_larp_runs_and_for_a_source_clone() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        install_version(dir.path(), &home, "v1");
+        install_version(dir.path(), &home, "v2");
+        let running = vec![PathBuf::from(
+            home.join("bin")
+                .join("larp.exe")
+                .to_string_lossy()
+                .to_uppercase(),
+        )];
+        let before = list_files(&home);
+        assert_eq!(
+            switch_to_version(&home, "v1", &running),
+            Err(ReleaseError::LarpRunning)
+        );
+        assert_eq!(list_files(&home), before);
+        // Another larp.exe elsewhere does not matter.
+        let elsewhere = vec![PathBuf::from(r"D:\other\larp.exe")];
+        assert!(switch_to_version(&home, "v1", &elsewhere).is_ok());
+        let clone = dir.path().join("clone");
+        std::fs::create_dir_all(&clone).expect("clone");
+        std::fs::write(clone.join(".larp-root"), "").expect("marker");
+        assert_eq!(
+            switch_to_version(&clone, "v1", &[]),
+            Err(ReleaseError::SourceClone)
+        );
+    }
+
+    #[test]
+    fn a_failed_switch_puts_everything_back() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        install_version(dir.path(), &home, "v1");
+        install_version(dir.path(), &home, "v2");
+        // A stored folder where the home has a file: restoring it fails.
+        let stored_readme = home
+            .join(VERSIONS_DIR)
+            .join("v1")
+            .join(FILES_DIR)
+            .join("README.txt");
+        std::fs::remove_file(&stored_readme).expect("remove");
+        std::fs::create_dir_all(&stored_readme).expect("a folder in its place");
+        std::fs::write(stored_readme.join("x"), "x").expect("x");
+        let error = switch_to_version(&home, "v1", &[]).expect_err("fails");
+        assert!(matches!(error, ReleaseError::Io(_)), "{error}");
+        assert_eq!(read_installed(&home), Some(marker("v2")));
+        assert_eq!(read(home.join("bin").join("larp.exe")), "MZ v2");
+        assert_eq!(read(home.join("README.txt")), "readme v2");
+        assert!(!home.join(".old-bin").exists());
+        assert!(!home.join(VERSIONS_DIR).join(".pending").exists());
+        let kept = kept_versions(&home);
+        assert_eq!(kept.len(), 1, "v1 is still kept: {:?}", list_files(&home));
+        assert_eq!(read(kept[0].path.join("bin").join("larp.exe")), "MZ v1");
+    }
+
+    #[test]
+    fn the_users_files_and_the_store_are_never_overwritten_by_a_package() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        install_version(dir.path(), &home, "v1");
+        install_version(dir.path(), &home, "v2");
+        let before = kept_versions(&home);
+        let zip = make_zip(
+            dir.path(),
+            "odd.zip",
+            &[
+                ("Larp/bin/larp.exe", "MZ odd"),
+                ("Larp/.versions/v1/version.toml", "evil"),
+                ("Larp/.versions/x.txt", "evil"),
+            ],
+        );
+        install_zip(&zip, &home, &marker("v3"), &[], &Progress::default()).expect("installed");
+        assert!(!home.join(VERSIONS_DIR).join("x.txt").exists());
+        let after = kept_versions(&home);
+        assert_eq!(after.len(), 2, "v2 joined v1");
+        assert!(after.iter().any(|k| k.tag == "v1"), "{before:?} {after:?}");
+        assert!(read(home.join(VERSIONS_DIR).join("v1/version.toml")).contains("tag = \"v1\""));
+    }
+
+    #[test]
+    fn kept_versions_ignores_junk() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        let store = home.join(VERSIONS_DIR);
+        // No store at all.
+        assert!(kept_versions(&home).is_empty());
+        let make = |name: &str, exe: bool, toml: Option<&str>| {
+            let folder = store.join(name);
+            std::fs::create_dir_all(folder.join("bin")).expect("folder");
+            if exe {
+                std::fs::write(folder.join("bin").join("larp.exe"), "MZ").expect("exe");
+            }
+            if let Some(text) = toml {
+                std::fs::write(folder.join(VERSION_FILE), text).expect("toml");
+            }
+        };
+        let good = |tag: &str, at: u64| {
+            format!("tag = \"{tag}\"\nbuild = \"Standard\"\nsaved_at = {at}\nbytes = 5\n")
+        };
+        make("good-old", true, Some(&good("v1", 100)));
+        make("good-new", true, Some(&good("v2", 200)));
+        make("no-exe", false, Some(&good("v3", 300)));
+        make("no-toml", true, None);
+        make("bad-toml", true, Some("tag = "));
+        make(
+            "wrong-build",
+            true,
+            Some("tag = \"v4\"\nbuild = \"Other\"\nsaved_at = 1\n"),
+        );
+        std::fs::write(store.join("stray.txt"), "x").expect("stray");
+        let kept = kept_versions(&home);
+        let tags: Vec<&str> = kept.iter().map(|k| k.tag.as_str()).collect();
+        assert_eq!(tags, ["v2", "v1"], "newest saved first");
+        assert_eq!(
+            (kept[0].build, kept[0].bytes, kept[0].saved_at),
+            (Flavor::Standard, 5, 200)
+        );
+    }
+
+    #[test]
+    fn a_failure_to_store_still_installs() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        install_version(dir.path(), &home, "v1");
+        user_things(&home);
+        // `.versions` is a file: no folder can be made in it.
+        std::fs::write(home.join(VERSIONS_DIR), "in the way").expect("a file");
+        let report = install_version(dir.path(), &home, "v2");
+        assert_eq!(report.kept_version, None);
+        let note = report.keep_note.expect("a note");
+        assert!(note.contains("could not keep the old version"), "{note}");
+        assert_eq!(read_installed(&home), Some(marker("v2")));
+        assert_eq!(read(home.join("bin").join("larp.exe")), "MZ v2");
+        assert!(!home.join(".old-bin").exists() && !home.join(".staging").exists());
+        assert_eq!(read(home.join(VERSIONS_DIR)), "in the way");
+        assert!(kept_versions(&home).is_empty());
+        assert_user_things(&home);
     }
 
     #[test]

@@ -1072,6 +1072,7 @@ pub fn setup_tab(
     compact: bool,
 ) -> bool {
     let mut save = larp_install::install_section(ui, &mut state.install, settings);
+    larp_install::versions_section(ui, &mut state.install, settings);
     nvidia_row(ui, state, settings);
     // A source build is updated here: its section opens by itself.
     let source_build = matches!(

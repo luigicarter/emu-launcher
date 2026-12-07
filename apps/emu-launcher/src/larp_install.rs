@@ -13,8 +13,8 @@ use eframe::egui;
 
 use crate::larp_location::{self as location, Candidate, Kind};
 use crate::larp_release::{
-    self as release, Action, Flavor, Included, Installed, Outcome, Progress, ReleaseError,
-    ReleaseInfo, SetupRequest, Stage,
+    self as release, Action, Flavor, Included, Installed, KeptVersion, Outcome, Progress,
+    ReleaseError, ReleaseInfo, SetupRequest, Stage,
 };
 use crate::settings::{self, GpuVendor, LarpBuild, Settings};
 use crate::style::{self, Tone};
@@ -154,6 +154,8 @@ struct Run {
     progress: Arc<Progress>,
     rx: Receiver<Result<Outcome, ReleaseError>>,
     log: Arc<Mutex<Vec<String>>>,
+    /// A switch to this kept version (no download), not an install.
+    switching: Option<String>,
 }
 
 /// What the "larp for this PC" part of the tab keeps.
@@ -176,6 +178,13 @@ pub struct InstallState {
     pub installed_exe: Option<PathBuf>,
     pub included: Option<Included>,
     home_seen: Option<PathBuf>,
+    /// The versions kept in the install folder (the newest saved first).
+    pub kept: Vec<KeptVersion>,
+    /// The tag of the kept version the user is asked to confirm a switch to.
+    pub confirm_switch: Option<String>,
+    /// larp.exe of the install runs (looked at once a second).
+    pub larp_running: bool,
+    running_checked: Option<std::time::Instant>,
     /// larp is a source build: the one-click download is not what updates it.
     pub source_active: bool,
     /// The check in flight was asked for by the user (an automatic one fails
@@ -223,9 +232,15 @@ impl InstallState {
         self.run.is_some()
     }
 
-    /// The running setup's stage and counts, for a progress bar.
+    /// The tag of the kept version a running switch puts back.
+    pub fn switching(&self) -> Option<&str> {
+        self.run.as_ref()?.switching.as_deref()
+    }
+
+    /// The running setup's stage and counts, for a progress bar (none for a
+    /// switch, which has no steps to count).
     pub fn progress(&self) -> Option<(Stage, u64, u64)> {
-        let run = self.run.as_ref()?;
+        let run = self.run.as_ref().filter(|run| run.switching.is_none())?;
         let (done, total) = run.progress.counts();
         Some((run.progress.stage(), done, total))
     }
@@ -262,6 +277,7 @@ impl InstallState {
             .as_ref()
             .and_then(|exe| exe.parent())
             .map(release::included_in);
+        self.kept = release::kept_versions(home);
     }
 
     /// Asks GitHub for the newest release of the chosen build (on a thread).
@@ -318,7 +334,74 @@ impl InstallState {
         }
         self.result = None;
         self.log.clear();
-        self.run = Some(Run { progress, rx, log });
+        self.run = Some(Run {
+            progress,
+            rx,
+            log,
+            switching: None,
+        });
+        true
+    }
+
+    /// Whether a switch to a kept version can start now, and if not, why
+    /// (for the buttons' hover text).
+    pub fn switch_blocked(&self) -> Option<&'static str> {
+        if self.larp_running {
+            Some("Close larp first")
+        } else if self.run.is_some() || self.pending_run {
+            Some("Wait until the update or setup has finished")
+        } else {
+            None
+        }
+    }
+
+    /// Puts the kept version `tag` back, on a thread (no download). Returns
+    /// false when it cannot start now.
+    pub fn start_switch(&mut self, settings: &Settings, tag: &str) -> bool {
+        if self.switch_blocked().is_some() || self.source_active {
+            return false;
+        }
+        let home = settings.larp_install_root();
+        let progress = Arc::new(Progress::default());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = channel();
+        {
+            let (log, tag) = (log.clone(), tag.to_string());
+            std::thread::spawn(move || {
+                let mut say = |line: &str| {
+                    if let Ok(mut log) = log.lock() {
+                        log.push(line.to_string());
+                    }
+                };
+                let result = release::switch_to_version(
+                    &home,
+                    &tag,
+                    &crate::settings::larp_ini::running_larp_images(),
+                )
+                .map(|report| {
+                    if let Some(note) = &report.keep_note {
+                        say(note);
+                    }
+                    // The Flags page lists the switches of the version now
+                    // installed; failing to save that list changes nothing.
+                    crate::larp_flags::refresh_saved_doc(&home, &report.tag, &mut say);
+                    Outcome::Restored {
+                        from: report.from.unwrap_or_default(),
+                        tag: report.tag,
+                    }
+                });
+                let _ = tx.send(result);
+            });
+        }
+        self.result = None;
+        self.log.clear();
+        self.message = None;
+        self.run = Some(Run {
+            progress,
+            rx,
+            log,
+            switching: Some(tag.to_string()),
+        });
         true
     }
 
@@ -416,6 +499,20 @@ impl InstallState {
         let stale = self
             .last_read
             .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
+        // Whether larp runs: once a second (never in the unit tests, which set
+        // `larp_running` themselves).
+        if !cfg!(test)
+            && self
+                .running_checked
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1))
+        {
+            self.running_checked = Some(std::time::Instant::now());
+            self.larp_running = settings::larp_ini::larp_busy(
+                false,
+                self.installed_exe.as_deref(),
+                &settings::larp_ini::running_larp_images(),
+            );
+        }
         if self.home_seen.as_deref() != Some(home.as_path()) || (stale && self.run.is_none()) {
             self.read_home(&home);
             self.home_seen = Some(home);
@@ -450,6 +547,14 @@ impl InstallState {
             match run.rx.try_recv() {
                 Ok(result) => {
                     self.finished_ok = result.is_ok();
+                    // The update pop-up must not offer again the version the
+                    // user just switched away from (a newer one still is).
+                    if let Ok(Outcome::Restored { from, .. }) = &result
+                        && !from.is_empty()
+                    {
+                        settings.larp_skipped_tag = Some(from.clone());
+                        save = true;
+                    }
                     self.result = Some(match result {
                         Ok(outcome) => Ok(outcome.summary()),
                         Err(error) => Err(calm_error(&error)),
@@ -844,7 +949,12 @@ pub fn install_section(
         // The one button, or the progress.
         let has_primary = matches!(kind, Kind::Package { .. } | Kind::Custom { .. });
         ui.add_space(6.0);
-        if let Some(run) = &state.run {
+        if let Some(tag) = state.switching() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                small(ui, format!("Switching to {tag}…"), Tone::Muted);
+            });
+        } else if let Some(run) = &state.run {
             let (done, total) = run.progress.counts();
             let stage = run.progress.stage();
             let mut bar = egui::ProgressBar::new(stage_fraction(stage, done, total).unwrap_or(0.0))
@@ -936,6 +1046,149 @@ pub fn install_section(
         }
     });
     save
+}
+
+// ---------------------------------------------------------------------------
+// Other versions on this PC.
+
+/// The empty state of the list of kept versions.
+pub const NO_KEPT_VERSIONS: &str = "When larp updates, the versions it replaces are kept here (the last 3), so you can switch back.";
+
+/// What the confirmation of a switch says under its title.
+pub const SWITCH_WARNING: &str = "Your saves, settings and shader cache stay. larp keeps every version's shaders in its cache, so this usually needs no rebuild.";
+
+/// "AMD" or "Standard", for a kept version's row.
+pub fn build_label(build: Flavor) -> &'static str {
+    match build {
+        Flavor::Amd => "AMD",
+        Flavor::Standard => "Standard",
+    }
+}
+
+/// A size in megabytes, for a kept version's row: `121 MB`.
+pub fn size_text(bytes: u64) -> String {
+    format!("{} MB", bytes.div_ceil(1_000_000))
+}
+
+/// The calendar date (`2026-12-05`) of unix seconds, for a clock that is
+/// `offset` seconds ahead of UTC.
+pub fn date_text(unix: u64, offset: i64) -> String {
+    let (year, month, day, ..) = release::utc_parts(i64::try_from(unix).unwrap_or(0) + offset);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// How far this PC's clock is ahead of UTC now, rounded to a quarter of an
+/// hour.
+fn local_offset() -> i64 {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    // SAFETY: `GetLocalTime` only fills in and returns a `SYSTEMTIME`.
+    let now = unsafe { GetLocalTime() };
+    let local = release::unix_from_utc(
+        i64::from(now.wYear),
+        u32::from(now.wMonth),
+        u32::from(now.wDay),
+        u32::from(now.wHour),
+        u32::from(now.wMinute),
+        u32::from(now.wSecond),
+    );
+    let diff = local - i64::try_from(crate::larp_update::unix_now()).unwrap_or(0);
+    (diff + 450).div_euclid(900) * 900
+}
+
+/// Draws "Other versions on this PC": the versions the launcher kept when
+/// larp was updated, each with a button that puts it back (after a
+/// confirmation). Only for a package install.
+pub fn versions_section(ui: &mut egui::Ui, state: &mut InstallState, settings: &Settings) {
+    if !matches!(
+        location::classify(settings),
+        Kind::Package { .. } | Kind::Custom { .. }
+    ) {
+        return;
+    }
+    let blocked = state.switch_blocked();
+    let offset = local_offset();
+    let kept = state.kept.clone();
+    let mut asked: Option<String> = None;
+    style::card(ui, "Other versions on this PC", |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        if kept.is_empty() {
+            small(ui, NO_KEPT_VERSIONS, Tone::Muted);
+            return;
+        }
+        for (index, version) in kept.iter().enumerate() {
+            if index > 0 {
+                style::divider(ui);
+            }
+            style::hover_row(ui, |ui| {
+                let width = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, style::ROW_HEIGHT),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let clicked = ui
+                            .add_enabled_ui(blocked.is_none(), |ui| {
+                                let button = style::secondary_button(ui, "Switch to");
+                                match blocked {
+                                    Some(reason) => button.on_disabled_hover_text(reason),
+                                    None => button,
+                                }
+                            })
+                            .inner
+                            .clicked();
+                        if clicked {
+                            asked = Some(version.tag.clone());
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.label(style::semibold(ui, version.tag.clone(), style::size::BODY));
+                            style::chip(ui, build_label(version.build), Tone::Muted);
+                            small(
+                                ui,
+                                format!(
+                                    "saved {} · {}",
+                                    date_text(version.saved_at, offset),
+                                    size_text(version.bytes)
+                                ),
+                                Tone::Muted,
+                            );
+                        });
+                    },
+                );
+            });
+        }
+    });
+    if asked.is_some() {
+        state.confirm_switch = asked;
+    }
+    // The confirmation.
+    if let Some(tag) = state.confirm_switch.clone() {
+        let mut answer: Option<bool> = None;
+        style::modal(ui.ctx(), egui::Id::unique("keep-versions-confirm"), |ui| {
+            style::modal_title(ui, &format!("Switch larp to {tag}?"));
+            ui.add(egui::Label::new(SWITCH_WARNING).wrap());
+            ui.add_space(6.0);
+            style::modal_buttons(ui, |ui| {
+                if ui
+                    .add_enabled_ui(blocked.is_none(), |ui| style::primary_button(ui, "Switch"))
+                    .inner
+                    .clicked()
+                {
+                    answer = Some(true);
+                }
+                if style::secondary_button(ui, "Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        match answer {
+            Some(true) => {
+                state.confirm_switch = None;
+                state.start_switch(settings, &tag);
+            }
+            Some(false) => state.confirm_switch = None,
+            None => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1432,6 +1685,7 @@ mod tests {
             progress,
             rx,
             log: Arc::new(Mutex::new(Vec::new())),
+            switching: None,
         });
         let text = drawn(&mut state, &mut settings);
         assert!(text.contains("Downloading 24 / 121 MB"), "{text}");
@@ -2045,6 +2299,7 @@ mod tests {
             progress: Arc::new(Progress::default()),
             rx,
             log: Arc::new(Mutex::new(Vec::new())),
+            switching: None,
         });
         state.tick(&mut settings, 7_100);
         assert_eq!(state.result, Some(Err(UNREACHABLE.to_string())));
@@ -2060,6 +2315,197 @@ mod tests {
                 got: "b".into()
             })
             .starts_with("the download is not the expected file")
+        );
+    }
+
+    /// A kept version, laid out the way the store keeps it.
+    fn keep(home: &Path, tag: &str, build: &str, saved_at: u64, bytes: u64) {
+        let folder = home.join(release::VERSIONS_DIR).join(tag);
+        std::fs::create_dir_all(folder.join("bin")).expect("bin");
+        std::fs::write(folder.join("bin").join("larp.exe"), format!("MZ {tag}")).expect("exe");
+        std::fs::write(
+            folder.join("version.toml"),
+            format!(
+                "tag = \"{tag}\"\nbuild = \"{build}\"\nsaved_at = {saved_at}\nbytes = {bytes}\n"
+            ),
+        )
+        .expect("version.toml");
+    }
+
+    /// Every text a headless pass of the kept versions draws.
+    fn drawn_versions(state: &mut InstallState, settings: &Settings) -> String {
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_string()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| collect(shape, out))
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut output = egui::FullOutput::default();
+        for _ in 0..2 {
+            output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                versions_section(ui, state, settings);
+            });
+            output.textures_delta.clear();
+        }
+        let mut lines = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut lines);
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn the_kept_versions_are_listed_with_a_switch_button_each() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let settings = settings_with_install(dir.path());
+        let home = settings.larp_home.clone().expect("home");
+        let mut state = InstallState::default();
+        state.tick(&mut settings.clone(), 0);
+        // None kept: the muted explanation, no buttons.
+        let text = drawn_versions(&mut state, &settings);
+        assert!(
+            text.lines().any(|l| l == "OTHER VERSIONS ON THIS PC"),
+            "{text}"
+        );
+        assert!(text.contains(NO_KEPT_VERSIONS), "{text}");
+        assert!(!text.contains("Switch to"), "{text}");
+        // Two kept, the newest saved first.
+        keep(&home, "v0.9.0-amd", "Amd", 1_780_000_000, 120_500_000);
+        keep(&home, "v0.8.0", "Standard", 1_770_000_000, 99_000_000);
+        state.tick(&mut settings.clone(), 0);
+        state.home_seen = None;
+        state.tick(&mut settings.clone(), 0);
+        assert_eq!(state.kept.len(), 2);
+        let text = drawn_versions(&mut state, &settings);
+        assert!(!text.contains(NO_KEPT_VERSIONS), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        let (new, old) = (
+            lines.iter().position(|l| *l == "v0.9.0-amd").expect("new"),
+            lines.iter().position(|l| *l == "v0.8.0").expect("old"),
+        );
+        assert!(new < old, "{text}");
+        assert!(
+            lines.contains(&"AMD") && lines.contains(&"Standard"),
+            "{text}"
+        );
+        assert!(
+            text.contains(" · 121 MB") && text.contains(" · 99 MB"),
+            "{text}"
+        );
+        assert!(
+            text.contains("saved 2026-05-") || text.contains("saved 2026-06-"),
+            "{text}"
+        );
+        assert_eq!(
+            lines.iter().filter(|l| **l == "Switch to").count(),
+            2,
+            "{text}"
+        );
+        // No larp install (a source build): nothing is drawn.
+        let none = Settings {
+            larp_home: Some(dir.path().join("elsewhere")),
+            ..Default::default()
+        };
+        assert_eq!(drawn_versions(&mut state, &none), "");
+    }
+
+    #[test]
+    fn the_dates_and_sizes_read_short() {
+        assert_eq!(date_text(0, 0), "1970-01-01");
+        assert_eq!(date_text(1_785_000_000, 0), "2026-07-25");
+        assert_eq!(date_text(1_785_000_000, 8 * 3600), "2026-07-26");
+        assert_eq!(size_text(121_000_000), "121 MB");
+        assert_eq!(size_text(120_000_001), "121 MB");
+        assert_eq!(build_label(Flavor::Amd), "AMD");
+        assert_eq!(build_label(Flavor::Standard), "Standard");
+    }
+
+    #[test]
+    fn a_switch_asks_first_and_is_blocked_while_larp_runs_or_a_setup_does() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut settings = settings_with_install(dir.path());
+        let home = settings.larp_home.clone().expect("home");
+        keep(&home, "v0.9.0-amd", "Amd", 1_780_000_000, 1_000_000);
+        let mut state = InstallState::default();
+        state.tick(&mut settings, 0);
+        assert_eq!(state.switch_blocked(), None);
+        // The confirmation.
+        state.confirm_switch = Some("v0.9.0-amd".into());
+        let text = drawn_versions(&mut state, &settings);
+        assert!(text.contains("Switch larp to v0.9.0-amd?"), "{text}");
+        assert!(text.contains(SWITCH_WARNING), "{text}");
+        assert!(text.lines().any(|l| l == "Switch"), "{text}");
+        assert!(text.lines().any(|l| l == "Cancel"), "{text}");
+        // larp runs: no switch, with the reason.
+        state.larp_running = true;
+        assert_eq!(state.switch_blocked(), Some("Close larp first"));
+        assert!(!state.start_switch(&settings, "v0.9.0-amd"));
+        assert!(!state.running());
+        state.larp_running = false;
+        // A setup runs: the same.
+        let (_tx, rx) = channel();
+        state.run = Some(Run {
+            progress: Arc::new(Progress::default()),
+            rx,
+            log: Arc::new(Mutex::new(Vec::new())),
+            switching: None,
+        });
+        assert!(state.switch_blocked().is_some());
+        assert!(!state.start_switch(&settings, "v0.9.0-amd"));
+        assert_eq!(read_tag(&home), "v1.0.0-amd");
+    }
+
+    fn read_tag(home: &Path) -> String {
+        release::read_installed(home).expect("installed").tag
+    }
+
+    #[test]
+    fn a_switch_runs_off_the_ui_thread_and_does_what_an_install_does_after() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut settings = settings_with_install(dir.path());
+        let home = settings.larp_home.clone().expect("home");
+        keep(&home, "v0.9.0-amd", "Amd", 1_780_000_000, 1_000_000);
+        std::fs::write(home.join("options.ini"), "my options").expect("options");
+        let mut state = InstallState::default();
+        state.tick(&mut settings, 0);
+        assert_eq!(state.kept.len(), 1);
+        assert!(state.start_switch(&settings, "v0.9.0-amd"));
+        assert_eq!(state.switching(), Some("v0.9.0-amd"));
+        assert!(state.progress().is_none(), "no progress bar for a switch");
+        let text = drawn(&mut state, &mut settings);
+        assert!(text.contains("Switching to v0.9.0-amd…"), "{text}");
+        let mut saved = false;
+        for _ in 0..500 {
+            saved |= state.tick(&mut settings, 9_000);
+            if !state.running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!state.running(), "the switch finished");
+        assert_eq!(
+            state.result,
+            Some(Ok("larp switched from v1.0.0-amd to v0.9.0-amd".to_string()))
+        );
+        // The same follow-ups as an install: the finish is flagged, the state
+        // is read again, and the pop-up does not offer the old tag again.
+        assert!(state.finished_ok);
+        assert!(saved);
+        assert_eq!(settings.larp_skipped_tag.as_deref(), Some("v1.0.0-amd"));
+        state.tick(&mut settings, 9_001);
+        assert_eq!(
+            state.installed.as_ref().map(|i| i.tag.as_str()),
+            Some("v0.9.0-amd")
+        );
+        let kept: Vec<&str> = state.kept.iter().map(|k| k.tag.as_str()).collect();
+        assert_eq!(kept, ["v1.0.0-amd"], "the one it left is kept now");
+        assert_eq!(
+            std::fs::read_to_string(home.join("options.ini")).expect("options"),
+            "my options"
         );
     }
 }

@@ -174,7 +174,7 @@ pub fn show(
     let larp: Option<ReleaseInfo> = larp_offer(install, settings).cloned();
     let forced = if updater.updating() {
         Some(Kind::Launcher)
-    } else if install.running() {
+    } else if install.running() && install.switching().is_none() {
         Some(Kind::Larp)
     } else {
         None
