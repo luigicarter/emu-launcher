@@ -263,6 +263,22 @@ impl NvState {
         self.setting.is_some()
     }
 
+    /// Tests that draw the page with a fake larp.exe: pretends the status is
+    /// being read for `exe`, so nothing runs the fake file (Windows raises a
+    /// "16-bit application" dialog for a file that is not a real program).
+    #[cfg(test)]
+    pub fn pretend_reading(&mut self, exe: Option<PathBuf>) {
+        if self.exe.is_none() {
+            self.exe = exe;
+        }
+        if self.status.is_none() && self.checking.is_none() {
+            let (sender, receiver) = channel();
+            // Never dropped, so the read never "ends".
+            std::mem::forget(sender);
+            self.checking = Some(receiver);
+        }
+    }
+
     /// Forgets the status (a new larp was installed): it is read again.
     pub fn invalidate(&mut self) {
         self.status = None;
@@ -766,10 +782,11 @@ mod tests {
         };
         state.tick(None);
         assert!(state.status.is_none() && !state.checking());
-        // A larp.exe that cannot run: the check ends as Unknown, on a thread.
+        // A larp.exe that is missing cannot run: the check ends as Unknown,
+        // on a thread. (A file that is not a real program is not written: it
+        // would raise a "16-bit application" dialog on a desktop.)
         let dir = tempfile::tempdir().expect("a temp dir");
         let exe = dir.path().join("larp.exe");
-        std::fs::write(&exe, b"not an exe").expect("a file");
         state.tick(Some(&exe));
         assert!(state.checking(), "the check was started");
         let deadline = Instant::now() + Duration::from_secs(20);

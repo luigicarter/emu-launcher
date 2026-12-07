@@ -1189,6 +1189,8 @@ mod tests {
                 _ => {}
             }
         }
+        // The fake larp.exe of the fixtures is never run by the NVIDIA check.
+        page.setup.nv.pretend_reading(settings.resolved_larp_exe());
         let ctx = egui::Context::default();
         let mut output = egui::FullOutput::default();
         // Three passes: egui lays panels and new areas out before painting.
