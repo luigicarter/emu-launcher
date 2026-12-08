@@ -11,6 +11,7 @@ use super::{
     LarpTextures, LarpUpscaler, LarpUpscalerQuality, Settings, truncate_middle,
 };
 use crate::gpu::AdapterInfo;
+use crate::larp_flags::{self as flags, FlagState};
 use crate::style::{self, Tone};
 
 /// What a click in [`path_rows`] asks the window to do.
@@ -158,13 +159,13 @@ fn offered<T: Copy + PartialEq>(choices: &[T], current: T, offer: impl Fn(T) -> 
 
 /// One option as a segmented control, or — `as_combo` — a drop-down.
 /// Returns whether the choice changed.
-fn choice<T: Copy + PartialEq>(
+fn choice<'a, T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     id: &str,
     as_combo: bool,
     current: &mut T,
     shown: &[T],
-    label: impl Fn(T) -> &'static str,
+    label: impl Fn(T) -> &'a str,
 ) -> bool {
     let mut changed = false;
     if as_combo {
@@ -337,6 +338,9 @@ pub struct Edits {
     pub launcher: bool,
     /// Writes for larp's settings.ini.
     pub ini: Vec<(&'static str, String)>,
+    /// The DLSS preset row was clicked: the new state of the user's
+    /// `LARP_DLSS_PRESET` flag (see [`DLSS_PRESET_FLAG`]).
+    pub dlss_preset: Option<FlagState>,
 }
 
 /// Draws larp's options. Display, the profile and quiet logs are the
@@ -354,6 +358,12 @@ pub struct Edits {
 /// stays shown, selected, with an orange note. `compact` is for the narrow
 /// window: every option a ComboBox. Below them the Memory group (common to
 /// every make): profile, textures and the quiet-logs switch.
+///
+/// The DLSS preset row after Reflex is a view over the user's own
+/// `LARP_DLSS_PRESET` flag (not a setting of its own): `preset` is the flag's
+/// state now, and a click is returned in [`Edits::dlss_preset`] for the caller
+/// to store (see [`graphics_options`]).
+#[allow(clippy::too_many_arguments)]
 pub fn options(
     ui: &mut egui::Ui,
     options: &mut LarpOptions,
@@ -362,8 +372,10 @@ pub fn options(
     nvidia: Option<bool>,
     compact: bool,
     part: Part,
+    preset: &FlagState,
 ) -> Edits {
     let mut changed = false;
+    let mut dlss_edit = None;
     let before = effective(options, file.ini);
     let mut view = before;
     let editable = file.editable();
@@ -481,6 +493,42 @@ pub fn options(
                     });
                 });
             }
+
+            // The DLSS preset (env-only in larp): on an NVIDIA card while
+            // DLSS can run, and on any other while a choice is stored (with
+            // the note). It is the user's flag, so it is not tied to larp's
+            // settings file.
+            let stored = DlssPreset::of(preset);
+            let dlss_runs = vendor == Some(GpuVendor::Nvidia)
+                && !matches!(view.upscaler, LarpUpscaler::Off | LarpUpscaler::Fsr);
+            if dlss_runs || stored != DlssPreset::Default {
+                style::divider(ui);
+                style::row(ui, "DLSS preset", |ui| {
+                    ui.vertical(|ui| {
+                        let extra = DlssPreset::extra_label(preset);
+                        let mut shown = DlssPreset::PICKS.to_vec();
+                        if stored == DlssPreset::Extra {
+                            shown.push(DlssPreset::Extra);
+                        }
+                        let mut picked = stored;
+                        choice(
+                            ui,
+                            "larp-dlss-preset",
+                            compact,
+                            &mut picked,
+                            &shown,
+                            |pick| pick.label(&extra),
+                        );
+                        if picked != stored {
+                            dlss_edit = Some(picked.state());
+                        }
+                        if note && stored != DlssPreset::Default {
+                            nvidia_note(ui, "DLSS preset", nvidia);
+                        }
+                        hint(ui, DLSS_PRESET_HINT);
+                    });
+                });
+            }
         }
         // The Memory group: larp's profile, the textures preset, then
         // the quiet-logs switch.
@@ -540,6 +588,97 @@ pub fn options(
         } else {
             Vec::new()
         },
+        dlss_preset: dlss_edit,
+    }
+}
+
+/// larp's switch for the DLSS model preset: read from the environment only
+/// (it is not an option of settings.ini), so the launcher's flag store holds
+/// it and the launch passes it like any flag the user set.
+pub const DLSS_PRESET_FLAG: &str = "LARP_DLSS_PRESET";
+
+/// What the DLSS preset row says under it.
+pub const DLSS_PRESET_HINT: &str = "The DLSS model larp asks NVIDIA for (LARP_DLSS_PRESET). K, L and M are the transformer models. larp reads it when it starts.";
+
+/// A choice of the DLSS preset row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DlssPreset {
+    /// Not set: larp uses preset M.
+    Default,
+    J,
+    K,
+    L,
+    M,
+    /// What the flag holds when it is none of the above (a letter or number
+    /// typed on the Flags page, or "Off (not passed)"): shown as the current
+    /// choice, so nothing changes until another one is picked.
+    Extra,
+}
+
+impl DlssPreset {
+    /// The choices that are always offered.
+    const PICKS: [DlssPreset; 5] = [
+        DlssPreset::Default,
+        DlssPreset::J,
+        DlssPreset::K,
+        DlssPreset::L,
+        DlssPreset::M,
+    ];
+
+    /// The choice a flag state is. A value is read the way larp reads it
+    /// (trimmed, the letter in either case); blank is the default.
+    fn of(state: &FlagState) -> DlssPreset {
+        match state {
+            FlagState::Default => DlssPreset::Default,
+            FlagState::Off => DlssPreset::Extra,
+            FlagState::Value(value) => {
+                let value = value.trim();
+                if value.is_empty() {
+                    return DlssPreset::Default;
+                }
+                DlssPreset::PICKS
+                    .into_iter()
+                    .find(|pick| pick.letter().is_some_and(|l| l.eq_ignore_ascii_case(value)))
+                    .unwrap_or(DlssPreset::Extra)
+            }
+        }
+    }
+
+    /// The letter this choice stores; none for the default and the extra one.
+    fn letter(self) -> Option<&'static str> {
+        match self {
+            DlssPreset::J => Some("J"),
+            DlssPreset::K => Some("K"),
+            DlssPreset::L => Some("L"),
+            DlssPreset::M => Some("M"),
+            DlssPreset::Default | DlssPreset::Extra => None,
+        }
+    }
+
+    /// The flag state this choice stores: the default clears the flag.
+    fn state(self) -> FlagState {
+        match self.letter() {
+            Some(letter) => FlagState::Value(letter.to_string()),
+            None => FlagState::Default,
+        }
+    }
+
+    /// What the extra choice reads for a flag state: "Custom: E" for a value,
+    /// the page's own words for "Off".
+    fn extra_label(state: &FlagState) -> String {
+        match state {
+            FlagState::Value(value) => format!("Custom: {}", value.trim()),
+            FlagState::Off => "Off (not passed)".to_string(),
+            FlagState::Default => String::new(),
+        }
+    }
+
+    fn label(self, extra: &str) -> &str {
+        match self {
+            DlssPreset::Default => "Default (M)",
+            DlssPreset::Extra => extra,
+            pick => pick.letter().unwrap_or_default(),
+        }
     }
 }
 
@@ -568,8 +707,21 @@ pub fn graphics_options(
         ini: session.ini(),
         larp_running: session.busy(),
     };
-    let edits = options(ui, &mut settings.larp, file, vendor, nvidia, false, part);
+    let preset = flags::state_of(settings, DLSS_PRESET_FLAG);
+    let edits = options(
+        ui,
+        &mut settings.larp,
+        file,
+        vendor,
+        nvidia,
+        false,
+        part,
+        &preset,
+    );
     save |= edits.launcher;
+    if let Some(state) = edits.dlss_preset {
+        save |= flags::set_state(settings, DLSS_PRESET_FLAG, state);
+    }
     if !edits.ini.is_empty() {
         let writes: Vec<(&str, String)> = edits
             .ini
@@ -766,13 +918,37 @@ mod tests {
         let before = saved;
         let ini =
             LarpIni::parse("[picture]\n; X. Y.\n; Values: default, 30, 40, 60.\nframe_rate = 40\n");
-        for (compact, vendor, nvidia) in [
-            (false, None, Some(false)),
-            (true, Some(GpuVendor::Amd), Some(false)),
-            (false, None, None),
-            (true, Some(GpuVendor::Nvidia), Some(true)),
-            (false, Some(GpuVendor::Other), Some(true)),
-            (false, Some(GpuVendor::Amd), Some(true)),
+        // The DLSS preset row too: not set, a letter, one the row has no
+        // button for, and "Off (not passed)".
+        for (compact, vendor, nvidia, preset) in [
+            (false, None, Some(false), FlagState::Default),
+            (true, Some(GpuVendor::Amd), Some(false), FlagState::Default),
+            (false, None, None, FlagState::Value("E".into())),
+            (
+                true,
+                Some(GpuVendor::Nvidia),
+                Some(true),
+                FlagState::Value("K".into()),
+            ),
+            (
+                false,
+                Some(GpuVendor::Nvidia),
+                Some(true),
+                FlagState::Value("E".into()),
+            ),
+            (true, Some(GpuVendor::Nvidia), Some(true), FlagState::Off),
+            (
+                false,
+                Some(GpuVendor::Other),
+                Some(true),
+                FlagState::Default,
+            ),
+            (
+                false,
+                Some(GpuVendor::Amd),
+                Some(true),
+                FlagState::Value("12".into()),
+            ),
         ] {
             let mut action = None;
             let mut changed = false;
@@ -790,13 +966,14 @@ mod tests {
                     nvidia,
                     compact,
                     Part::Graphics,
+                    &preset,
                 );
-                changed = edits.launcher || !edits.ini.is_empty();
+                changed = edits.launcher || !edits.ini.is_empty() || edits.dlss_preset.is_some();
             });
             // Nothing renders here; egui wants its texture changes handled.
             output.textures_delta.clear();
             assert_eq!(action, None);
-            assert!(!changed);
+            assert!(!changed, "{preset:?}");
         }
         assert_eq!(saved, before);
     }
@@ -818,6 +995,18 @@ mod tests {
         vendor: Option<GpuVendor>,
         nvidia: Option<bool>,
     ) -> String {
+        drawn_text_flag(options_in, file, vendor, nvidia, &FlagState::Default)
+    }
+
+    /// [`drawn_text_with`] with the state of the user's `LARP_DLSS_PRESET`
+    /// flag given.
+    fn drawn_text_flag(
+        options_in: LarpOptions,
+        file: IniView<'_>,
+        vendor: Option<GpuVendor>,
+        nvidia: Option<bool>,
+        preset: &FlagState,
+    ) -> String {
         fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
             match shape {
                 egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_string()),
@@ -830,8 +1019,26 @@ mod tests {
         let ctx = egui::Context::default();
         let mut saved = options_in;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            options(ui, &mut saved, file, vendor, nvidia, false, Part::Graphics);
-            options(ui, &mut saved, file, vendor, nvidia, false, Part::Memory);
+            options(
+                ui,
+                &mut saved,
+                file,
+                vendor,
+                nvidia,
+                false,
+                Part::Graphics,
+                preset,
+            );
+            options(
+                ui,
+                &mut saved,
+                file,
+                vendor,
+                nvidia,
+                false,
+                Part::Memory,
+                preset,
+            );
         });
         output.textures_delta.clear();
         let mut lines = Vec::new();
@@ -1002,6 +1209,315 @@ mod tests {
         // On NVIDIA nothing needs a note.
         let nvidia = drawn_text(saved, Some(GpuVendor::Nvidia), Some(true));
         assert!(!nvidia.contains("needs an NVIDIA"), "{nvidia}");
+    }
+
+    /// The lines of a drawn card, trimmed.
+    fn has_line(text: &str, wanted: &str) -> bool {
+        text.lines().any(|line| line.trim() == wanted)
+    }
+
+    /// The DLSS preset row shows on an NVIDIA card while DLSS can run (Auto
+    /// or DLSS), with the five choices and the hint; not on AMD with nothing
+    /// stored, not on NVIDIA with FSR or the upscaler off.
+    #[test]
+    fn the_dlss_preset_row_shows_on_nvidia_while_dlss_can_run() {
+        let nvidia = Some(GpuVendor::Nvidia);
+        for upscaler in [LarpUpscaler::GameDefault, LarpUpscaler::Dlss] {
+            let options_in = LarpOptions {
+                upscaler,
+                ..Default::default()
+            };
+            let text = drawn_text(options_in, nvidia, Some(true));
+            assert!(has_line(&text, "DLSS preset"), "{upscaler:?}\n{text}");
+            for choice in ["Default (M)", "J", "K", "L", "M"] {
+                assert!(has_line(&text, choice), "{choice}\n{text}");
+            }
+            assert!(text.contains(DLSS_PRESET_HINT), "{text}");
+            assert!(!text.contains("Custom"), "{text}");
+            assert!(!text.contains("needs an NVIDIA card"), "{text}");
+            // After the Reflex row, before the card's notes.
+            let at = |needle: &str| text.find(needle).expect(needle);
+            assert!(at("Reflex") < at("DLSS preset"), "{text}");
+            assert!(at("DLSS preset") < at(OPTIONS_NOTE), "{text}");
+        }
+        for upscaler in [LarpUpscaler::Fsr, LarpUpscaler::Off] {
+            let options_in = LarpOptions {
+                upscaler,
+                ..Default::default()
+            };
+            let text = drawn_text(options_in, nvidia, Some(true));
+            assert!(!text.contains("DLSS preset"), "{upscaler:?}\n{text}");
+            assert!(!text.contains(DLSS_PRESET_HINT), "{text}");
+        }
+        // The file's upscaler decides when there is one: FSR hides it, DLSS
+        // shows it, whatever the launcher's own field says.
+        let in_file = |upscaler: &str| {
+            let ini = LarpIni::parse(&ini_text("60", upscaler, "balanced", "default"));
+            drawn_text_with(
+                LarpOptions::default(),
+                IniView {
+                    ini: Some(&ini),
+                    larp_running: false,
+                },
+                nvidia,
+                Some(true),
+            )
+        };
+        assert!(!in_file("fsr").contains("DLSS preset"));
+        assert!(in_file("dlss").contains("DLSS preset"));
+        // AMD, another make and a card still being found: nothing stored,
+        // no row.
+        for (vendor, seen) in [
+            (Some(GpuVendor::Amd), Some(true)),
+            (Some(GpuVendor::Other), Some(true)),
+            (None, None),
+        ] {
+            let text = drawn_text(LarpOptions::default(), vendor, seen);
+            assert!(!text.contains("DLSS preset"), "{vendor:?}\n{text}");
+        }
+    }
+
+    /// A value the row has no button for (set on the Flags page) is shown as
+    /// the current choice, "Custom: <value>", on any card; and "Off (not
+    /// passed)" reads the way the Flags page says it.
+    #[test]
+    fn a_stored_dlss_preset_the_row_does_not_offer_is_shown_as_custom() {
+        let text_for = |vendor, seen, upscaler, preset: &FlagState| {
+            drawn_text_flag(
+                LarpOptions {
+                    upscaler,
+                    ..Default::default()
+                },
+                IniView::default(),
+                vendor,
+                seen,
+                preset,
+            )
+        };
+        let nvidia = Some(GpuVendor::Nvidia);
+        let e = FlagState::Value("E".into());
+        let text = text_for(nvidia, Some(true), LarpUpscaler::GameDefault, &e);
+        assert!(has_line(&text, "Custom: E"), "{text}");
+        assert!(
+            has_line(&text, "Default (M)") && has_line(&text, "M"),
+            "{text}"
+        );
+        // A number, and a value with blanks around it.
+        let twelve = FlagState::Value(" 12 ".into());
+        let text = text_for(nvidia, Some(true), LarpUpscaler::GameDefault, &twelve);
+        assert!(has_line(&text, "Custom: 12"), "{text}");
+        // Stored, it shows with FSR or the upscaler off too, so it is never
+        // hidden, and on an AMD card with the note.
+        for upscaler in [LarpUpscaler::Fsr, LarpUpscaler::Off] {
+            let text = text_for(nvidia, Some(true), upscaler, &e);
+            assert!(has_line(&text, "Custom: E"), "{upscaler:?}\n{text}");
+            assert!(!text.contains("needs an NVIDIA card"), "{text}");
+        }
+        let amd = text_for(
+            Some(GpuVendor::Amd),
+            Some(true),
+            LarpUpscaler::GameDefault,
+            &e,
+        );
+        assert!(has_line(&amd, "Custom: E"), "{amd}");
+        assert!(
+            amd.contains("DLSS preset needs an NVIDIA card; the card in use is not one."),
+            "{amd}"
+        );
+        let none = text_for(
+            Some(GpuVendor::Amd),
+            Some(false),
+            LarpUpscaler::GameDefault,
+            &FlagState::Value("K".into()),
+        );
+        assert!(
+            none.contains("DLSS preset needs an NVIDIA card; none was detected."),
+            "{none}"
+        );
+        // Still scanning: shown, nothing noted yet.
+        let scanning = text_for(None, None, LarpUpscaler::GameDefault, &e);
+        assert!(has_line(&scanning, "Custom: E"), "{scanning}");
+        assert!(!scanning.contains("needs an NVIDIA"), "{scanning}");
+        // A letter of the row is the current choice, in either case and with
+        // blanks (larp reads it so): no extra choice.
+        for stored in ["K", "k", " K "] {
+            let text = text_for(
+                nvidia,
+                Some(true),
+                LarpUpscaler::GameDefault,
+                &FlagState::Value(stored.into()),
+            );
+            assert!(!text.contains("Custom"), "{stored:?}\n{text}");
+        }
+        // Blank is as good as not set: the row is shown on NVIDIA only.
+        let blank = FlagState::Value("  ".into());
+        let text = text_for(
+            Some(GpuVendor::Amd),
+            Some(true),
+            LarpUpscaler::GameDefault,
+            &blank,
+        );
+        assert!(!text.contains("DLSS preset"), "{text}");
+        // Off.
+        let off = text_for(
+            nvidia,
+            Some(true),
+            LarpUpscaler::GameDefault,
+            &FlagState::Off,
+        );
+        assert!(has_line(&off, "Off (not passed)"), "{off}");
+    }
+
+    /// The choices map to the user's flag: the default clears it, a letter
+    /// stores that letter; what the flag holds maps back to the choice.
+    #[test]
+    fn the_dlss_preset_choices_map_to_the_flag_store() {
+        assert_eq!(DlssPreset::Default.state(), FlagState::Default);
+        for (pick, letter) in [
+            (DlssPreset::J, "J"),
+            (DlssPreset::K, "K"),
+            (DlssPreset::L, "L"),
+            (DlssPreset::M, "M"),
+        ] {
+            assert_eq!(pick.state(), FlagState::Value(letter.to_string()));
+            assert_eq!(DlssPreset::of(&pick.state()), pick);
+        }
+        assert_eq!(DlssPreset::of(&FlagState::Default), DlssPreset::Default);
+        assert_eq!(
+            DlssPreset::of(&FlagState::Value("E".into())),
+            DlssPreset::Extra
+        );
+        assert_eq!(
+            DlssPreset::of(&FlagState::Value("13".into())),
+            DlssPreset::Extra,
+            "the number of M is not rewritten"
+        );
+        assert_eq!(DlssPreset::of(&FlagState::Off), DlssPreset::Extra);
+        // It is the flag of the Flags page, applied by the launch like any
+        // the user set: not a switch the launcher sets itself.
+        assert!(crate::larp_flags::valid_name(DLSS_PRESET_FLAG));
+        assert!(crate::larp_flags::managed(DLSS_PRESET_FLAG).is_none());
+        assert_eq!(crate::larp_flags::owner_of(DLSS_PRESET_FLAG, None), None);
+    }
+
+    /// A headless click on a choice of the row comes back as the new state
+    /// of the flag, and the row changes nothing else.
+    #[test]
+    fn clicking_a_dlss_preset_choice_returns_the_new_flag_state() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let mut saved = LarpOptions::default();
+        let before = saved;
+        let run = |ctx: &egui::Context,
+                   saved: &mut LarpOptions,
+                   preset: &FlagState,
+                   events: Vec<Event>|
+         -> (Edits, Vec<(String, egui::Pos2, egui::Vec2)>) {
+            fn collect(
+                shape: &egui::epaint::Shape,
+                out: &mut Vec<(String, egui::Pos2, egui::Vec2)>,
+            ) {
+                match shape {
+                    egui::epaint::Shape::Text(text) => {
+                        out.push((text.galley.text().to_string(), text.pos, text.galley.size()))
+                    }
+                    egui::epaint::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|shape| collect(shape, out))
+                    }
+                    _ => {}
+                }
+            }
+            let mut edits = Edits::default();
+            let mut output = ctx.run_ui(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    edits = options(
+                        ui,
+                        saved,
+                        IniView::default(),
+                        Some(GpuVendor::Nvidia),
+                        Some(true),
+                        false,
+                        Part::Graphics,
+                        preset,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+            (edits, texts)
+        };
+        for (stored, label, want) in [
+            (FlagState::Default, "K", FlagState::Value("K".into())),
+            (
+                FlagState::Value("K".into()),
+                "Default (M)",
+                FlagState::Default,
+            ),
+            (
+                FlagState::Value("E".into()),
+                "L",
+                FlagState::Value("L".into()),
+            ),
+            (
+                FlagState::Value("E".into()),
+                "Default (M)",
+                FlagState::Default,
+            ),
+            (FlagState::Off, "J", FlagState::Value("J".into())),
+        ] {
+            // A first pass lays the row out (egui hits last pass's layout).
+            let (_, texts) = run(&ctx, &mut saved, &stored, Vec::new());
+            let (_, at, size) = texts
+                .iter()
+                .find(|(text, _, _)| text == label)
+                .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+                .clone();
+            let pos = at + size / 2.0;
+            let press = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let (edits, _) = run(
+                &ctx,
+                &mut saved,
+                &stored,
+                vec![Event::PointerMoved(pos), press(true), press(false)],
+            );
+            assert_eq!(edits.dlss_preset, Some(want), "{stored:?} -> {label}");
+            assert!(!edits.launcher && edits.ini.is_empty());
+        }
+        // Clicking the choice that is already current changes nothing.
+        let stored = FlagState::Value("K".into());
+        let (_, texts) = run(&ctx, &mut saved, &stored, Vec::new());
+        let (_, at, size) = texts
+            .iter()
+            .find(|(text, _, _)| text == "K")
+            .expect("K")
+            .clone();
+        let pos = at + size / 2.0;
+        let press = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let (edits, _) = run(
+            &ctx,
+            &mut saved,
+            &stored,
+            vec![Event::PointerMoved(pos), press(true), press(false)],
+        );
+        assert_eq!(edits.dlss_preset, None);
+        assert_eq!(saved, before);
     }
 
     /// A settings.ini shaped like larp's, for the six options.

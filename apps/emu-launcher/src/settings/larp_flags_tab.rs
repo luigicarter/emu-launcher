@@ -132,7 +132,9 @@ pub fn description_of(flag: Option<&Flag>, managed: Option<&Managed>) -> String 
 impl FlagsState {
     /// The list now loaded (the bundled one until the first look).
     pub fn catalog(&self) -> Catalog {
-        self.catalog.clone().unwrap_or_else(flags::bundled)
+        self.catalog
+            .clone()
+            .unwrap_or_else(|| flags::bundled_for(None))
     }
 
     /// Looks again at where the list comes from (when the folders changed or
@@ -893,7 +895,7 @@ pub fn flags_tab(
 mod tests {
     use super::super::larp_ini::tests::fixture;
     use super::*;
-    use crate::larp_flags::{bundled, parse};
+    use crate::larp_flags::{bundled_for, parse};
 
     fn texts(ui_fn: impl FnMut(&mut egui::Ui)) -> Vec<String> {
         fn collect(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
@@ -951,7 +953,7 @@ mod tests {
 
     #[test]
     fn rows_say_what_default_means_and_what_the_state_is() {
-        let sections = parse(flags::BUNDLED);
+        let sections = parse(flags::BUNDLED_STANDARD);
         let controls = sections
             .iter()
             .flat_map(|s| s.flags.iter())
@@ -987,14 +989,9 @@ mod tests {
             text.starts_with("From Display on the Launch tab."),
             "{text}"
         );
-        assert!(
-            text.contains("larp's note: Automatically enters Borderless"),
-            "{text}"
-        );
-        assert!(matches!(
-            control_of(Some(doc), display),
-            Control::Choices(_)
-        ));
+        assert!(text.contains("larp's note: Enters borderless"), "{text}");
+        // The documentation's own control is the one the row uses.
+        assert_eq!(control_of(Some(doc), display), doc.control());
         // Unknown names are free text.
         assert_eq!(
             control_of(None, None),
@@ -1014,7 +1011,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l == "List: bundled list (larp v1.1.2-amd)"),
+                .any(|l| l == "List: bundled list (larp v1.2.4)"),
             "{lines:?}"
         );
         assert!(
@@ -1176,10 +1173,10 @@ mod tests {
             ..Default::default()
         };
         let mut state = FlagsState::default();
-        assert_eq!(state.catalog(), bundled(), "before the first look");
+        assert_eq!(state.catalog(), bundled_for(None), "before the first look");
         let t0 = Instant::now();
         state.refresh(&settings, t0);
-        assert_eq!(state.catalog().source, bundled().source);
+        assert_eq!(state.catalog().source, bundled_for(None).source);
         // A saved list appears: found at the next look after two seconds.
         std::fs::write(
             home.join(flags::SAVED_NAME),
@@ -1189,7 +1186,7 @@ mod tests {
         state.refresh(&settings, t0 + Duration::from_millis(500));
         assert_eq!(
             state.catalog().source,
-            bundled().source,
+            bundled_for(None).source,
             "not looked at yet"
         );
         state.refresh(&settings, t0 + Duration::from_secs(3));
@@ -1273,10 +1270,16 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.iter().any(|l| l == "Open"), "{lines:?}");
-        assert!(
-            !lines.iter().any(|l| l.starts_with("larp default:")),
-            "no row: {lines:?}"
-        );
+        // The filter also finds two ordinary rows of the list
+        // (LARP_FSR_AUTO_EXPOSURE, LARP_FSR_PRE_EXPOSURE); LARP_EXPOSURE has
+        // none of its own.
+        let defaults = |lines: &[String]| {
+            lines
+                .iter()
+                .filter(|l| l.starts_with("larp default:"))
+                .count()
+        };
+        assert_eq!(defaults(&lines), 2, "no row: {lines:?}");
         // The loaded settings.ini decides when there is one: this one has no
         // Exposure option, so the flag is an ordinary row again.
         let ini = LarpIni::parse(&fixture("\n"));
@@ -1290,10 +1293,7 @@ mod tests {
             !lines.iter().any(|l| l.starts_with("Set in Game settings")),
             "{lines:?}"
         );
-        assert!(
-            lines.iter().any(|l| l.starts_with("larp default:")),
-            "{lines:?}"
-        );
+        assert_eq!(defaults(&lines), 3, "a row of its own now: {lines:?}");
     }
 
     #[test]

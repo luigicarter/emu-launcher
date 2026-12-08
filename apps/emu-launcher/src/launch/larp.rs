@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::LaunchSpec;
 use crate::gpu::AdapterInfo;
-use crate::larp_release::package_root;
+use crate::larp_release::{Flavor, package_root, read_installed};
 use crate::larp_update::{RUNTIME_HINT, copy_missing_runtime, package_bin};
 use crate::settings::larp_ini::{LarpIni, larp_data_dir_for_settings, larp_settings_path_in};
 use crate::settings::{LarpTextures, Settings};
@@ -82,26 +82,41 @@ pub fn larp_fsr_path(larp_exe: &Path, inherited: Option<&OsStr>) -> Option<PathB
 const LARP_HOST_MAX_WAVE_DEFAULT: &str = "32";
 
 /// The `LARP_HOST_MAX_WAVE` a launch adds: `32`, larp issue #39 (folded
-/// mouths on AMD cards). larp only accepts the value when it lies within the
-/// card's wave range (`host.rs`:1468-1471), so on NVIDIA (32 lanes) and other
-/// 32-lane cards it is the same as larp's default; it only changes AMD cards
-/// that report up to 64, where it fixes the faces. It changes larp's
-/// shader-cache key, so the first start after the launcher began passing it
-/// recompiles the shaders once. `None` when the launcher's own
-/// `LARP_HOST_MAX_WAVE` (`inherited_max_wave`) or `LARP_HOST_WAVE`
-/// (`inherited_wave`) is set and not empty: the user's choice stays.
+/// mouths on AMD cards), the AMD build's faces fix. Only larp's AMD build
+/// reads it at run time (it accepts the value within the card's wave range,
+/// so it only changes AMD cards that report up to 64, where it fixes the
+/// faces); the standard (NVIDIA) build ignores it and reads the card's wave
+/// size itself, and its shader-cache key uses the wave size it really runs
+/// with, so leaving it out changes nothing in the game and rebuilds no
+/// shaders. So it is added for the AMD build and when `build` (the installed
+/// package's, [`installed_build`]) is not known (a source build, no
+/// BUILD.txt or marker), and not for the standard build. The AMD build's
+/// shader-cache key changes with it, so the first start after the launcher
+/// began passing it recompiles the shaders once. `None` also when the
+/// launcher's own `LARP_HOST_MAX_WAVE` (`inherited_max_wave`) or
+/// `LARP_HOST_WAVE` (`inherited_wave`) is set and not empty: the user's
+/// choice stays.
 pub fn larp_host_max_wave(
     inherited_max_wave: Option<&OsStr>,
     inherited_wave: Option<&OsStr>,
+    build: Option<Flavor>,
 ) -> Option<(String, String)> {
     let set = |value: Option<&OsStr>| value.is_some_and(|value| !value.is_empty());
-    if set(inherited_max_wave) || set(inherited_wave) {
+    if build == Some(Flavor::Standard) || set(inherited_max_wave) || set(inherited_wave) {
         return None;
     }
     Some((
         "LARP_HOST_MAX_WAVE".to_string(),
         LARP_HOST_MAX_WAVE_DEFAULT.to_string(),
     ))
+}
+
+/// The build of the package `larp_exe` belongs to (its launcher marker, else
+/// its BUILD.txt, [`read_installed`]). `None` for a source build, any other
+/// larp.exe, or a package that says nothing.
+fn installed_build(larp_exe: Option<&Path>) -> Option<Flavor> {
+    let root = package_root(larp_exe?)?;
+    read_installed(&root).map(|installed| installed.build)
 }
 
 /// larp's own settings file as it is now, when there is one.
@@ -133,8 +148,9 @@ fn larp_file_textures(settings: &Settings, data_dir: Option<&Path>) -> Option<La
 /// the user has not set it ([`larp_shader_replace`]); `LARP_FSR_PATH` at the
 /// `fsr` folder beside larp.exe, only when it holds the FidelityFX loader
 /// and the user has not set it ([`larp_fsr_path`]); `LARP_HOST_MAX_WAVE=32`,
-/// the AMD face fix (larp issue #39), unless the user has set
-/// `LARP_HOST_MAX_WAVE` or `LARP_HOST_WAVE` ([`larp_host_max_wave`]); then
+/// the AMD build's face fix (larp issue #39), not with the standard (NVIDIA)
+/// build and not when the user has set `LARP_HOST_MAX_WAVE` or
+/// `LARP_HOST_WAVE` ([`larp_host_max_wave`]); then
 /// what settings.ini has no key for: the display mode, and `LARP_LOG=warn`
 /// ([`crate::settings::LarpOptions::to_env`]). The frame rate, upscaler,
 /// frame generation, Reflex and texture detail are not passed: larp reads
@@ -185,6 +201,7 @@ fn spec_in(settings: &Settings, data_dir: Option<&Path>) -> anyhow::Result<Launc
     let dlss = std::env::var_os("LARP_DLSS_PATH");
     let cache_dir = std::env::var_os("LARP_CACHE_DIR");
     let data_dir = std::env::var_os("LARP_DATA_DIR");
+    let build = installed_build(settings.resolved_larp_exe().as_deref());
     spec_full(
         &settings,
         &Inherited {
@@ -196,6 +213,7 @@ fn spec_in(settings: &Settings, data_dir: Option<&Path>) -> anyhow::Result<Launc
             cache_dir: cache_dir.as_deref(),
             data_dir: data_dir.as_deref(),
             ini: ini.as_ref(),
+            build,
         },
     )
 }
@@ -239,6 +257,9 @@ struct Inherited<'a> {
     /// larp's settings.ini as read, for the variables its options name (they
     /// are not flags: see [`crate::larp_flags::owner_of`]).
     ini: Option<&'a LarpIni>,
+    /// The build of the installed package ([`installed_build`]); `None` when
+    /// it is not known (the AMD face fix is then passed).
+    build: Option<Flavor>,
 }
 
 fn is_set(value: Option<&OsStr>) -> bool {
@@ -298,8 +319,9 @@ fn spec_full(settings: &Settings, inherited: &Inherited<'_>) -> anyhow::Result<L
 /// shader folder when larp would not find it (first), the FidelityFX and
 /// DLSS folders beside larp.exe when they are there, a package install's
 /// cache folder, the shared save folder (always, unless the user's own
-/// environment sets `LARP_DATA_DIR`), the AMD face fix unless the user chose
-/// a wave size, then the launcher's own options (display mode, quiet logs).
+/// environment sets `LARP_DATA_DIR`), the AMD build's face fix unless the
+/// package is the standard build or the user chose a wave size, then the
+/// launcher's own options (display mode, quiet logs).
 /// The folders beside larp.exe need `program` (larp.exe); without one there
 /// are none.
 fn auto_env(
@@ -339,7 +361,11 @@ fn auto_env(
     {
         env.push(("LARP_DATA_DIR".to_string(), shared.display().to_string()));
     }
-    env.extend(larp_host_max_wave(inherited.max_wave, inherited.wave));
+    env.extend(larp_host_max_wave(
+        inherited.max_wave,
+        inherited.wave,
+        inherited.build,
+    ));
     env.extend(settings.larp.to_env());
     env
 }
@@ -359,9 +385,10 @@ pub fn automatic_env(settings: &Settings) -> Vec<(String, String)> {
         var("LARP_CACHE_DIR"),
         var("LARP_DATA_DIR"),
     );
+    let program = settings.resolved_larp_exe();
     auto_env(
         settings,
-        settings.resolved_larp_exe().as_deref(),
+        program.as_deref(),
         &Inherited {
             shader: shader.as_deref(),
             fsr: fsr.as_deref(),
@@ -371,6 +398,7 @@ pub fn automatic_env(settings: &Settings) -> Vec<(String, String)> {
             cache_dir: cache_dir.as_deref(),
             data_dir: data_dir.as_deref(),
             ini: None,
+            build: installed_build(program.as_deref()),
         },
     )
 }
@@ -918,26 +946,27 @@ mod tests {
         }
     }
 
-    /// The AMD face fix (larp #39) is always passed, after the shader and FSR
-    /// pairs and before the options — unless the user's own environment sets
-    /// `LARP_HOST_MAX_WAVE` or `LARP_HOST_WAVE` (not empty).
+    /// The AMD face fix (larp #39) is passed (here: the build is not known),
+    /// after the shader and FSR pairs and before the options — unless the
+    /// user's own environment sets `LARP_HOST_MAX_WAVE` or `LARP_HOST_WAVE`
+    /// (not empty).
     #[test]
     fn the_amd_face_fix_is_passed_unless_the_user_chose_a_wave_size() {
         let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
         assert_eq!(
-            larp_host_max_wave(None, None),
+            larp_host_max_wave(None, None, None),
             Some(pair("LARP_HOST_MAX_WAVE", "32"))
         );
         // The user's own value of either variable: nothing added.
-        assert_eq!(larp_host_max_wave(Some(OsStr::new("64")), None), None);
-        assert_eq!(larp_host_max_wave(None, Some(OsStr::new("32"))), None);
+        assert_eq!(larp_host_max_wave(Some(OsStr::new("64")), None, None), None);
+        assert_eq!(larp_host_max_wave(None, Some(OsStr::new("32")), None), None);
         assert_eq!(
-            larp_host_max_wave(Some(OsStr::new("64")), Some(OsStr::new("64"))),
+            larp_host_max_wave(Some(OsStr::new("64")), Some(OsStr::new("64")), None),
             None
         );
         // An empty value is no choice.
         assert_eq!(
-            larp_host_max_wave(Some(OsStr::new("")), Some(OsStr::new(""))),
+            larp_host_max_wave(Some(OsStr::new("")), Some(OsStr::new("")), None),
             Some(pair("LARP_HOST_MAX_WAVE", "32"))
         );
         let (_dir, settings) = larp_fixture();
@@ -951,6 +980,114 @@ mod tests {
         // So does LARP_HOST_WAVE.
         let made = spec_with(&settings, None, None, None, Some(OsStr::new("32"))).expect("a spec");
         assert_eq!(made.env, [pair("LARP_DISPLAY_MODE", "borderless")]);
+    }
+
+    /// The face fix is the AMD build's: passed for the AMD build and when the
+    /// build is not known (a source build, no BUILD.txt), not for the
+    /// standard (NVIDIA) build, which reads the card's wave size itself. The
+    /// user's own value still wins in every case.
+    #[test]
+    fn the_face_fix_is_not_passed_with_the_standard_build() {
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let wave = |max: Option<&str>, wave: Option<&str>, build| {
+            larp_host_max_wave(max.map(OsStr::new), wave.map(OsStr::new), build)
+        };
+        assert_eq!(wave(None, None, Some(Flavor::Standard)), None);
+        assert_eq!(
+            wave(None, None, Some(Flavor::Amd)),
+            Some(pair("LARP_HOST_MAX_WAVE", "32"))
+        );
+        assert_eq!(
+            wave(None, None, None),
+            Some(pair("LARP_HOST_MAX_WAVE", "32"))
+        );
+        for build in [None, Some(Flavor::Amd), Some(Flavor::Standard)] {
+            assert_eq!(wave(Some("64"), None, build), None, "{build:?}");
+            assert_eq!(wave(None, Some("32"), build), None, "{build:?}");
+        }
+        // In the spec: only the build decides (the fixture's BUILD.txt is not
+        // read by `spec_full`; `spec_in` and `automatic_env` read it).
+        let (_dir, mut settings, _root) = package_fixture();
+        for (build, passed) in [
+            (None, true),
+            (Some(Flavor::Amd), true),
+            (Some(Flavor::Standard), false),
+        ] {
+            let inherited = Inherited {
+                build,
+                ..Default::default()
+            };
+            let made = spec_full(&settings, &inherited).expect("a spec");
+            assert_eq!(
+                value_of(&made, "LARP_HOST_MAX_WAVE").is_some(),
+                passed,
+                "{build:?}"
+            );
+        }
+        // The user's own value from the Flags page is applied even with the
+        // standard build (the page's own choice stays the user's); and so is
+        // the environment's, which is inherited untouched.
+        settings
+            .larp_flags
+            .insert("LARP_HOST_MAX_WAVE".into(), "64".into());
+        let standard = Inherited {
+            build: Some(Flavor::Standard),
+            ..Default::default()
+        };
+        let made = spec_full(&settings, &standard).expect("a spec");
+        assert_eq!(value_of(&made, "LARP_HOST_MAX_WAVE").as_deref(), Some("64"));
+    }
+
+    /// The build comes from the package larp.exe belongs to: the launcher's
+    /// marker, else BUILD.txt (the LarpCity first line too); a source build
+    /// or no larp.exe says nothing. The launch's own spec and the Flags
+    /// page's "Automatic:" list follow it.
+    #[test]
+    fn the_installed_build_decides_the_face_fix_in_the_launch_and_the_page() {
+        let own = std::env::var_os("LARP_HOST_MAX_WAVE").is_some()
+            || std::env::var_os("LARP_HOST_WAVE").is_some();
+        let (_dir, settings, root) = package_fixture();
+        let exe = settings.resolved_larp_exe().expect("the package's exe");
+        let passes = |settings: &Settings| {
+            let made = build_spec(settings).expect("a spec");
+            let auto = automatic_env(settings);
+            assert_eq!(
+                made.env.iter().any(|(k, _)| k == "LARP_HOST_MAX_WAVE"),
+                auto.iter().any(|(k, _)| k == "LARP_HOST_MAX_WAVE"),
+                "the page and the launch agree"
+            );
+            auto.iter().any(|(k, _)| k == "LARP_HOST_MAX_WAVE")
+        };
+        // The AMD package of the fixture.
+        assert_eq!(installed_build(Some(&exe)), Some(Flavor::Amd));
+        assert!(own || passes(&settings));
+        // A standard (NVIDIA) package, by its LarpCity BUILD.txt.
+        std::fs::write(
+            root.join("BUILD.txt"),
+            "LarpCity v1.2.4 - Windows NVIDIA (UPDATE)\n",
+        )
+        .expect("build");
+        assert_eq!(installed_build(Some(&exe)), Some(Flavor::Standard));
+        assert!(own || !passes(&settings));
+        // The launcher's marker wins over BUILD.txt.
+        let marker = |build| crate::larp_release::Installed {
+            tag: "v1.2.4".into(),
+            build,
+            asset: String::new(),
+            sha256: String::new(),
+            installed_at: 0,
+        };
+        crate::larp_release::write_marker(&root, &marker(Flavor::Amd)).expect("marker");
+        assert_eq!(installed_build(Some(&exe)), Some(Flavor::Amd));
+        assert!(own || passes(&settings));
+        // A package that says nothing, a source build and no larp.exe at all.
+        std::fs::remove_file(root.join("BUILD.txt")).expect("rm");
+        std::fs::remove_file(root.join(crate::larp_release::MARKER_NAME)).expect("rm");
+        assert_eq!(installed_build(Some(&exe)), None);
+        let (_d2, source, _release) = package_and_source();
+        let source_exe = source.resolved_larp_exe().expect("a source build's exe");
+        assert_eq!(installed_build(Some(&source_exe)), None);
+        assert_eq!(installed_build(None), None);
     }
 
     /// The command that would be run sets only the spec's environment (the

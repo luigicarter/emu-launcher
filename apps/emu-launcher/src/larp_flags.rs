@@ -5,10 +5,14 @@
 //! [`crate::settings::larp_flags_tab`]); the launch applies the user's flags
 //! in [`crate::launch::larp`].
 //!
-//! The bundled list, `assets/larp-environment-variables.md`, is larp's
-//! documentation at tag v1.1.2-amd
-//! (<https://raw.githubusercontent.com/larpcity/larp/v1.1.2-amd/docs/environment-variables.md>),
-//! copied verbatim; larp is GPL-3.0-or-later, and so is this launcher.
+//! Two lists are bundled, one per build, in `assets/`: larp's documentation
+//! at tag v1.2.4, the standard (NVIDIA) build
+//! (<https://raw.githubusercontent.com/larpcity/larp/v1.2.4/docs/environment-variables.md>,
+//! `larp-environment-variables-v1.2.4.md`), and at tag v1.2.4-amd, the AMD
+//! build
+//! (<https://raw.githubusercontent.com/larpcity/larp/v1.2.4-amd/docs/environment-variables.md>,
+//! `larp-environment-variables-v1.2.4-amd.md`). Both are copied verbatim, as
+//! served; larp is GPL-3.0-or-later, and so is this launcher.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,10 +21,16 @@ use crate::larp_release as release;
 use crate::settings::Settings;
 use crate::settings::larp_ini::LarpIni;
 
-/// larp's documentation of its switches at the tag the bundled copy is from.
-pub const BUNDLED: &str = include_str!("../assets/larp-environment-variables.md");
-/// The tag [`BUNDLED`] is from.
-pub const BUNDLED_TAG: &str = "v1.1.2-amd";
+/// larp's documentation of its switches for the standard (NVIDIA) build, at
+/// the tag [`BUNDLED_STANDARD_TAG`].
+pub const BUNDLED_STANDARD: &str = include_str!("../assets/larp-environment-variables-v1.2.4.md");
+/// The tag [`BUNDLED_STANDARD`] is from.
+pub const BUNDLED_STANDARD_TAG: &str = "v1.2.4";
+/// larp's documentation of its switches for the AMD build, at the tag
+/// [`BUNDLED_AMD_TAG`].
+pub const BUNDLED_AMD: &str = include_str!("../assets/larp-environment-variables-v1.2.4-amd.md");
+/// The tag [`BUNDLED_AMD`] is from.
+pub const BUNDLED_AMD_TAG: &str = "v1.2.4-amd";
 /// The file the launcher saves a release's documentation in, in larp's home.
 pub const SAVED_NAME: &str = ".emu-launcher-flags.md";
 /// The documentation's path inside larp's source repository.
@@ -167,6 +177,7 @@ pub fn choices_of(values: &str) -> Option<Vec<String>> {
     let literal = |token: &String| {
         !token.is_empty()
             && !token.starts_with('<')
+            && !token.starts_with('#')
             && !token.contains("..")
             && !token.contains(char::is_whitespace)
     };
@@ -241,7 +252,7 @@ pub fn parse(doc: &str) -> Vec<Section> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalog {
     pub sections: Vec<Section>,
-    /// "larp's docs for v1.1.2-amd", "bundled list (larp v1.1.2-amd)", …
+    /// "larp's docs for v1.2.4-amd", "bundled list (larp v1.2.4)", …
     pub source: String,
 }
 
@@ -263,18 +274,25 @@ impl Catalog {
     }
 }
 
-/// The list bundled in the launcher.
-pub fn bundled() -> Catalog {
+/// The list bundled in the launcher for a build: the AMD build's for
+/// [`release::Flavor::Amd`], the standard (NVIDIA) build's for
+/// [`release::Flavor::Standard`] and when the build is not known.
+pub fn bundled_for(flavor: Option<release::Flavor>) -> Catalog {
+    let (doc, tag) = match flavor {
+        Some(release::Flavor::Amd) => (BUNDLED_AMD, BUNDLED_AMD_TAG),
+        Some(release::Flavor::Standard) | None => (BUNDLED_STANDARD, BUNDLED_STANDARD_TAG),
+    };
     Catalog {
-        sections: parse(BUNDLED),
-        source: format!("bundled list (larp {BUNDLED_TAG})"),
+        sections: parse(doc),
+        source: format!("bundled list (larp {tag})"),
     }
 }
 
 /// The list to show, in this order: the documentation of a source clone
 /// (`<repo>\docs\environment-variables.md`), the copy the launcher saved in
-/// larp's home for the installed release, the bundled list. A file that is
-/// not there or has no switches in it is skipped.
+/// larp's home for the installed release, the bundled list of the installed
+/// build (the standard one when none is known). A file that is not there or
+/// has no switches in it is skipped.
 pub fn catalog_for(repo: Option<&Path>, home: &Path) -> Catalog {
     let parsed = |path: &Path| {
         let sections = parse(&std::fs::read_to_string(path).ok()?);
@@ -295,7 +313,7 @@ pub fn catalog_for(repo: Option<&Path>, home: &Path) -> Catalog {
         };
         return Catalog { sections, source };
     }
-    bundled()
+    bundled_for(release::read_installed(home).map(|installed| installed.build))
 }
 
 /// A release tag as it may be put in a URL (letters, digits, `.`, `-`, `_`).
@@ -414,7 +432,7 @@ impl Managed {
 pub const MANAGED: [Managed; 8] = [
     Managed {
         name: "LARP_HOST_MAX_WAVE",
-        summary: "The AMD faces and water fix (larp issue #39): limits the shader wave size to 32 lanes. larp only accepts it within the card's range, so it changes nothing on 32-lane cards. Changing it recompiles larp's shaders once.",
+        summary: "The AMD build's faces and water fix (larp issue #39): limits the shader wave size to 32 lanes. Only larp's AMD build reads it, within the card's range; it is not passed with the standard (NVIDIA) build, which reads the card's wave size itself. Changing it recompiles larp's shaders once.",
         hint: "<lanes> (e.g. 32)",
     },
     Managed {
@@ -826,6 +844,7 @@ mod tests {
             "`200..10000`",
             "float (e.g. `1.0`, `1.5`)",
             "`RRGGBB` hex or `off`",
+            "`#RRGGBB`, `off`, `blue`",
             "`low`, `medium`, `high`, `max`, `<1..32>`",
             "`0`, `<1..1024>`",
             "`<hash1>,<hash2>`",
@@ -838,95 +857,130 @@ mod tests {
     }
 
     #[test]
-    fn the_bundled_list_parses_into_its_three_sections() {
-        let sections = parse(BUNDLED);
-        let titles: Vec<&str> = sections.iter().map(|s| s.title.as_str()).collect();
-        assert_eq!(
-            titles,
-            [
-                "Input, Mouse & DualSense",
-                "Display, HDR, Upscaling & Frame Generation",
-                "Mods, AMD Workarounds, Performance & Diagnostics",
-            ]
-        );
-        let total: usize = sections.iter().map(|s| s.flags.len()).sum();
-        assert!(total >= 50, "{total} flags");
-        let per_section: Vec<usize> = sections.iter().map(|s| s.flags.len()).collect();
-        assert_eq!(per_section, [10, 21, 19], "the snapshot's three tables");
-        // Every row is a LARP_ name and none is a row of the CLI table.
-        for section in &sections {
-            for flag in &section.flags {
-                assert!(valid_name(&flag.name), "{}", flag.name);
-                assert!(!flag.description.is_empty(), "{}", flag.name);
-                assert!(!flag.name.contains("larp.exe"), "{}", flag.name);
+    fn the_bundled_lists_parse_into_their_three_sections() {
+        // (the document, its build, the rows of its three tables)
+        for (doc, which, rows) in [
+            (BUNDLED_STANDARD, "standard", [18, 46, 69]),
+            (BUNDLED_AMD, "AMD", [18, 47, 80]),
+        ] {
+            let sections = parse(doc);
+            let titles: Vec<&str> = sections.iter().map(|s| s.title.as_str()).collect();
+            assert_eq!(
+                titles,
+                [
+                    "Input, Mouse & DualSense",
+                    "Display, HDR, Upscaling & Frame Generation",
+                    "Mods, AMD Workarounds, Performance & Diagnostics",
+                ],
+                "{which}"
+            );
+            let per_section: Vec<usize> = sections.iter().map(|s| s.flags.len()).collect();
+            assert!(
+                per_section.iter().all(|&count| count > 10),
+                "{which}: {per_section:?}"
+            );
+            let total: usize = per_section.iter().sum();
+            assert!(total >= 100, "{which}: {total} flags");
+            assert_eq!(per_section, rows, "{which}: the snapshot's three tables");
+            // Every row is a LARP_ name and none is a row of the CLI table.
+            for section in &sections {
+                for flag in &section.flags {
+                    assert!(valid_name(&flag.name), "{which}: {}", flag.name);
+                    assert!(!flag.description.is_empty(), "{which}: {}", flag.name);
+                    assert!(!flag.name.contains("larp.exe"), "{which}: {}", flag.name);
+                }
             }
-        }
-        let names: Vec<&str> = sections
-            .iter()
-            .flat_map(|s| s.flags.iter().map(|f| f.name.as_str()))
-            .collect();
-        let mut unique = names.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), names.len(), "no flag twice");
-        assert!(
-            !names.contains(&"LARP_GAME_DIR"),
-            "the CLI table's names are not rows"
-        );
-        // The choices.
-        let controls = find(&sections, "LARP_CONTROLS").control();
-        assert_eq!(
-            controls,
-            Control::Choices(vec!["auto".into(), "mnk".into(), "pad".into()])
-        );
-        assert_eq!(find(&sections, "LARP_CONTROLS").default_text(), "auto");
-        assert_eq!(
-            find(&sections, "LARP_FG_BACKEND").control(),
-            Control::Choices(vec!["ngx".into(), "streamline".into()])
-        );
-        assert_eq!(
-            find(&sections, "LARP_PIPELINE_WAIT_MS").control(),
-            Control::Text {
-                hint: "<ms> (e.g. 8)".into()
-            }
-        );
-        assert_eq!(
-            find(&sections, "LARP_PIPELINE_WAIT_MS").default_text(),
-            "0 (off)"
-        );
-        assert_eq!(
-            find(&sections, "LARP_D3D12_DRED").control(),
-            Control::Choices(vec!["1".into()])
-        );
-        assert_eq!(
-            find(&sections, "LARP_FG_PACE_MADE").control(),
-            Control::Choices(vec!["0".into()])
-        );
-        assert_eq!(
-            find(&sections, "LARP_FG_HUDLESS").control(),
-            Control::Choices(vec!["0".into()])
-        );
-        assert_eq!(
-            find(&sections, "LARP_CVV").control(),
-            Control::Choices(vec!["0".into(), "1".into(), "off".into(), "on".into()])
-        );
-        assert!(matches!(
-            find(&sections, "LARP_DS_LIGHTBAR").control(),
-            Control::Text { .. }
-        ));
-        // A section's own flags.
-        assert!(
-            flags_of(&sections, "Input, Mouse & DualSense")
-                .flags
+            let names: Vec<&str> = sections
                 .iter()
-                .any(|f| f.name == "LARP_MOUSE_SENS")
-        );
-        // Descriptions keep their pipes and lose their backticks as text.
-        assert!(
-            !find(&sections, "LARP_CONTROLS")
-                .description_text()
-                .contains('`')
-        );
+                .flat_map(|s| s.flags.iter().map(|f| f.name.as_str()))
+                .collect();
+            let mut unique = names.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), names.len(), "{which}: no flag twice");
+            // The CLI table names LARP_GAME_DIR in a description; the one row
+            // is the variables table's.
+            assert_eq!(
+                names
+                    .iter()
+                    .filter(|name| **name == "LARP_GAME_DIR")
+                    .count(),
+                1,
+                "{which}: the CLI table's names are not rows"
+            );
+            // The choices.
+            let controls = find(&sections, "LARP_CONTROLS").control();
+            assert_eq!(
+                controls,
+                Control::Choices(vec!["auto".into(), "mnk".into(), "pad".into()]),
+                "{which}"
+            );
+            assert_eq!(find(&sections, "LARP_CONTROLS").default_text(), "auto");
+            // A cell with a parenthesised alias or prose around its spans is
+            // free text, with the cell as the hint.
+            assert_eq!(
+                find(&sections, "LARP_FG_BACKEND").control(),
+                Control::Text {
+                    hint: "ngx, streamline (sl)".into()
+                },
+                "{which}"
+            );
+            assert_eq!(
+                find(&sections, "LARP_PIPELINE_WAIT_MS").control(),
+                Control::Text {
+                    hint: "<ms> (e.g. 8)".into()
+                },
+                "{which}"
+            );
+            assert_eq!(
+                find(&sections, "LARP_PIPELINE_WAIT_MS").default_text(),
+                "0 (off)"
+            );
+            assert_eq!(
+                find(&sections, "LARP_D3D12_DRED").control(),
+                Control::Text {
+                    hint: "0, 1 (and the other words LARP_D3D12_DEBUG takes)".into()
+                },
+                "{which}"
+            );
+            assert_eq!(
+                find(&sections, "LARP_FG_PACE_MADE").control(),
+                Control::Choices(vec!["0".into()]),
+                "{which}"
+            );
+            assert_eq!(
+                find(&sections, "LARP_FG_HUDLESS").control(),
+                Control::Choices(vec!["0".into()]),
+                "{which}"
+            );
+            assert_eq!(
+                find(&sections, "LARP_CVV").control(),
+                Control::Choices(vec!["0".into(), "1".into(), "off".into(), "on".into()]),
+                "{which}"
+            );
+            assert!(
+                matches!(
+                    find(&sections, "LARP_DS_LIGHTBAR").control(),
+                    Control::Text { .. }
+                ),
+                "{which}"
+            );
+            // A section's own flags.
+            assert!(
+                flags_of(&sections, "Input, Mouse & DualSense")
+                    .flags
+                    .iter()
+                    .any(|f| f.name == "LARP_MOUSE_SENS"),
+                "{which}"
+            );
+            // Descriptions keep their pipes and lose their backticks as text.
+            assert!(
+                !find(&sections, "LARP_CONTROLS")
+                    .description_text()
+                    .contains('`'),
+                "{which}"
+            );
+        }
     }
 
     #[test]
@@ -959,9 +1013,9 @@ mod tests {
         std::fs::create_dir_all(&home).expect("home");
         // Nothing: the bundle.
         let none = catalog_for(Some(&repo), &home);
-        assert_eq!(none, bundled());
-        assert_eq!(none.source, "bundled list (larp v1.1.2-amd)");
-        assert!(none.count() >= 50);
+        assert_eq!(none, bundled_for(None));
+        assert_eq!(none.source, "bundled list (larp v1.2.4)");
+        assert!(none.count() >= 100);
         // A saved file, with the installed tag from the marker.
         std::fs::write(home.join(SAVED_NAME), SMALL_DOC).expect("saved");
         std::fs::write(home.join("BUILD.txt"), "larp v1.1.2 [NVIDIA] - x\n").expect("build");
@@ -995,12 +1049,51 @@ mod tests {
             catalog_for(Some(&repo), &home).source,
             "larp's docs for v1.1.2"
         );
-        // A saved file that lists nothing falls back to the bundle.
+        // A saved file that lists nothing falls back to the bundle of the
+        // installed build (here the standard one, from BUILD.txt).
         std::fs::write(home.join(SAVED_NAME), "garbage").expect("garbage");
         assert_eq!(
             catalog_for(None, &home).source,
-            "bundled list (larp v1.1.2-amd)"
+            "bundled list (larp v1.2.4)"
         );
+        // An AMD package gets the AMD build's list; a LarpCity BUILD.txt
+        // (since v1.2.4) counts as well.
+        std::fs::write(
+            home.join("BUILD.txt"),
+            "LarpCity v1.2.4-amd - Windows AMD [Test] (FULL)
+",
+        )
+        .expect("amd build");
+        assert_eq!(
+            catalog_for(None, &home).source,
+            "bundled list (larp v1.2.4-amd)"
+        );
+        std::fs::write(
+            home.join("BUILD.txt"),
+            "LarpCity v1.2.4 - Windows NVIDIA (UPDATE)
+",
+        )
+        .expect("nvidia build");
+        assert_eq!(
+            catalog_for(None, &home).source,
+            "bundled list (larp v1.2.4)"
+        );
+    }
+
+    #[test]
+    fn each_build_gets_its_own_bundled_list() {
+        let standard = bundled_for(None);
+        assert_eq!(standard, bundled_for(Some(release::Flavor::Standard)));
+        assert_eq!(standard.source, "bundled list (larp v1.2.4)");
+        let amd = bundled_for(Some(release::Flavor::Amd));
+        assert_eq!(amd.source, "bundled list (larp v1.2.4-amd)");
+        assert!(amd.flag("LARP_ANTILAG2").is_some(), "the AMD list has it");
+        assert!(
+            standard.flag("LARP_ANTILAG2").is_none(),
+            "the standard list has not"
+        );
+        assert!(standard.flag("LARP_REFLEX").is_some());
+        assert!(standard.count() > 100 && amd.count() > standard.count());
     }
 
     #[test]
@@ -1015,15 +1108,15 @@ mod tests {
         let failed = fetch_and_save(&home, "v1.1.2", &|_| Err("offline".to_string()));
         assert_eq!(failed, Err("offline".to_string()));
         // The real document: saved verbatim, no temporary left.
-        let count = fetch_and_save(&home, "v1.1.2-amd", &|tag| {
-            assert_eq!(tag, "v1.1.2-amd");
-            Ok(BUNDLED.to_string())
+        let count = fetch_and_save(&home, "v1.2.4-amd", &|tag| {
+            assert_eq!(tag, "v1.2.4-amd");
+            Ok(BUNDLED_AMD.to_string())
         })
         .expect("saved");
-        assert!(count >= 50);
+        assert!(count >= 100);
         assert_eq!(
             std::fs::read_to_string(home.join(SAVED_NAME)).expect("file"),
-            BUNDLED
+            BUNDLED_AMD
         );
         assert!(!home.join(format!("{SAVED_NAME}.part")).exists());
         // In the unit tests the real fetch is off, and its failure is only a log line.
@@ -1049,7 +1142,16 @@ mod tests {
         assert_eq!(wants_fetch(&home), None, "no tag known");
         std::fs::write(home.join("BUILD.txt"), "larp v1.1.2-amd [AMD] - x\n").expect("build");
         assert_eq!(wants_fetch(&home).as_deref(), Some("v1.1.2-amd"));
-        std::fs::write(home.join(SAVED_NAME), BUNDLED).expect("saved");
+        // A package with a LarpCity BUILD.txt (v1.2.4 on) and no launcher
+        // marker is a known install too, so its list is fetched.
+        std::fs::write(
+            home.join("BUILD.txt"),
+            "LarpCity v1.2.4 - Windows NVIDIA (UPDATE)
+",
+        )
+        .expect("build");
+        assert_eq!(wants_fetch(&home).as_deref(), Some("v1.2.4"));
+        std::fs::write(home.join(SAVED_NAME), BUNDLED_AMD).expect("saved");
         assert_eq!(wants_fetch(&home), None, "already saved");
         assert!(safe_tag("v1.1.2-amd") && !safe_tag("../x") && !safe_tag("a b") && !safe_tag(""));
     }
@@ -1139,7 +1241,7 @@ mod tests {
     #[test]
     fn custom_flags_need_a_valid_name_and_a_value_and_are_listed_apart() {
         let mut settings = Settings::default();
-        let catalog = bundled();
+        let catalog = bundled_for(None);
         assert!(add_custom(&mut settings, "larp_x", "1", None).is_err());
         assert!(add_custom(&mut settings, "LARP_", "1", None).is_err());
         assert!(add_custom(&mut settings, "LARP_X Y", "1", None).is_err());
@@ -1211,14 +1313,17 @@ mod tests {
             ]
         );
         assert!(names.iter().all(|name| valid_name(name)));
-        // The list does hit the documentation: LARP_EXPOSURE is a row of it.
-        let catalog = bundled();
-        let hits: Vec<&str> = names
-            .iter()
-            .copied()
-            .filter(|name| catalog.flag(name).is_some())
-            .collect();
-        assert_eq!(hits, ["LARP_EXPOSURE"]);
+        // The list does hit the documentation: every one of them is a row of
+        // both bundled lists (the v1.1.2-amd list had only LARP_EXPOSURE).
+        for flavor in [None, Some(release::Flavor::Amd)] {
+            let catalog = bundled_for(flavor);
+            let hits: Vec<&str> = names
+                .iter()
+                .copied()
+                .filter(|name| catalog.flag(name).is_some())
+                .collect();
+            assert_eq!(hits, names, "{flavor:?}");
+        }
     }
 
     #[test]
@@ -1335,7 +1440,7 @@ mod tests {
 
     #[test]
     fn stored_values_for_such_names_do_not_count_and_are_listed_for_removal() {
-        let catalog = bundled();
+        let catalog = bundled_for(None);
         let mut settings = Settings::default();
         // From an older build or by hand.
         settings

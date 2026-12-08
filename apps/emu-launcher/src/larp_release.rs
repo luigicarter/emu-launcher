@@ -302,63 +302,77 @@ pub(crate) fn parse_digest(digest: &str) -> Option<String> {
     (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| hex.to_lowercase())
 }
 
-/// Picks the release for `flavor` from the releases JSON (newest first): for
-/// the AMD build the newest non-draft release with a `*-windows-amd-FULL.zip`
-/// asset (a prerelease is fine); for the standard build the newest non-draft,
-/// non-prerelease one with a `*-windows-nvidia-FULL.zip` or (v1.2.0 on)
-/// `*-windows-FULL.zip` ([`Flavor::is_full_asset`]). An asset without a
-/// SHA-256 digest is refused.
-pub fn pick_release(json: &str, flavor: Flavor) -> Result<ReleaseInfo, ReleaseError> {
+/// Picks the release for `flavor` from the releases JSON: of the releases
+/// that qualify, the one with the highest version ([`compare_versions`]; the
+/// first listed of equal ones, so a release candidate listed before its final
+/// release loses to it). For the AMD build those are the non-draft releases
+/// with a `*-windows-amd-FULL.zip` asset (a prerelease is fine); for the
+/// standard build the non-draft ones with a `*-windows-nvidia-FULL.zip` or
+/// (v1.2.0 on) `*-windows-FULL.zip` ([`Flavor::is_full_asset`]), and no
+/// prerelease unless `prereleases` is set (the AMD build ignores it). An asset
+/// without a SHA-256 digest is refused. The `history` is every qualifying
+/// release, as listed.
+pub fn pick_release(
+    json: &str,
+    flavor: Flavor,
+    prereleases: bool,
+) -> Result<ReleaseInfo, ReleaseError> {
     let releases: Vec<RawRelease> =
         serde_json::from_str(json).map_err(|error| ReleaseError::Parse(error.to_string()))?;
+    // The release's FULL package, when it qualifies.
+    let package_of = |release: &RawRelease| -> Option<usize> {
+        if release.draft || (flavor == Flavor::Standard && release.prerelease && !prereleases) {
+            return None;
+        }
+        release
+            .assets
+            .iter()
+            .position(|asset| flavor.is_full_asset(&asset.name))
+    };
     let history: Vec<ReleaseNote> = releases
         .iter()
-        .filter(|release| {
-            !(release.draft || (flavor == Flavor::Standard && release.prerelease))
-                && release
-                    .assets
-                    .iter()
-                    .any(|asset| flavor.is_full_asset(&asset.name))
-        })
+        .filter(|release| package_of(release).is_some())
         .map(|release| ReleaseNote {
             tag: release.tag_name.clone(),
             shader: release.body.as_deref().and_then(parse_shader_cache),
         })
         .collect();
-    for release in releases {
-        if release.draft || (flavor == Flavor::Standard && release.prerelease) {
-            continue;
-        }
-        let Some(asset) = release
-            .assets
-            .iter()
-            .find(|asset| flavor.is_full_asset(&asset.name))
-        else {
+    let mut best: Option<(&RawRelease, usize)> = None;
+    for release in &releases {
+        let Some(package) = package_of(release) else {
             continue;
         };
-        let sha256 = asset
-            .digest
-            .as_deref()
-            .and_then(parse_digest)
-            .ok_or_else(|| ReleaseError::NoDigest(asset.name.clone()))?;
-        return Ok(ReleaseInfo {
-            name: release
-                .name
-                .clone()
-                .unwrap_or_else(|| release.tag_name.clone()),
-            tag: release.tag_name.clone(),
-            flavor,
-            prerelease: release.prerelease,
-            published_at: release.published_at.clone().unwrap_or_default(),
-            html_url: release.html_url.clone(),
-            asset_name: asset.name.clone(),
-            size: asset.size,
-            url: asset.browser_download_url.clone(),
-            sha256,
-            history,
-        });
+        if best.is_none_or(|(held, _)| {
+            compare_versions(&release.tag_name, &held.tag_name) == std::cmp::Ordering::Greater
+        }) {
+            best = Some((release, package));
+        }
     }
-    Err(ReleaseError::NoRelease(flavor))
+    let Some((release, package)) = best else {
+        return Err(ReleaseError::NoRelease(flavor));
+    };
+    let asset = &release.assets[package];
+    let sha256 = asset
+        .digest
+        .as_deref()
+        .and_then(parse_digest)
+        .ok_or_else(|| ReleaseError::NoDigest(asset.name.clone()))?;
+    Ok(ReleaseInfo {
+        name: release
+            .name
+            .clone()
+            .unwrap_or_else(|| release.tag_name.clone()),
+        tag: release.tag_name.clone(),
+        flavor,
+        prerelease: release.prerelease,
+        published_at: release.published_at.clone().unwrap_or_default(),
+        html_url: release.html_url.clone(),
+        asset_name: asset.name.clone(),
+        size: asset.size,
+        url: asset.browser_download_url.clone(),
+        sha256,
+        history,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -416,9 +430,10 @@ pub fn fetch_releases_json() -> Result<String, ReleaseError> {
         .map_err(|error| ReleaseError::Network(error.to_string()))
 }
 
-/// The newest release of `flavor` GitHub lists now.
-pub fn check_latest(flavor: Flavor) -> Result<ReleaseInfo, ReleaseError> {
-    pick_release(&fetch_releases_json()?, flavor)
+/// The newest release of `flavor` GitHub lists now (`prereleases`: see
+/// [`pick_release`]).
+pub fn check_latest(flavor: Flavor, prereleases: bool) -> Result<ReleaseInfo, ReleaseError> {
+    pick_release(&fetch_releases_json()?, flavor, prereleases)
 }
 
 // ---------------------------------------------------------------------------
@@ -439,15 +454,17 @@ pub struct Installed {
 }
 
 /// The tag and build of a package's BUILD.txt first line
-/// (`larp v1.1.2-amd [AMD] - amd-test 3b2e99f ...`): the tag is the word after
-/// `larp`; the build is AMD when the tag contains `-amd` (`v1.1.12-amd`,
-/// `v1.1.12-amd.2`), or the line has `[AMD]`, the word `AMD` (`LARP v1.2.0 (FULL
-/// — Windows AMD (amd-test))`) or `amd-test`; anything else is the standard
-/// build.
+/// (`larp v1.1.2-amd [AMD] - amd-test 3b2e99f ...`, or since v1.2.4
+/// `LarpCity v1.2.4 - Windows NVIDIA (UPDATE)`): the tag is the word after the
+/// first word, which is `larp` or `LarpCity` in any case; the build is AMD
+/// when the tag contains `-amd` (`v1.1.12-amd`, `v1.1.12-amd.2`), or the line
+/// has `[AMD]`, the word `AMD` (`LARP v1.2.0 (FULL — Windows AMD
+/// (amd-test))`) or `amd-test`; anything else is the standard build.
 pub fn parse_build_txt(text: &str) -> Option<(String, Flavor)> {
     let line = text.lines().next()?.trim();
     let mut words = line.split_whitespace();
-    if !words.next()?.eq_ignore_ascii_case("larp") {
+    let first = words.next()?;
+    if !(first.eq_ignore_ascii_case("larp") || first.eq_ignore_ascii_case("larpcity")) {
         return None;
     }
     let tag = words.next()?.to_string();
@@ -503,16 +520,84 @@ pub fn package_root(exe: &Path) -> Option<PathBuf> {
         .then(|| root.to_path_buf())
 }
 
-/// The numbers of a tag: the leading dotted number, then the numbers that
-/// follow a later separator (a hotfix). `v1.1.2-amd` is `[1, 1, 2]`,
-/// `v1.1.12-amd.2` is `[1, 1, 12, 2]` (a hotfix of `v1.1.12-amd`, which is
-/// `[1, 1, 12]`, the same as `v1.1.12`).
-pub fn version_key(tag: &str) -> Vec<u64> {
+/// The pre-release marker of a word: its rank (`alpha` 0, `beta` 1, `pre` 2,
+/// `rc` 3) and what follows the name, which must be digits or nothing
+/// (`rc`, `rc2`; not `rcx` or `prerelease`). Any case.
+fn pre_release_marker(word: &str) -> Option<(u8, &str)> {
+    [("alpha", 0), ("beta", 1), ("pre", 2), ("rc", 3)]
+        .into_iter()
+        .find_map(|(name, rank)| {
+            let head = word.get(..name.len())?;
+            let tail = &word[name.len()..];
+            (head.eq_ignore_ascii_case(name) && tail.bytes().all(|b| b.is_ascii_digit()))
+                .then_some((rank, tail))
+        })
+}
+
+/// The pre-release part of what follows a tag's leading numbers: its marker's
+/// rank and number (`-rc.2` and `-rc2` are rank 3, number 2; a bare `rc` is
+/// number 0), and the text without it. The first word that is a marker
+/// counts; its number is its own digits, else the word after it when that is
+/// only digits.
+fn split_pre_release(rest: &str) -> (String, Option<(u8, u64)>) {
+    // The words: runs of letters and digits; any other character separates.
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut start = None;
+    for (at, c) in rest.char_indices() {
+        match (c.is_ascii_alphanumeric(), start) {
+            (true, None) => start = Some(at),
+            (false, Some(from)) => {
+                words.push((from, at));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(from) = start {
+        words.push((from, rest.len()));
+    }
+    let mut cut = vec![false; words.len()];
+    let mut found = None;
+    let mut i = 0;
+    while i < words.len() && found.is_none() {
+        let (from, to) = words[i];
+        if let Some((rank, digits)) = pre_release_marker(&rest[from..to]) {
+            cut[i] = true;
+            let mut number = digits.parse::<u64>().unwrap_or(0);
+            if digits.is_empty()
+                && let Some(&(next_from, next_to)) = words.get(i + 1)
+                && rest[to..next_from].chars().count() == 1
+                && rest[next_from..next_to].bytes().all(|b| b.is_ascii_digit())
+            {
+                cut[i + 1] = true;
+                number = rest[next_from..next_to].parse().unwrap_or(0);
+            }
+            found = Some((rank, number));
+        }
+        i += 1;
+    }
+    let mut kept = String::with_capacity(rest.len());
+    let mut at = 0;
+    for (index, &(from, to)) in words.iter().enumerate() {
+        if cut[index] {
+            kept.push_str(&rest[at..from]);
+            kept.push(' ');
+            at = to;
+        }
+    }
+    kept.push_str(&rest[at..]);
+    (kept, found)
+}
+
+/// The numbers of a tag and its pre-release marker ([`split_pre_release`]).
+fn tag_parts(tag: &str) -> (Vec<u64>, Option<(u8, u64)>) {
     let tag = tag.trim().trim_start_matches(['v', 'V']);
     let lead_len = tag
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(tag.len());
     let (lead, rest) = tag.split_at(lead_len);
+    let (rest, pre_release) = split_pre_release(rest);
+    let rest = rest.as_str();
     let mut key: Vec<u64> = lead
         .split('.')
         .filter_map(|part| part.parse().ok())
@@ -537,12 +622,27 @@ pub fn version_key(tag: &str) -> Vec<u64> {
         }
         previous = c;
     }
-    key
+    (key, pre_release)
 }
 
-/// Compares two tags by their numbers (missing numbers count as 0).
+/// The numbers of a tag: the leading dotted number, then the numbers that
+/// follow a later separator (a hotfix). `v1.1.2-amd` is `[1, 1, 2]`,
+/// `v1.1.12-amd.2` is `[1, 1, 12, 2]` (a hotfix of `v1.1.12-amd`, which is
+/// `[1, 1, 12]`, the same as `v1.1.12`). The number of a pre-release marker
+/// is none of them: `v1.2.6-rc.2` is `[1, 2, 6]` ([`compare_versions`] orders
+/// it before `v1.2.6`).
+pub fn version_key(tag: &str) -> Vec<u64> {
+    tag_parts(tag).0
+}
+
+/// Compares two tags by their numbers (missing numbers count as 0). Of two
+/// tags with the same numbers, one with a pre-release marker (`-rc.2`,
+/// `-rc2`, `-beta.1`, `-alpha`, `-pre`) comes before one without
+/// (`v1.2.6-rc.2` < `v1.2.6`), and two markers compare by kind (alpha, beta,
+/// pre, rc) and then by number. A hotfix number still counts first:
+/// `v1.1.12-amd.2` > `v1.1.12-amd`.
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
-    let (a, b) = (version_key(a), version_key(b));
+    let ((a, pre_a), (b, pre_b)) = (tag_parts(a), tag_parts(b));
     let len = a.len().max(b.len());
     for i in 0..len {
         let (x, y) = (
@@ -553,7 +653,12 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
             return x.cmp(&y);
         }
     }
-    std::cmp::Ordering::Equal
+    match (pre_a, pre_b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(x), Some(y)) => x.cmp(&y),
+    }
 }
 
 /// What to do about the installed larp.
@@ -1492,6 +1597,8 @@ pub struct SetupRequest {
     /// larp's home.
     pub home: PathBuf,
     pub flavor: Flavor,
+    /// Pre-releases of the standard build are offered ([`pick_release`]).
+    pub prereleases: bool,
     /// Where the zip is downloaded (`<base>\downloads`).
     pub downloads: PathBuf,
 }
@@ -1567,7 +1674,7 @@ pub fn run_setup(
             fetch_releases_json()?
         }
     };
-    let latest = pick_release(&json, request.flavor)?;
+    let latest = pick_release(&json, request.flavor, request.prereleases)?;
     log(&format!(
         "latest {} build: {} ({})",
         request.flavor.label(),
@@ -1693,7 +1800,7 @@ mod tests {
 
     #[test]
     fn the_amd_build_is_the_newest_non_draft_amd_full_zip_prerelease_allowed() {
-        let info = pick_release(&releases_json(), Flavor::Amd).expect("a release");
+        let info = pick_release(&releases_json(), Flavor::Amd, false).expect("a release");
         assert_eq!(info.tag, "v1.1.2-amd", "the draft v1.2.0-amd is skipped");
         assert!(info.prerelease);
         assert_eq!(info.asset_name, "larp-v1.1.2-windows-amd-FULL.zip");
@@ -1708,7 +1815,7 @@ mod tests {
 
     #[test]
     fn the_standard_build_is_the_newest_stable_nvidia_full_zip() {
-        let info = pick_release(&releases_json(), Flavor::Standard).expect("a release");
+        let info = pick_release(&releases_json(), Flavor::Standard, false).expect("a release");
         assert_eq!(info.tag, "v1.1.2", "prereleases are skipped");
         assert!(!info.prerelease);
         assert_eq!(info.asset_name, "larp-v1.1.2-windows-nvidia-FULL.zip");
@@ -1722,11 +1829,11 @@ mod tests {
             {"name":"larp-v9-windows-nvidia-UPDATE.zip","size":1,"browser_download_url":"u",
              "digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}]}]"#;
         assert_eq!(
-            pick_release(json, Flavor::Standard),
+            pick_release(json, Flavor::Standard, false),
             Err(ReleaseError::NoRelease(Flavor::Standard))
         );
         assert_eq!(
-            pick_release("[]", Flavor::Amd),
+            pick_release("[]", Flavor::Amd, false),
             Err(ReleaseError::NoRelease(Flavor::Amd))
         );
         // Only prereleases: nothing for the standard build.
@@ -1734,7 +1841,7 @@ mod tests {
             {"name":"larp-v9-windows-nvidia-FULL.zip","size":1,"browser_download_url":"u",
              "digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}]}]"#;
         assert_eq!(
-            pick_release(pre, Flavor::Standard),
+            pick_release(pre, Flavor::Standard, false),
             Err(ReleaseError::NoRelease(Flavor::Standard))
         );
     }
@@ -1746,7 +1853,7 @@ mod tests {
                 r#"[{{"tag_name":"v9","prerelease":false,"draft":false,"assets":[
                 {{"name":"larp-v9-windows-nvidia-FULL.zip","size":1,"browser_download_url":"u","digest":{digest}}}]}}]"#
             );
-            let error = pick_release(&json, Flavor::Standard).expect_err("refused");
+            let error = pick_release(&json, Flavor::Standard, false).expect_err("refused");
             assert_eq!(
                 error,
                 ReleaseError::NoDigest("larp-v9-windows-nvidia-FULL.zip".into()),
@@ -1758,11 +1865,11 @@ mod tests {
         let json = r#"[{"tag_name":"v9","prerelease":false,"draft":false,"assets":[
             {"name":"larp-v9-windows-nvidia-FULL.zip","size":1,"browser_download_url":"u"}]}]"#;
         assert!(matches!(
-            pick_release(json, Flavor::Standard),
+            pick_release(json, Flavor::Standard, false),
             Err(ReleaseError::NoDigest(_))
         ));
         assert!(matches!(
-            pick_release("not json", Flavor::Amd),
+            pick_release("not json", Flavor::Amd, false),
             Err(ReleaseError::Parse(_))
         ));
     }
@@ -1786,6 +1893,30 @@ mod tests {
         );
         assert_eq!(parse_build_txt("something else"), None);
         assert_eq!(parse_build_txt(""), None);
+        // The real first lines of the LarpCity packages (since v1.2.4).
+        assert_eq!(
+            parse_build_txt("LarpCity v1.2.4 - Windows NVIDIA (UPDATE)\nmore"),
+            Some(("v1.2.4".to_string(), Flavor::Standard))
+        );
+        assert_eq!(
+            parse_build_txt("LarpCity v1.2.4-amd - Windows AMD [Test] (FULL)\nmore"),
+            Some(("v1.2.4-amd".to_string(), Flavor::Amd))
+        );
+        assert_eq!(
+            parse_build_txt("larpcity v1.2.4 - Windows NVIDIA (FULL)"),
+            Some(("v1.2.4".to_string(), Flavor::Standard)),
+            "the first word is read in any case"
+        );
+        assert_eq!(
+            parse_build_txt("LarpCity"),
+            None,
+            "a first word with no tag after it says nothing"
+        );
+        assert_eq!(
+            parse_build_txt("LarpCityX v1.2.4"),
+            None,
+            "only the whole word counts"
+        );
         // A home: the marker wins, else BUILD.txt, else nothing.
         let home = tempfile::tempdir().expect("a temp dir");
         assert_eq!(read_installed(home.path()), None);
@@ -1825,6 +1956,45 @@ mod tests {
         assert_eq!(compare_versions("v1.2", "v1.1.9"), Greater);
         assert_eq!(compare_versions("v1.1", "v1.1.0"), Equal);
         assert_eq!(compare_versions("v1.0.11-amd", "v1.1.0-amd"), Less);
+    }
+
+    /// A pre-release marker (`-rc.2`, `-rc2`, `-beta.1`, `-alpha`, `-pre`)
+    /// sorts a tag before the same version without it; a hotfix number still
+    /// sorts after.
+    #[test]
+    fn a_release_candidate_comes_before_its_final_release() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        assert_eq!(compare_versions("v1.2.6-rc.1", "v1.2.6-rc.2"), Less);
+        assert_eq!(compare_versions("v1.2.6-rc.2", "v1.2.6"), Less);
+        assert_eq!(compare_versions("v1.2.6-rc.1", "v1.2.6"), Less);
+        assert_eq!(compare_versions("v1.2.6", "v1.2.6-rc.2"), Greater);
+        assert_eq!(compare_versions("v1.2.5", "v1.2.5-rc.1"), Greater);
+        assert_eq!(compare_versions("v1.2.6-rc.2", "v1.2.5"), Greater);
+        assert_eq!(compare_versions("v1.2.4", "v1.2.6-rc.2"), Less);
+        assert_eq!(compare_versions("v1.2.6-rc.2", "v1.2.6-rc.10"), Less);
+        assert_eq!(compare_versions("v1.2.6-rc.2", "v1.2.6-rc.2"), Equal);
+        // The other spellings.
+        assert_eq!(compare_versions("v1.2.6-rc2", "v1.2.6-rc.2"), Equal);
+        assert_eq!(compare_versions("v1.2.6-RC.3", "v1.2.6-rc2"), Greater);
+        assert_eq!(compare_versions("v1.2.6-rc", "v1.2.6-rc.1"), Less);
+        assert_eq!(compare_versions("v1.2.6-beta.1", "v1.2.6-rc.1"), Less);
+        assert_eq!(compare_versions("v1.2.6-alpha", "v1.2.6-beta"), Less);
+        assert_eq!(compare_versions("v1.2.6-pre.3", "v1.2.6"), Less);
+        assert_eq!(compare_versions("v1.2.6-pre2", "v1.2.6-pre.2"), Equal);
+        assert_eq!(compare_versions("v1.2.6-beta.1", "v1.2.5"), Greater);
+        // The marker's number is no number of the tag.
+        assert_eq!(version_key("v1.2.6-rc.2"), [1, 2, 6]);
+        assert_eq!(version_key("v1.2.6-rc2"), [1, 2, 6]);
+        assert_eq!(version_key("v1.2.6-linux-rc.2"), [1, 2, 6]);
+        // A word that only starts like a marker is none.
+        assert_eq!(compare_versions("v1.2.6-prerelease", "v1.2.6"), Equal);
+        assert_eq!(compare_versions("v1.2.6-rcx", "v1.2.6"), Equal);
+        // Hotfixes keep their meaning.
+        assert_eq!(version_key("v1.1.12-amd.2"), [1, 1, 12, 2]);
+        assert_eq!(compare_versions("v1.1.12-amd.2", "v1.1.12-amd"), Greater);
+        assert_eq!(compare_versions("v1.1.12-amd", "v1.1.12"), Equal);
+        assert_eq!(compare_versions("v1.2.3-amd.2", "v1.2.3-amd.1"), Greater);
+        assert_eq!(compare_versions("v1.2.3-amd.2", "v1.2.3-amd"), Greater);
     }
 
     fn latest(tag: &str, flavor: Flavor) -> ReleaseInfo {
@@ -1900,6 +2070,179 @@ mod tests {
                 Flavor::Standard
             ),
             Action::Switch
+        );
+    }
+
+    /// An installed release candidate is offered its next candidate and then
+    /// its final release, and is never offered a downgrade.
+    #[test]
+    fn a_release_candidate_is_updated_to_its_final_release_and_never_downgraded() {
+        let standard = |tag: &str| latest(tag, Flavor::Standard);
+        let decision = |installed_tag: &str, latest_tag: &str| {
+            decide(
+                Some(&installed(installed_tag, Flavor::Standard)),
+                &standard(latest_tag),
+                Flavor::Standard,
+            )
+        };
+        assert_eq!(decision("v1.2.6-rc.2", "v1.2.6"), Action::Update);
+        assert_eq!(decision("v1.2.6-rc.1", "v1.2.6-rc.2"), Action::Update);
+        assert_eq!(decision("v1.2.4", "v1.2.6-rc.2"), Action::Update);
+        assert_eq!(decision("v1.2.6-rc.2", "v1.2.6-rc.2"), Action::UpToDate);
+        assert_eq!(decision("v1.2.6", "v1.2.6-rc.2"), Action::UpToDate);
+        // Pre-releases off: the newest stable release is older than the
+        // installed candidate, which is not a reason to go back.
+        assert_eq!(decision("v1.2.6-rc.2", "v1.2.4"), Action::UpToDate);
+    }
+
+    /// GitHub's list of larp's releases as it was (newest listed first), with
+    /// the release candidates of v1.2.6 or without them: the standard
+    /// builds' pre-releases v1.2.5-rc.1 and v1.2.5 (listed in that order),
+    /// the stable v1.2.4, Linux and AMD tags, and an older stable release.
+    fn real_releases(with_v126: bool) -> String {
+        let release = |tag: &str, pre: bool, assets: &[&str]| {
+            let assets: Vec<String> = assets
+                .iter()
+                .map(|name| {
+                    format!(
+                        r#"{{"name":"{name}","size":121000000,"browser_download_url":"https://example.invalid/{name}","digest":"sha256:{}"}}"#,
+                        "a".repeat(64)
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"tag_name":"{tag}","name":"larp {tag}","prerelease":{pre},"draft":false,"published_at":"2026-12-05T10:11:12Z","html_url":"https://example.invalid/releases/{tag}","assets":[{}]}}"#,
+                assets.join(",")
+            )
+        };
+        let windows = |tag: &str, pre: bool| {
+            release(
+                tag,
+                pre,
+                &[
+                    &format!("larp-{tag}-windows-UPDATE.zip"),
+                    &format!("larp-{tag}-windows-FULL.zip"),
+                ],
+            )
+        };
+        let linux = |tag: &str| release(tag, true, &[&format!("larp-{tag}-linux-FULL.tar.gz")]);
+        let mut list = Vec::new();
+        if with_v126 {
+            list.push(windows("v1.2.6-rc.2", true));
+            list.push(windows("v1.2.6-rc.1", true));
+            list.push(linux("v1.2.6-linux-rc.2"));
+            list.push(linux("v1.2.6-linux-rc.1"));
+        }
+        list.push(windows("v1.2.5-rc.1", true));
+        list.push(windows("v1.2.5", true));
+        list.push(windows("v1.2.4", false));
+        list.push(release(
+            "v1.2.4-linux",
+            false,
+            &["larp-v1.2.4-linux-FULL.tar.gz"],
+        ));
+        list.push(release(
+            "v1.2.4-amd",
+            true,
+            &["larp-v1.2.4-amd-windows-amd-FULL.zip"],
+        ));
+        list.push(windows("v1.2.3", false));
+        format!("[{}]", list.join(","))
+    }
+
+    /// The standard build is offered pre-releases only when asked; the
+    /// highest version wins, not the first listed; AMD is as it was.
+    #[test]
+    fn the_standard_build_gets_pre_releases_when_asked_and_the_highest_version_wins() {
+        let all = real_releases(true);
+        // Off: the newest stable release.
+        let stable = pick_release(&all, Flavor::Standard, false).expect("a release");
+        assert_eq!(stable.tag, "v1.2.4");
+        assert!(!stable.prerelease);
+        assert_eq!(
+            stable
+                .history
+                .iter()
+                .map(|n| n.tag.as_str())
+                .collect::<Vec<_>>(),
+            ["v1.2.4", "v1.2.3"]
+        );
+        // On: the newest candidate.
+        let newest = pick_release(&all, Flavor::Standard, true).expect("a release");
+        assert_eq!(newest.tag, "v1.2.6-rc.2");
+        assert!(newest.prerelease);
+        assert_eq!(newest.asset_name, "larp-v1.2.6-rc.2-windows-FULL.zip");
+        assert_eq!(newest.flavor, Flavor::Standard);
+        // Every qualifying release, as listed (no Linux, no AMD tag).
+        assert_eq!(
+            newest
+                .history
+                .iter()
+                .map(|n| n.tag.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "v1.2.6-rc.2",
+                "v1.2.6-rc.1",
+                "v1.2.5-rc.1",
+                "v1.2.5",
+                "v1.2.4",
+                "v1.2.3"
+            ]
+        );
+        // Without the candidates of v1.2.6, v1.2.5-rc.1 is listed before
+        // v1.2.5: the final one is picked, not the first listed.
+        let older = real_releases(false);
+        let picked = pick_release(&older, Flavor::Standard, true).expect("a release");
+        assert_eq!(picked.tag, "v1.2.5");
+        assert_eq!(picked.asset_name, "larp-v1.2.5-windows-FULL.zip");
+        assert_eq!(
+            pick_release(&older, Flavor::Standard, false)
+                .expect("a release")
+                .tag,
+            "v1.2.4"
+        );
+        // Linux tags are never picked (a list of only those has no release).
+        let linux_only = r#"[{"tag_name":"v1.2.6-linux-rc.2","prerelease":true,"draft":false,"assets":[
+            {"name":"larp-v1.2.6-linux-rc.2-linux-FULL.tar.gz","size":1,"browser_download_url":"https://example.invalid/x","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]"#;
+        assert_eq!(
+            pick_release(linux_only, Flavor::Standard, true),
+            Err(ReleaseError::NoRelease(Flavor::Standard))
+        );
+        // AMD ignores the choice: its builds are pre-releases anyway.
+        for prereleases in [false, true] {
+            let amd = pick_release(&all, Flavor::Amd, prereleases).expect("a release");
+            assert_eq!(amd.tag, "v1.2.4-amd", "{prereleases}");
+            assert_eq!(amd.asset_name, "larp-v1.2.4-amd-windows-amd-FULL.zip");
+            assert_eq!(amd.history.len(), 1);
+        }
+        // A draft stays out, even with pre-releases on.
+        let draft = r#"[{"tag_name":"v9.9.9","prerelease":true,"draft":true,"assets":[
+            {"name":"larp-v9.9.9-windows-FULL.zip","size":1,"browser_download_url":"https://example.invalid/x","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]"#;
+        assert_eq!(
+            pick_release(draft, Flavor::Standard, true),
+            Err(ReleaseError::NoRelease(Flavor::Standard))
+        );
+    }
+
+    /// An asset without a digest is refused for the release that wins, with
+    /// pre-releases on too.
+    #[test]
+    fn the_winning_release_without_a_digest_is_refused() {
+        let json = r#"[{"tag_name":"v1.2.6-rc.2","prerelease":true,"draft":false,"assets":[
+            {"name":"larp-v1.2.6-rc.2-windows-FULL.zip","size":1,"browser_download_url":"https://example.invalid/x","digest":null}]},
+            {"tag_name":"v1.2.4","prerelease":false,"draft":false,"assets":[
+            {"name":"larp-v1.2.4-windows-FULL.zip","size":1,"browser_download_url":"https://example.invalid/x","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]"#;
+        assert_eq!(
+            pick_release(json, Flavor::Standard, true),
+            Err(ReleaseError::NoDigest(
+                "larp-v1.2.6-rc.2-windows-FULL.zip".into()
+            ))
+        );
+        assert_eq!(
+            pick_release(json, Flavor::Standard, false)
+                .expect("a release")
+                .tag,
+            "v1.2.4"
         );
     }
 
@@ -2774,6 +3117,7 @@ mod tests {
         let request = SetupRequest {
             home: home.clone(),
             flavor: Flavor::Amd,
+            prereleases: false,
             downloads: downloads.clone(),
         };
         let mut log = Vec::new();
@@ -2874,10 +3218,11 @@ mod tests {
         let request = SetupRequest {
             home: root.join("larp"),
             flavor: Flavor::Amd,
+            prereleases: false,
             downloads: root.join("downloads"),
         };
         let progress = Progress::default();
-        let latest = check_latest(Flavor::Amd).expect("the latest release");
+        let latest = check_latest(Flavor::Amd, false).expect("the latest release");
         println!("LATEST {latest:#?}");
         let outcome = run_setup(
             &request,
@@ -2944,6 +3289,7 @@ mod tests {
         let request = SetupRequest {
             home: home.clone(),
             flavor: Flavor::Amd,
+            prereleases: false,
             downloads: root.join("downloads"),
         };
         let before = read_installed(&home).expect("an installed larp in the copy");
@@ -3144,7 +3490,7 @@ mod tests {
             ),
             release("v1.1.12-amd", "larp-v1.1.12-windows-amd-FULL.zip", "")
         );
-        let info = pick_release(&json, Flavor::Amd).expect("a release");
+        let info = pick_release(&json, Flavor::Amd, false).expect("a release");
         assert_eq!(info.tag, "v1.1.12-amd.2");
         assert_eq!(info.asset_name, "larp-v1.1.12.2-windows-amd-FULL.zip");
         assert_eq!(
@@ -3244,7 +3590,7 @@ mod tests {
                 "**Shader/pipeline cache (from v1.1.7-amd): FULL** — the shader translator changed"
             )
         );
-        let info = pick_release(&json, Flavor::Amd).expect("a release");
+        let info = pick_release(&json, Flavor::Amd, false).expect("a release");
         assert_eq!(info.tag, "v1.1.12-amd.2");
         // From v1.1.12-amd only the hotfix is newer, and it says NONE.
         assert_eq!(
@@ -3274,7 +3620,7 @@ mod tests {
             "INSTALLED tag={} build={:?}",
             installed.tag, installed.build
         );
-        let latest = check_latest(installed.build).expect("the latest release");
+        let latest = check_latest(installed.build, false).expect("the latest release");
         println!(
             "LATEST tag={} asset={} size={} history={:?}",
             latest.tag,
@@ -3329,11 +3675,11 @@ mod tests {
     #[test]
     fn the_renamed_standard_package_and_the_amd_one_are_both_found_for_v1_2_0() {
         let json = v12_json();
-        let standard = pick_release(&json, Flavor::Standard).expect("a release");
+        let standard = pick_release(&json, Flavor::Standard, false).expect("a release");
         assert_eq!(standard.tag, "v1.2.0");
         assert_eq!(standard.asset_name, "larp-v1.2.0-windows-FULL.zip");
         assert_eq!(standard.sha256, "5".repeat(64));
-        let amd = pick_release(&json, Flavor::Amd).expect("a release");
+        let amd = pick_release(&json, Flavor::Amd, false).expect("a release");
         assert_eq!(amd.tag, "v1.2.0");
         assert_eq!(amd.asset_name, "larp-v1.2.0-windows-amd-FULL.zip");
         assert_eq!(amd.sha256, "3".repeat(64));
@@ -3353,10 +3699,10 @@ mod tests {
     fn an_older_release_with_the_old_name_still_matches_the_standard_build_and_linux_never_does() {
         let older_only = r#"[{"tag_name":"v1.1.12","prerelease":false,"draft":false,"assets":[
             {"name":"larp-v1.1.12-windows-nvidia-full.zip","size":1,"browser_download_url":"u","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]"#;
-        let found = pick_release(older_only, Flavor::Standard).expect("a release");
+        let found = pick_release(older_only, Flavor::Standard, false).expect("a release");
         assert_eq!(found.asset_name, "larp-v1.1.12-windows-nvidia-full.zip");
         assert_eq!(
-            pick_release(older_only, Flavor::Amd),
+            pick_release(older_only, Flavor::Amd, false),
             Err(ReleaseError::NoRelease(Flavor::Amd))
         );
         // Linux packages and UPDATE zips are no package for either build.
@@ -3366,7 +3712,7 @@ mod tests {
             {"name":"larp-v1.2.0-windows-amd-UPDATE.zip","size":1,"browser_download_url":"u","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]"#;
         for flavor in [Flavor::Standard, Flavor::Amd] {
             assert_eq!(
-                pick_release(linux_only, flavor),
+                pick_release(linux_only, flavor, false),
                 Err(ReleaseError::NoRelease(flavor))
             );
         }
@@ -3469,7 +3815,7 @@ mod tests {
     #[ignore = "asks GitHub for larp's releases"]
     fn the_real_latest_release_for_both_builds() {
         for flavor in [Flavor::Standard, Flavor::Amd] {
-            let latest = check_latest(flavor).expect("the latest release");
+            let latest = check_latest(flavor, false).expect("the latest release");
             println!(
                 "LATEST {:?}: {} asset={} size={} sha256={}",
                 flavor, latest.tag, latest.asset_name, latest.size, latest.sha256

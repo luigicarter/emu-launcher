@@ -539,7 +539,7 @@ mod tests {
             r#"{"tag_name":"v1.1.9-amd","draft":true,"body":"Shader/pipeline cache (z): FULL","assets":[]}"#,
             release("v1.1.2-amd", "", "")
         );
-        let info = release::pick_release(&json, Flavor::Amd).expect("a release");
+        let info = release::pick_release(&json, Flavor::Amd, false).expect("a release");
         assert_eq!(info.tag, "v1.1.5-amd");
         let history: Vec<(&str, Option<ShaderCache>)> = info
             .history

@@ -289,9 +289,10 @@ impl InstallState {
             return;
         }
         let flavor = self.flavor(settings);
+        let prereleases = settings.larp_prereleases;
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(release::check_latest(flavor));
+            let _ = tx.send(release::check_latest(flavor, prereleases));
         });
         self.check_manual = manual;
         self.checking = Some(rx);
@@ -411,6 +412,7 @@ impl InstallState {
         SetupRequest {
             home: settings.larp_install_root(),
             flavor: self.flavor(settings),
+            prereleases: settings.larp_prereleases,
             downloads: settings::base_dir().join("downloads"),
         }
     }
@@ -712,6 +714,11 @@ fn path_value(ui: &mut egui::Ui, path: &Path, max: usize) {
     );
 }
 
+/// The pre-releases checkbox of the standard build.
+pub const PRERELEASES_LABEL: &str = "Offer pre-releases (test builds)";
+/// What the row says under it.
+pub const PRERELEASES_HINT: &str = "Release candidates of the standard (NVIDIA) build. AMD builds are always test builds. You can switch back to a kept version at any time.";
+
 /// Draws "larp for this PC". Returns whether settings.toml has to be saved.
 pub fn install_section(
     ui: &mut egui::Ui,
@@ -774,6 +781,31 @@ pub fn install_section(
                     });
             });
         });
+        // Release candidates are the standard build's opt-in (the AMD build
+        // is made of test builds). Changing it makes the last check stale:
+        // look again at once, so the offer follows the choice.
+        if flavor == Flavor::Standard {
+            style::divider(ui);
+            style::row(ui, "", |ui| {
+                ui.vertical(|ui| {
+                    let mut on = settings.larp_prereleases;
+                    let changed = ui
+                        .add_enabled(
+                            !busy && !state.checking(),
+                            egui::Checkbox::new(&mut on, PRERELEASES_LABEL),
+                        )
+                        .changed();
+                    if changed {
+                        settings.larp_prereleases = on;
+                        save = true;
+                        state.latest = None;
+                        state.check_error = None;
+                        state.start_check(settings, true);
+                    }
+                    small(ui, PRERELEASES_HINT, Tone::Muted);
+                });
+            });
+        }
         style::divider(ui);
         match &kind {
             Kind::Source { clone, .. } => {
@@ -1274,6 +1306,7 @@ pub fn run_headless(
     let request = SetupRequest {
         home: settings.larp_install_root(),
         flavor,
+        prereleases: settings.larp_prereleases,
         downloads: env.downloads.clone(),
     };
     let progress = Progress::default();
@@ -1677,6 +1710,52 @@ mod tests {
         // A different chosen build shows its own label.
         settings.larp_build = LarpBuild::Standard;
         assert!(drawn(&mut state, &mut settings).contains(LarpBuild::Standard.label()));
+    }
+
+    /// The standard build can opt into pre-releases (release candidates);
+    /// the AMD build, which is all test builds, has no such row. The choice
+    /// goes into the setup request.
+    #[test]
+    fn the_standard_build_offers_a_pre_releases_choice_and_the_amd_build_does_not() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        std::fs::create_dir_all(&home).expect("an empty install folder");
+        let mut settings = Settings {
+            larp_home: Some(home),
+            ..Default::default()
+        };
+        let mut nvidia = InstallState {
+            vendor: Some(GpuVendor::Nvidia),
+            gpu_name: Some("NVIDIA GeForce RTX 4070".into()),
+            scanned: true,
+            ..Default::default()
+        };
+        nvidia.tick(&mut settings, 0);
+        // Automatic on an NVIDIA card is the standard build: the row, off.
+        assert!(!settings.larp_prereleases);
+        let text = drawn(&mut nvidia, &mut settings);
+        assert!(text.lines().any(|l| l == PRERELEASES_LABEL), "{text}");
+        assert!(text.contains(PRERELEASES_HINT), "{text}");
+        assert!(!nvidia.setup_request(&settings).prereleases);
+        settings.larp_prereleases = true;
+        assert!(nvidia.setup_request(&settings).prereleases);
+        // The AMD build, chosen: no row (its setup request carries the
+        // choice, which the AMD pick ignores).
+        settings.larp_build = LarpBuild::Amd;
+        let text = drawn(&mut nvidia, &mut settings);
+        assert!(!text.contains(PRERELEASES_LABEL), "{text}");
+        assert!(!text.contains(PRERELEASES_HINT), "{text}");
+        // An AMD card, automatic: no row; the standard build chosen there: the row.
+        let mut amd = InstallState {
+            vendor: Some(GpuVendor::Amd),
+            gpu_name: Some("AMD Radeon RX 9070 XT".into()),
+            scanned: true,
+            ..Default::default()
+        };
+        settings.larp_build = LarpBuild::Auto;
+        assert!(!drawn(&mut amd, &mut settings).contains(PRERELEASES_LABEL));
+        settings.larp_build = LarpBuild::Standard;
+        assert!(drawn(&mut amd, &mut settings).contains(PRERELEASES_LABEL));
     }
 
     #[test]
