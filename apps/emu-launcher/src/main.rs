@@ -135,6 +135,12 @@ fn setup_larp() -> i32 {
     code
 }
 
+/// The window icon: the same art as the exe's icon resource (assets/make_icon.py).
+fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .expect("assets/icon.png is a build-time asset and must be a valid PNG")
+}
+
 fn main() -> Result<(), eframe::Error> {
     match parse_mode(std::env::args().skip(1)) {
         Mode::SetupLarp => {
@@ -150,6 +156,7 @@ fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("emu launcher")
+            .with_icon(app_icon())
             .with_inner_size([980.0, 820.0])
             .with_min_inner_size([720.0, 600.0]),
         renderer: eframe::Renderer::Glow,
@@ -370,6 +377,13 @@ mod tests {
         ] {
             assert_eq!(mode(args), Mode::Gui, "{args:?}");
         }
+    }
+
+    #[test]
+    fn the_embedded_window_icon_decodes_to_256_square_rgba() {
+        let icon = app_icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
     }
 
     #[cfg(debug_assertions)]
