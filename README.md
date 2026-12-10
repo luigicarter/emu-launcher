@@ -17,8 +17,10 @@ anywhere. It keeps its files in `Documents\emu-launcher`.
 2. **Game exe**: found in that folder automatically, or pick
    `game_scarlett_master.exe` yourself. It must stay inside the game files
    folder.
-3. **Setup** tab → **Install larp**: one click. It picks the AMD or NVIDIA build
-   for your card.
+3. **Setup** tab → **Install larp**: one click. It picks the AMD, Intel Arc or
+   standard (NVIDIA and others) build for your card. **Offer pre-releases** adds
+   the release candidates (test builds) of the chosen build; a build with no
+   stable release yet (Intel Arc for now) uses its test builds either way.
 4. Press **LAUNCH**. The first launch compiles shaders once, which takes a few
    minutes.
 
@@ -41,7 +43,9 @@ anywhere. It keeps its files in `Documents\emu-launcher`.
   place. Your saves live in AppData, so moving the larp folder is safe, and its
   shader cache moves with it.
 - **Updates**: the launcher and larp each tell you when a new version is out;
-  one click updates them.
+  one click updates them. larp's releases are read from both git.larpcity.xyz
+  (larp's own server, where a release appears first) and GitHub, and a download
+  is checked against its SHA-256 before it is installed.
 - Building larp from source is optional (**Setup** → **Build from source**). A
   source build borrows D3D12, FSR and DLSS from the installed larp.
 

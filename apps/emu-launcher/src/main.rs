@@ -211,7 +211,7 @@ fn fake_update(
     install: &mut larp_install::InstallState,
     settings: &Settings,
 ) {
-    use emu_launcher::larp_release::{Installed, ReleaseInfo, ReleaseNote, ShaderCache};
+    use emu_launcher::larp_release::{Installed, ReleaseInfo, ReleaseNote, ShaderCache, Source};
     match kind {
         Some("launcher") => {
             updater.available = Some(self_update::LauncherRelease {
@@ -241,6 +241,7 @@ fn fake_update(
                 asset_name: "larp-v1.2.1-windows-FULL.zip".to_string(),
                 size: 121_000_000,
                 url: String::new(),
+                source: Source::GitHub,
                 sha256: String::new(),
                 history: vec![
                     ReleaseNote {

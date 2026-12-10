@@ -306,6 +306,7 @@ mod tests {
             asset_name: "a.zip".into(),
             size: 1,
             url: String::new(),
+            source: release::Source::GitHub,
             sha256: "0".repeat(64),
             history,
         }

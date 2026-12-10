@@ -456,15 +456,18 @@ impl LarpOptions {
 pub enum GpuVendor {
     Amd,
     Nvidia,
+    Intel,
     Other,
 }
 
 impl GpuVendor {
-    /// The vendor of a PCI vendor ID (0x1002 AMD, 0x10DE NVIDIA).
+    /// The vendor of a PCI vendor ID (0x1002 AMD, 0x10DE NVIDIA, 0x8086
+    /// Intel).
     pub fn from_vendor_id(vendor_id: u32) -> GpuVendor {
         match vendor_id {
             0x1002 => GpuVendor::Amd,
             0x10DE => GpuVendor::Nvidia,
+            0x8086 => GpuVendor::Intel,
             _ => GpuVendor::Other,
         }
     }
@@ -517,25 +520,34 @@ pub enum Severity {
 }
 
 /// Which build of larp to install from its releases: the AMD one (made for
-/// AMD Radeon cards) or the standard one (NVIDIA, Intel and everything else).
+/// AMD Radeon cards), the Intel Arc one (made for Intel Arc cards) or the
+/// standard one (NVIDIA and everything else).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LarpBuild {
-    /// The AMD build on an AMD card, else the standard one.
+    /// The AMD build on an AMD card, the Intel Arc one on an Intel card, else
+    /// the standard one.
     #[default]
     Auto,
     Amd,
+    Arc,
     Standard,
 }
 
 impl LarpBuild {
-    pub const ALL: [LarpBuild; 3] = [LarpBuild::Auto, LarpBuild::Amd, LarpBuild::Standard];
+    pub const ALL: [LarpBuild; 4] = [
+        LarpBuild::Auto,
+        LarpBuild::Amd,
+        LarpBuild::Arc,
+        LarpBuild::Standard,
+    ];
 
     /// The choice's label (`Auto` says what it resolves to elsewhere).
     pub fn label(self) -> &'static str {
         match self {
             LarpBuild::Auto => "Automatic",
             LarpBuild::Amd => "AMD",
-            LarpBuild::Standard => "Standard (NVIDIA, Intel and others)",
+            LarpBuild::Arc => "Intel Arc",
+            LarpBuild::Standard => "Standard (NVIDIA and others)",
         }
     }
 
@@ -545,14 +557,13 @@ impl LarpBuild {
         use crate::larp_release::Flavor;
         match self {
             LarpBuild::Amd => Flavor::Amd,
+            LarpBuild::Arc => Flavor::Arc,
             LarpBuild::Standard => Flavor::Standard,
-            LarpBuild::Auto => {
-                if vendor == Some(GpuVendor::Amd) {
-                    Flavor::Amd
-                } else {
-                    Flavor::Standard
-                }
-            }
+            LarpBuild::Auto => match vendor {
+                Some(GpuVendor::Amd) => Flavor::Amd,
+                Some(GpuVendor::Intel) => Flavor::Arc,
+                _ => Flavor::Standard,
+            },
         }
     }
 }
@@ -595,9 +606,16 @@ pub struct Settings {
     /// Look for larp updates by itself (every six hours).
     #[serde(default = "default_true")]
     pub larp_auto_check: bool,
-    /// Offer larp's pre-releases (release candidates) of the standard build
-    /// too. The AMD build is made of pre-releases and ignores this.
+    /// Offer larp's release candidates (test builds) of the chosen build. A
+    /// build with no stable release at all (Intel Arc for now) gets its test
+    /// builds either way.
     pub larp_prereleases: bool,
+    /// The one-time carry-over of the release-candidate choice to every build
+    /// has been looked at ([`carry_over_prereleases`]): before it, the AMD build
+    /// got its test builds whatever the choice was. Missing from a file of an
+    /// older launcher (so off there), on for new settings.
+    #[serde(default)]
+    pub larp_prereleases_every_build: bool,
     /// larp's one-time NVIDIA driver setup was declined for good ("Don't ask
     /// again" at the first launch); the Setup tab still offers it.
     pub larp_nv_profile_dont_ask: bool,
@@ -651,6 +669,7 @@ impl Default for Settings {
             larp_last_check: None,
             larp_auto_check: true,
             larp_prereleases: false,
+            larp_prereleases_every_build: true,
             larp_nv_profile_dont_ask: false,
             larp_skipped_tag: None,
             launcher_skipped_tag: None,
@@ -987,17 +1006,47 @@ fn load_from(places: &[PathBuf]) -> (Settings, bool) {
     }
 }
 
+/// The one-time carry-over for a settings file from before the release
+/// candidate choice counted for every build: the AMD build used to get its
+/// test builds whatever the choice was, so a user whose installed larp is an
+/// AMD release candidate gets the choice turned on, and keeps getting them.
+/// Any other install (an AMD stable release, another build, none) leaves the
+/// choice as it is. Either way the carry-over is done afterwards
+/// (`larp_prereleases_every_build`). Does nothing, and says `false`, when it
+/// was done already; else says `true` (the settings want saving).
+pub fn carry_over_prereleases(
+    settings: &mut Settings,
+    installed: Option<&crate::larp_release::Installed>,
+) -> bool {
+    use crate::larp_release::{Flavor, is_pre_release_tag};
+    if settings.larp_prereleases_every_build {
+        return false;
+    }
+    if installed.is_some_and(|i| i.build == Flavor::Amd && is_pre_release_tag(&i.tag)) {
+        settings.larp_prereleases = true;
+    }
+    settings.larp_prereleases_every_build = true;
+    true
+}
+
 /// The first-start migration: [`load`], and when the settings came from an
 /// earlier launcher's file, writes them to the base folder at once (the old
-/// file is left as it is). Then copies the earlier launcher's logs
-/// ([`migrate_logs`]), and finally organises the base folder
+/// file is left as it is); the same when the release-candidate carry-over
+/// ([`carry_over_prereleases`]) changed them. Then copies the earlier
+/// launcher's logs ([`migrate_logs`]), and finally organises the base folder
 /// ([`prepare_base_dir`]).
 pub fn load_and_migrate() -> Settings {
     let documents = documents_dir();
     let base = base_dir_in(&documents);
     let places = [settings_file_in(&base), old_settings_in(&documents)];
-    let (settings, from_older) = load_from(&places);
-    if from_older && let Err(err) = settings.save() {
+    let (mut settings, from_older) = load_from(&places);
+    let carried = !settings.larp_prereleases_every_build && {
+        let installed = crate::larp_release::read_installed(&settings.larp_install_root());
+        carry_over_prereleases(&mut settings, installed.as_ref())
+    };
+    if (from_older || carried)
+        && let Err(err) = settings.save()
+    {
         eprintln!("emu launcher: writing the base folder's settings failed: {err:#}");
     }
     migrate_logs(
@@ -1170,6 +1219,144 @@ mod tests {
         assert!(on.larp_prereleases);
     }
 
+    /// The release-candidate carry-over has not been done in a file from an
+    /// older launcher (the key is missing there, whatever the struct's own
+    /// defaults say), and is done in new settings and in a saved file.
+    #[test]
+    fn an_older_settings_file_has_not_had_the_prerelease_carry_over() {
+        let older: Settings = toml::from_str("larp_auto_check = true\n").expect("parses");
+        assert!(!older.larp_prereleases_every_build);
+        assert!(!older.larp_prereleases);
+        assert!(Settings::default().larp_prereleases_every_build);
+        let done: Settings =
+            toml::from_str("larp_prereleases_every_build = true\n").expect("parses");
+        assert!(done.larp_prereleases_every_build);
+        let saved = toml::to_string(&Settings::default()).expect("serializes");
+        assert!(
+            saved.contains("larp_prereleases_every_build = true"),
+            "{saved}"
+        );
+        // Through the loader too: an old file on disk, and no file at all.
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let file = dir.path().join("settings.toml");
+        std::fs::write(&file, "larp_build = \"Amd\"\nlarp_prereleases = false\n").expect("write");
+        let (loaded, _) = load_from(&[file]);
+        assert_eq!(loaded.larp_build, LarpBuild::Amd);
+        assert!(!loaded.larp_prereleases_every_build);
+        let (fresh, _) = load_from(&[dir.path().join("nope.toml")]);
+        assert!(fresh.larp_prereleases_every_build);
+    }
+
+    /// The carry-over turns the release-candidate choice on for a user whose
+    /// installed larp is an AMD release candidate (they were getting test
+    /// builds), and leaves it alone otherwise; it is done once.
+    #[test]
+    fn the_carry_over_turns_the_choice_on_for_an_amd_release_candidate_only() {
+        use crate::larp_release::{Flavor, Installed};
+        let installed = |tag: &str, build: Flavor| Installed {
+            tag: tag.into(),
+            build,
+            asset: String::new(),
+            sha256: String::new(),
+            installed_at: 0,
+        };
+        let older = |prereleases: bool| Settings {
+            larp_prereleases: prereleases,
+            larp_prereleases_every_build: false,
+            ..Settings::default()
+        };
+        // An AMD release candidate: the choice goes on, the carry-over is done.
+        for tag in ["v1.3.1-amd-rc.3", "v1.3.1-amd-rc.4", "v1.2.6-rc.1"] {
+            let mut settings = older(false);
+            assert!(carry_over_prereleases(
+                &mut settings,
+                Some(&installed(tag, Flavor::Amd))
+            ));
+            assert!(settings.larp_prereleases, "{tag}");
+            assert!(settings.larp_prereleases_every_build, "{tag}");
+        }
+        // An AMD stable release: the choice stays off.
+        for tag in ["v1.3.0", "v1.3.0-amd", "v1.2.4-amd"] {
+            let mut settings = older(false);
+            assert!(carry_over_prereleases(
+                &mut settings,
+                Some(&installed(tag, Flavor::Amd))
+            ));
+            assert!(!settings.larp_prereleases, "{tag}");
+            assert!(settings.larp_prereleases_every_build, "{tag}");
+        }
+        // Another build's release candidate, or an install of nothing known:
+        // the choice stays as it was.
+        for build in [Flavor::Standard, Flavor::Arc] {
+            let mut settings = older(false);
+            assert!(carry_over_prereleases(
+                &mut settings,
+                Some(&installed("v1.3.1-rc.4", build))
+            ));
+            assert!(!settings.larp_prereleases, "{build:?}");
+            assert!(settings.larp_prereleases_every_build);
+        }
+        let mut settings = older(false);
+        assert!(carry_over_prereleases(&mut settings, None));
+        assert!(!settings.larp_prereleases);
+        assert!(settings.larp_prereleases_every_build);
+        // A choice that was on stays on.
+        let mut settings = older(true);
+        assert!(carry_over_prereleases(
+            &mut settings,
+            Some(&installed("v1.3.0", Flavor::Amd))
+        ));
+        assert!(settings.larp_prereleases);
+        // Done already: nothing changes, nothing to save.
+        let mut settings = Settings {
+            larp_prereleases: false,
+            larp_prereleases_every_build: true,
+            ..Settings::default()
+        };
+        let before = settings.clone();
+        assert!(!carry_over_prereleases(
+            &mut settings,
+            Some(&installed("v1.3.1-amd-rc.3", Flavor::Amd))
+        ));
+        assert_eq!(settings, before);
+    }
+
+    /// The build choice has the Intel Arc build, and automatic follows the
+    /// card's make.
+    #[test]
+    fn the_build_choice_follows_the_card_and_has_the_intel_arc_build() {
+        use crate::larp_release::Flavor;
+        assert_eq!(
+            LarpBuild::ALL,
+            [
+                LarpBuild::Auto,
+                LarpBuild::Amd,
+                LarpBuild::Arc,
+                LarpBuild::Standard
+            ]
+        );
+        assert_eq!(LarpBuild::Arc.label(), "Intel Arc");
+        assert_eq!(LarpBuild::Standard.label(), "Standard (NVIDIA and others)");
+        for (vendor, flavor) in [
+            (Some(GpuVendor::Amd), Flavor::Amd),
+            (Some(GpuVendor::Intel), Flavor::Arc),
+            (Some(GpuVendor::Nvidia), Flavor::Standard),
+            (Some(GpuVendor::Other), Flavor::Standard),
+            (None, Flavor::Standard),
+        ] {
+            assert_eq!(LarpBuild::Auto.resolve(vendor), flavor, "{vendor:?}");
+        }
+        // A chosen build is that build on any card.
+        for vendor in [None, Some(GpuVendor::Amd), Some(GpuVendor::Intel)] {
+            assert_eq!(LarpBuild::Amd.resolve(vendor), Flavor::Amd);
+            assert_eq!(LarpBuild::Arc.resolve(vendor), Flavor::Arc);
+            assert_eq!(LarpBuild::Standard.resolve(vendor), Flavor::Standard);
+        }
+        // A saved choice names the build as before.
+        let arc: Settings = toml::from_str("larp_build = \"Arc\"\n").expect("parses");
+        assert_eq!(arc.larp_build, LarpBuild::Arc);
+    }
+
     /// The settings round-trip through TOML, the persistence format.
     #[test]
     fn the_settings_round_trip_through_toml() {
@@ -1185,6 +1372,7 @@ mod tests {
             larp_last_check: Some(1_800_000_000),
             larp_auto_check: false,
             larp_prereleases: true,
+            larp_prereleases_every_build: true,
             larp_nv_profile_dont_ask: true,
             larp_skipped_tag: Some("v1.1.3-amd".to_string()),
             launcher_skipped_tag: Some("v0.2.0".to_string()),
@@ -1232,9 +1420,16 @@ quiet_logs = true
         let old: Settings = toml::from_str(old).expect("an old file loads");
         assert!(old.larp_flags.is_empty() && old.larp_flags_off.is_empty());
         assert!(old.larp.quiet_logs);
-        // A file from an earlier launcher (no fields) loads with defaults.
+        // A file from an earlier launcher (no fields) loads with defaults,
+        // except that its release-candidate carry-over has not been done.
         let empty: Settings = toml::from_str("").expect("parses");
-        assert_eq!(empty, Settings::default());
+        assert_eq!(
+            empty,
+            Settings {
+                larp_prereleases_every_build: false,
+                ..Settings::default()
+            }
+        );
         assert!(empty.close_on_launch && empty.larp_auto_check);
     }
 
@@ -1290,7 +1485,13 @@ quiet_logs = false
         let odd: Settings =
             toml::from_str("launch_target = 'Community'\ncommunity_res = 'R4k'\nfsr_level = 'X'\n")
                 .expect("unknown keys are ignored");
-        assert_eq!(odd, Settings::default());
+        assert_eq!(
+            odd,
+            Settings {
+                larp_prereleases_every_build: false,
+                ..Settings::default()
+            }
+        );
     }
 
     /// The base folder is `emu-launcher` inside Documents; the settings and
@@ -2082,7 +2283,8 @@ larp_auto_check = false
     fn the_active_vendor_follows_the_adapter_the_launch_uses() {
         assert_eq!(GpuVendor::from_vendor_id(0x1002), GpuVendor::Amd);
         assert_eq!(GpuVendor::from_vendor_id(0x10DE), GpuVendor::Nvidia);
-        assert_eq!(GpuVendor::from_vendor_id(0x8086), GpuVendor::Other);
+        assert_eq!(GpuVendor::from_vendor_id(0x8086), GpuVendor::Intel);
+        assert_eq!(GpuVendor::from_vendor_id(0x1234), GpuVendor::Other);
         let amd = vendor_adapter("AMD Radeon RX 9070 XT", 0x1002, 1);
         let nvidia = vendor_adapter("NVIDIA GeForce RTX 4080", 0x10DE, 2);
         let mut settings = Settings::default();
@@ -2124,7 +2326,7 @@ larp_auto_check = false
         );
         // Another make is `Other`.
         let intel = vendor_adapter("Intel Arc A770", 0x8086, 4);
-        assert_eq!(active_vendor(&settings, &[intel]), Some(GpuVendor::Other));
+        assert_eq!(active_vendor(&settings, &[intel]), Some(GpuVendor::Intel));
     }
 
     /// DLSS and frame generation beyond 2x are NVIDIA's; the check wants a

@@ -41,6 +41,12 @@ pub fn doc_url(tag: &str) -> String {
     format!("https://raw.githubusercontent.com/larpcity/larp/{tag}/{DOC_PATH}")
 }
 
+/// Where larp's documentation for a tag is on git.larpcity.xyz (raw): the
+/// place a release is published first.
+pub fn larpcity_doc_url(tag: &str) -> String {
+    format!("https://git.larpcity.xyz/larpcity/larp/raw/tag/{tag}/{DOC_PATH}")
+}
+
 // ---------------------------------------------------------------------------
 // Names.
 
@@ -276,11 +282,15 @@ impl Catalog {
 
 /// The list bundled in the launcher for a build: the AMD build's for
 /// [`release::Flavor::Amd`], the standard (NVIDIA) build's for
-/// [`release::Flavor::Standard`] and when the build is not known.
+/// [`release::Flavor::Standard`], for [`release::Flavor::Arc`] (no list of its
+/// own is bundled; the saved copy of its release's documentation replaces it
+/// after the first install) and when the build is not known.
 pub fn bundled_for(flavor: Option<release::Flavor>) -> Catalog {
     let (doc, tag) = match flavor {
         Some(release::Flavor::Amd) => (BUNDLED_AMD, BUNDLED_AMD_TAG),
-        Some(release::Flavor::Standard) | None => (BUNDLED_STANDARD, BUNDLED_STANDARD_TAG),
+        Some(release::Flavor::Standard | release::Flavor::Arc) | None => {
+            (BUNDLED_STANDARD, BUNDLED_STANDARD_TAG)
+        }
     };
     Catalog {
         sections: parse(doc),
@@ -324,8 +334,9 @@ fn safe_tag(tag: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
-/// Downloads larp's documentation for `tag` from GitHub. (Never on the
-/// network in the unit tests.)
+/// Downloads larp's documentation for `tag` from GitHub, and from
+/// git.larpcity.xyz when GitHub does not have it (a release is there first);
+/// both failing says why for each. (Never on the network in the unit tests.)
 pub fn fetch_doc(tag: &str) -> Result<String, String> {
     // (The real-update test run by hand names its folder in this variable.)
     if cfg!(test) && std::env::var_os("EMU_LAUNCHER_E2E_HOME").is_none() {
@@ -334,23 +345,31 @@ pub fn fetch_doc(tag: &str) -> Result<String, String> {
     if !safe_tag(tag) {
         return Err(format!("{tag} is not a release tag"));
     }
+    fetch_doc_from(release::Source::GitHub, &doc_url(tag)).or_else(|github| {
+        fetch_doc_from(release::Source::LarpCity, &larpcity_doc_url(tag))
+            .map_err(|larpcity| format!("{github}; {larpcity}"))
+    })
+}
+
+/// The text at `url`, which is on `source`; a failure names the source.
+fn fetch_doc_from(source: release::Source, url: &str) -> Result<String, String> {
     let agent = release::agent(Duration::from_secs(30));
     let mut response = agent
-        .get(&doc_url(tag))
+        .get(url)
         .header("User-Agent", release::user_agent())
         .call()
-        .map_err(|error| format!("could not reach GitHub: {error}"))?;
+        .map_err(|error| format!("could not reach {}: {error}", source.label()))?;
     let code = response.status().as_u16();
     if code != 200 {
         return Err(format!(
-            "GitHub answered with HTTP {code} for {}",
-            doc_url(tag)
+            "{} answered with HTTP {code} for {url}",
+            source.label()
         ));
     }
     response
         .body_mut()
         .read_to_string()
-        .map_err(|error| format!("could not read the answer: {error}"))
+        .map_err(|error| format!("could not read the answer from {}: {error}", source.label()))
 }
 
 /// Saves a copy of the documentation in `home` as [`SAVED_NAME`] (through a
@@ -1094,6 +1113,8 @@ mod tests {
         );
         assert!(standard.flag("LARP_REFLEX").is_some());
         assert!(standard.count() > 100 && amd.count() > standard.count());
+        // The Intel Arc build has no list of its own bundled: the standard one.
+        assert_eq!(standard, bundled_for(Some(release::Flavor::Arc)));
     }
 
     #[test]
@@ -1129,6 +1150,11 @@ mod tests {
         assert_eq!(
             doc_url("v1.1.2-amd"),
             "https://raw.githubusercontent.com/larpcity/larp/v1.1.2-amd/docs/environment-variables.md"
+        );
+        // The second place to look, where a release is published first.
+        assert_eq!(
+            larpcity_doc_url("v1.3.1-arc-rc.4"),
+            "https://git.larpcity.xyz/larpcity/larp/raw/tag/v1.3.1-arc-rc.4/docs/environment-variables.md"
         );
     }
 

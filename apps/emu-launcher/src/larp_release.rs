@@ -4,8 +4,11 @@
 //! `emu-launcher --setup-larp` both call [`run_setup`].
 //!
 //! Only the FULL zips are used (the UPDATE zips are partial, relative to the
-//! previous release). A download is checked against the SHA-256 digest GitHub
-//! lists for the asset; an asset without one is refused.
+//! previous release). The releases are read from larp's own server
+//! (git.larpcity.xyz, which has a release first) and from GitHub, and merged
+//! per tag. A download is checked against the SHA-256 the release lists for the
+//! asset (GitHub's digest, else the release's checksum file, else a line of its
+//! notes); an asset without one is refused.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,8 +18,22 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// The list of larp's releases, newest first.
-pub const RELEASES_URL: &str = "https://api.github.com/repos/larpcity/larp/releases?per_page=30";
+/// GitHub's list of larp's releases, newest first (one page holds them all
+/// for now; GitHub gives at most 100).
+pub const GITHUB_RELEASES_URL: &str =
+    "https://api.github.com/repos/larpcity/larp/releases?per_page=100";
+
+/// larp's own server's list of its releases, newest first (Gitea's API): read
+/// page by page with `&page=N` ([`LARPCITY_PAGE_SIZE`] at most per page).
+pub const LARPCITY_RELEASES_URL: &str =
+    "https://git.larpcity.xyz/api/v1/repos/larpcity/larp/releases?limit=50";
+
+/// How many releases the server's page holds at most (its own limit): a
+/// shorter page is the last one.
+const LARPCITY_PAGE_SIZE: usize = 50;
+
+/// How many pages of the server's list are read.
+const LARPCITY_MAX_PAGES: usize = 3;
 
 /// The file the launcher writes in larp's home after an install.
 pub const MARKER_NAME: &str = ".emu-launcher-install.toml";
@@ -49,9 +66,13 @@ pub enum ReleaseError {
     Http(u16),
     /// The answer was not the releases JSON.
     Parse(String),
+    /// A request to git.larpcity.xyz failed; the text says how, naming that
+    /// server (the four above are told about GitHub).
+    Remote { source: Source, why: String },
     /// No release has a FULL package for this build.
     NoRelease(Flavor),
-    /// The asset has no usable SHA-256 digest, so it cannot be verified.
+    /// The asset has no usable SHA-256 (no digest, no checksum file or notes
+    /// line that names it, or lines that disagree), so it cannot be verified.
     NoDigest(String),
     /// The download's SHA-256 is not the listed one.
     DigestMismatch { expected: String, got: String },
@@ -76,6 +97,7 @@ impl std::fmt::Display for ReleaseError {
             ReleaseError::RateLimited(why) => write!(f, "GitHub is limiting requests: {why}"),
             ReleaseError::Http(code) => write!(f, "GitHub answered with HTTP {code}"),
             ReleaseError::Parse(why) => write!(f, "unexpected answer from GitHub: {why}"),
+            ReleaseError::Remote { why, .. } => write!(f, "{why}"),
             ReleaseError::NoRelease(flavor) => write!(
                 f,
                 "larp has no release with a full package for the {} build",
@@ -83,7 +105,7 @@ impl std::fmt::Display for ReleaseError {
             ),
             ReleaseError::NoDigest(asset) => write!(
                 f,
-                "GitHub lists no SHA-256 for {asset}, so it cannot be verified; not installing it"
+                "no SHA-256 is listed for {asset}, so it cannot be verified; not installing it"
             ),
             ReleaseError::DigestMismatch { expected, got } => write!(
                 f,
@@ -110,13 +132,53 @@ fn io_error(what: &str, error: std::io::Error) -> ReleaseError {
     ReleaseError::Io(format!("{what}: {error}"))
 }
 
+/// Where a release (its listing, its checksum file, its package) comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// larp's own server, which has a release first.
+    LarpCity,
+    /// GitHub, the mirror, whose assets carry a digest.
+    GitHub,
+}
+
+impl Source {
+    /// The name shown to the user.
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::LarpCity => "git.larpcity.xyz",
+            Source::GitHub => "GitHub",
+        }
+    }
+}
+
+/// `error` as told for `source`: the GitHub variants already name GitHub, so
+/// an error of the other source becomes [`ReleaseError::Remote`] with the same
+/// words about that server instead (so a failure of git.larpcity.xyz never
+/// says GitHub). Any other error is left as it is.
+fn told_for(source: Source, error: ReleaseError) -> ReleaseError {
+    if source == Source::GitHub {
+        return error;
+    }
+    let label = source.label();
+    let why = match error {
+        ReleaseError::Network(why) => format!("could not reach {label}: {why}"),
+        ReleaseError::RateLimited(why) => format!("{label} is limiting requests: {why}"),
+        ReleaseError::Http(code) => format!("{label} answered with HTTP {code}"),
+        ReleaseError::Parse(why) => format!("unexpected answer from {label}: {why}"),
+        other => return other,
+    };
+    ReleaseError::Remote { source, why }
+}
+
 // ---------------------------------------------------------------------------
 // Builds and releases.
 
-/// Which of larp's builds: the AMD one or the standard one.
+/// Which of larp's builds: the AMD one, the Intel Arc one or the standard one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Flavor {
     Amd,
+    /// The Intel Arc build.
+    Arc,
     Standard,
 }
 
@@ -124,19 +186,22 @@ impl Flavor {
     pub fn label(self) -> &'static str {
         match self {
             Flavor::Amd => "AMD",
+            Flavor::Arc => "Intel Arc",
             Flavor::Standard => "standard",
         }
     }
 
     /// Whether `name` is this build's FULL package: the AMD one ends with
-    /// `-windows-amd-full.zip`; the standard one with `-windows-nvidia-full.zip`
-    /// (older releases) or `-windows-full.zip` (v1.2.0 on: one release for all
-    /// cards, the plain Windows package is the standard build). Any case. Never
-    /// the other build's, nor Linux's, nor an UPDATE zip.
+    /// `-windows-amd-full.zip`; the Intel Arc one with `-windows-arc-full.zip`;
+    /// the standard one with `-windows-nvidia-full.zip` (older releases) or
+    /// `-windows-full.zip` (v1.2.0 on: one release for all cards, the plain
+    /// Windows package is the standard build). Any case. Never the other
+    /// builds', nor Linux's, nor an UPDATE zip.
     fn is_full_asset(self, name: &str) -> bool {
         let name = name.to_lowercase();
         match self {
             Flavor::Amd => name.ends_with("-windows-amd-full.zip"),
+            Flavor::Arc => name.ends_with("-windows-arc-full.zip"),
             Flavor::Standard => {
                 name.ends_with("-windows-nvidia-full.zip") || name.ends_with("-windows-full.zip")
             }
@@ -200,8 +265,13 @@ pub struct ReleaseNote {
 /// `## Shader Cache Compatibility: **NONE** (...)`: a line naming the shader
 /// (or shader/pipeline) cache, then "impact", "compatibility" or a
 /// parenthesis, then a colon; the first word after the colon (marks, quotes
-/// and spaces ignored) is FULL, PARTIAL or NONE. Any case. A line whose first
-/// word is something else (an NVIDIA/AMD split, say) says nothing.
+/// and spaces ignored) is FULL, PARTIAL or NONE. Any case. Only the first line
+/// of the notes that is such a shader-cache line decides: if its first word is
+/// something else (an NVIDIA/AMD split, or prose such as `400 of 1110 programs
+/// change`) the release says nothing, and the lines below it are not looked at
+/// (a release candidate's notes repeat the sections of the earlier ones, whose
+/// labels are not this release's). Lines that are not shader-cache lines are
+/// skipped on the way to it.
 pub fn parse_shader_cache(body: &str) -> Option<ShaderCache> {
     for line in body.lines() {
         let line: String = line.replace(['*', '`', '>', '#', '_'], "").to_lowercase();
@@ -229,12 +299,13 @@ pub fn parse_shader_cache(body: &str) -> Option<ShaderCache> {
             .chars()
             .take_while(|c| c.is_ascii_alphabetic())
             .collect();
-        match word.as_str() {
-            "full" => return Some(ShaderCache::Full),
-            "partial" => return Some(ShaderCache::Partial),
-            "none" => return Some(ShaderCache::None),
-            _ => {}
-        }
+        // The first shader-cache line is the answer, whatever its word is.
+        return match word.as_str() {
+            "full" => Some(ShaderCache::Full),
+            "partial" => Some(ShaderCache::Partial),
+            "none" => Some(ShaderCache::None),
+            _ => None,
+        };
     }
     None
 }
@@ -270,14 +341,18 @@ pub struct ReleaseInfo {
     pub name: String,
     pub flavor: Flavor,
     pub prerelease: bool,
-    /// `published_at` as GitHub gives it (`2026-12-05T10:11:12Z`).
+    /// `published_at` as the source gives it (`2026-12-05T10:11:12Z`).
     pub published_at: String,
     /// The release's page.
     pub html_url: String,
     pub asset_name: String,
     pub size: u64,
+    /// Where the package is downloaded from: the `source`'s own address.
     pub url: String,
-    /// The lower-case SHA-256 of the asset, from GitHub's digest.
+    /// Which listing this release was taken from.
+    pub source: Source,
+    /// The lower-case SHA-256 of the asset: GitHub's digest, else the one in
+    /// the release's checksum file, else the one in its notes.
     pub sha256: String,
     /// Every release of this build (newest first, this one included) with
     /// what its notes say about the shader cache.
@@ -302,77 +377,325 @@ pub(crate) fn parse_digest(digest: &str) -> Option<String> {
     (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| hex.to_lowercase())
 }
 
-/// Picks the release for `flavor` from the releases JSON: of the releases
-/// that qualify, the one with the highest version ([`compare_versions`]; the
-/// first listed of equal ones, so a release candidate listed before its final
-/// release loses to it). For the AMD build those are the non-draft releases
-/// with a `*-windows-amd-FULL.zip` asset (a prerelease is fine); for the
-/// standard build the non-draft ones with a `*-windows-nvidia-FULL.zip` or
-/// (v1.2.0 on) `*-windows-FULL.zip` ([`Flavor::is_full_asset`]), and no
-/// prerelease unless `prereleases` is set (the AMD build ignores it). An asset
-/// without a SHA-256 digest is refused. The `history` is every qualifying
-/// release, as listed.
+/// What the two sources listed in one check: each one's releases JSON, or
+/// `None` for a source whose fetch failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listings {
+    /// git.larpcity.xyz's releases (its pages joined into one JSON list).
+    pub larpcity: Option<String>,
+    /// GitHub's releases JSON.
+    pub github: Option<String>,
+    /// A line for each source that could not be read, for the log.
+    pub problems: Vec<String>,
+}
+
+impl Listings {
+    /// GitHub's list alone.
+    pub fn github_only(json: impl Into<String>) -> Listings {
+        Listings {
+            github: Some(json.into()),
+            ..Listings::default()
+        }
+    }
+}
+
+/// A release picked from the listings, whose checksum is not settled yet:
+/// [`Picked::complete`] does that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked {
+    /// The release; its `sha256` stays empty until the checksum is settled.
+    pub info: ReleaseInfo,
+    /// The asset's digest, when its listing has one (GitHub's).
+    digest: Option<String>,
+    /// The release's checksum file (`SHA256SUMS.txt` or `sha256.txt`), when
+    /// it has one.
+    sums_url: Option<String>,
+    /// The release notes.
+    notes: String,
+}
+
+/// Whether an asset is a release's checksum file.
+fn is_sums_file(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name == "sha256sums.txt" || name == "sha256.txt"
+}
+
+/// What a text says about one asset's SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Checksum {
+    /// The (lower-case) hash every counting line gives.
+    Found(String),
+    /// Counting lines give different hashes.
+    Conflict,
+    /// No line counts.
+    Nothing,
+}
+
+/// Whether `line` has `asset` in it as a whole file name (both lower-case):
+/// not as the tail or head of a longer name (`x-larp-...zip`, `...zip.sig`).
+fn names_asset(line: &str, asset: &str) -> bool {
+    let file_char = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    line.match_indices(asset).any(|(at, _)| {
+        let before = line[..at].chars().next_back();
+        let mut after = line[at + asset.len()..].chars();
+        let next = after.next();
+        before.is_none_or(|c| !(file_char(c) || c == '.'))
+            && next.is_none_or(|c| {
+                !(file_char(c) || (c == '.' && after.next().is_some_and(char::is_alphanumeric)))
+            })
+    })
+}
+
+/// The SHA-256 of `asset` in a checksum file or in release notes: a line counts
+/// when it has the asset's exact file name (any case) and exactly one token of
+/// 64 hex digits (a whole word; any case); the hash is that token, lower-cased.
+/// `SHA256SUMS.txt` lines (`<hash>  <name>`, any line ending) and notes lines
+/// (`<name>  <hash>`) read the same way. Lines that disagree are a
+/// [`Checksum::Conflict`].
+fn find_checksum(text: &str, asset: &str) -> Checksum {
+    let asset = asset.to_lowercase();
+    let mut found: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.to_lowercase();
+        if !names_asset(&line, &asset) {
+            continue;
+        }
+        let mut hashes = line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| word.len() == 64 && word.bytes().all(|b| b.is_ascii_hexdigit()));
+        if let (Some(hash), None) = (hashes.next(), hashes.next())
+            && !found.iter().any(|known| known == hash)
+        {
+            found.push(hash.to_string());
+        }
+    }
+    match found.len() {
+        0 => Checksum::Nothing,
+        1 => Checksum::Found(found.remove(0)),
+        _ => Checksum::Conflict,
+    }
+}
+
+impl Picked {
+    /// The release with its SHA-256 settled, in this order: the asset's digest;
+    /// the release's checksum file, read by `fetch_sums` (given the source and
+    /// the file's address) only when there is no digest; a line of the
+    /// release notes. Lines that disagree, or no hash at all, refuse the
+    /// release with [`ReleaseError::NoDigest`]; a checksum file that could
+    /// not be read is that error when the notes have nothing either.
+    pub fn complete(
+        self,
+        fetch_sums: &dyn Fn(Source, &str) -> Result<String, ReleaseError>,
+    ) -> Result<ReleaseInfo, ReleaseError> {
+        let mut info = self.info;
+        if let Some(digest) = self.digest {
+            info.sha256 = digest;
+            return Ok(info);
+        }
+        let refused = || ReleaseError::NoDigest(info.asset_name.clone());
+        let mut unread = None;
+        if let Some(url) = &self.sums_url {
+            match fetch_sums(info.source, url) {
+                Ok(text) => match find_checksum(&text, &info.asset_name) {
+                    Checksum::Found(hash) => {
+                        info.sha256 = hash;
+                        return Ok(info);
+                    }
+                    Checksum::Conflict => return Err(refused()),
+                    Checksum::Nothing => {}
+                },
+                Err(error) => unread = Some(error),
+            }
+        }
+        match find_checksum(&self.notes, &info.asset_name) {
+            Checksum::Found(hash) => {
+                info.sha256 = hash;
+                Ok(info)
+            }
+            Checksum::Conflict => Err(refused()),
+            Checksum::Nothing => Err(unread.unwrap_or_else(refused)),
+        }
+    }
+}
+
+/// A qualifying release of one listing, as one entry of the merged list.
+struct Candidate<'a> {
+    release: &'a RawRelease,
+    /// The index of the build's FULL asset in `release.assets`.
+    package: usize,
+    source: Source,
+}
+
+/// The non-draft releases of a listing with the FULL package of `flavor`, and
+/// that package's place among their assets.
+fn with_package(releases: &[RawRelease], flavor: Flavor) -> Vec<(&RawRelease, usize)> {
+    releases
+        .iter()
+        .filter(|release| !release.draft)
+        .filter_map(|release| {
+            let package = release
+                .assets
+                .iter()
+                .position(|asset| flavor.is_full_asset(&asset.name))?;
+            Some((release, package))
+        })
+        .collect()
+}
+
+/// A source's listing parsed; a failure is told for that source.
+fn parse_listing(json: &str, source: Source) -> Result<Vec<RawRelease>, ReleaseError> {
+    serde_json::from_str(json)
+        .map_err(|error| told_for(source, ReleaseError::Parse(error.to_string())))
+}
+
+/// Picks the release for `flavor` from the two sources' releases JSON (each
+/// `None` when its fetch failed; a listing that does not parse counts as
+/// failed too), without reading anything else: the checksum is settled by
+/// [`Picked::complete`].
+///
+/// The listings are merged per tag: GitHub's entry wins for a tag when it
+/// qualifies (it carries GitHub's digest and its CDN); git.larpcity.xyz's is
+/// used for a tag GitHub does not have yet, or has without the build's FULL
+/// package. Of a tag in both, the history has it once. Those that qualify are
+/// the non-draft releases with the build's FULL package: for the AMD build a
+/// `*-windows-amd-FULL.zip`, for Intel Arc a `*-windows-arc-FULL.zip`, for
+/// the standard build a `*-windows-nvidia-FULL.zip` or (v1.2.0 on)
+/// `*-windows-FULL.zip` ([`Flavor::is_full_asset`]). When `prereleases` is off
+/// and the build has a qualifying release that is not a pre-release, only the
+/// non-pre-releases are considered; with `prereleases` on, or for a build that
+/// has no stable release at all (Intel Arc for now), all are. Of those the one
+/// with the highest version ([`compare_versions`]) is picked; of equal ones the
+/// first listed (a release only git.larpcity.xyz has comes before GitHub's),
+/// so a release candidate listed before its final release loses to it. The
+/// `history` is every one considered, as listed. Both listings failing is
+/// GitHub's error.
+pub fn pick_merged(
+    github: Option<&str>,
+    larpcity: Option<&str>,
+    flavor: Flavor,
+    prereleases: bool,
+) -> Result<Picked, ReleaseError> {
+    let mut github_error = None;
+    let github = match github.map(|json| parse_listing(json, Source::GitHub)) {
+        Some(Ok(list)) => Some(list),
+        Some(Err(error)) => {
+            github_error = Some(error);
+            None
+        }
+        None => None,
+    };
+    let mut larpcity_error = None;
+    let larpcity = match larpcity.map(|json| parse_listing(json, Source::LarpCity)) {
+        Some(Ok(list)) => Some(list),
+        Some(Err(error)) => {
+            larpcity_error = Some(error);
+            None
+        }
+        None => None,
+    };
+    if github.is_none() && larpcity.is_none() {
+        return Err(github_error
+            .or(larpcity_error)
+            .unwrap_or(ReleaseError::NoRelease(flavor)));
+    }
+    let github = github.unwrap_or_default();
+    let larpcity = larpcity.unwrap_or_default();
+    let on_github = with_package(&github, flavor);
+    let on_larpcity = with_package(&larpcity, flavor);
+    // One entry per tag: GitHub's where it qualifies, else git.larpcity.xyz's.
+    let mut merged: Vec<Candidate> = Vec::new();
+    for &(release, package) in &on_larpcity {
+        if !on_github
+            .iter()
+            .any(|(copy, _)| copy.tag_name == release.tag_name)
+        {
+            merged.push(Candidate {
+                release,
+                package,
+                source: Source::LarpCity,
+            });
+        }
+    }
+    for &(release, package) in &on_github {
+        merged.push(Candidate {
+            release,
+            package,
+            source: Source::GitHub,
+        });
+    }
+    let mut seen = std::collections::HashSet::new();
+    merged.retain(|entry| {
+        let release: &RawRelease = entry.release;
+        seen.insert(release.tag_name.as_str())
+    });
+    let has_stable = merged.iter().any(|entry| !entry.release.prerelease);
+    let considered: Vec<&Candidate> = merged
+        .iter()
+        .filter(|entry| prereleases || !has_stable || !entry.release.prerelease)
+        .collect();
+    let history: Vec<ReleaseNote> = considered
+        .iter()
+        .map(|entry| ReleaseNote {
+            tag: entry.release.tag_name.clone(),
+            shader: entry.release.body.as_deref().and_then(parse_shader_cache),
+        })
+        .collect();
+    let best = considered.iter().copied().reduce(|best, entry| {
+        if compare_versions(&entry.release.tag_name, &best.release.tag_name)
+            == std::cmp::Ordering::Greater
+        {
+            entry
+        } else {
+            best
+        }
+    });
+    let Some(Candidate {
+        release,
+        package,
+        source,
+    }) = best
+    else {
+        return Err(ReleaseError::NoRelease(flavor));
+    };
+    let asset = &release.assets[*package];
+    Ok(Picked {
+        info: ReleaseInfo {
+            name: release
+                .name
+                .clone()
+                .unwrap_or_else(|| release.tag_name.clone()),
+            tag: release.tag_name.clone(),
+            flavor,
+            prerelease: release.prerelease,
+            published_at: release.published_at.clone().unwrap_or_default(),
+            html_url: release.html_url.clone(),
+            asset_name: asset.name.clone(),
+            size: asset.size,
+            url: asset.browser_download_url.clone(),
+            source: *source,
+            sha256: String::new(),
+            history,
+        },
+        digest: asset.digest.as_deref().and_then(parse_digest),
+        sums_url: release
+            .assets
+            .iter()
+            .find(|other| is_sums_file(&other.name) && !other.browser_download_url.is_empty())
+            .map(|other| other.browser_download_url.clone()),
+        notes: release.body.clone().unwrap_or_default(),
+    })
+}
+
+/// Picks the release for `flavor` from GitHub's releases JSON alone and
+/// without the network ([`pick_merged`] has the rules): an asset whose release
+/// has no digest and no checksum line in its notes is refused with
+/// [`ReleaseError::NoDigest`] (a checksum file is not read here).
 pub fn pick_release(
     json: &str,
     flavor: Flavor,
     prereleases: bool,
 ) -> Result<ReleaseInfo, ReleaseError> {
-    let releases: Vec<RawRelease> =
-        serde_json::from_str(json).map_err(|error| ReleaseError::Parse(error.to_string()))?;
-    // The release's FULL package, when it qualifies.
-    let package_of = |release: &RawRelease| -> Option<usize> {
-        if release.draft || (flavor == Flavor::Standard && release.prerelease && !prereleases) {
-            return None;
-        }
-        release
-            .assets
-            .iter()
-            .position(|asset| flavor.is_full_asset(&asset.name))
-    };
-    let history: Vec<ReleaseNote> = releases
-        .iter()
-        .filter(|release| package_of(release).is_some())
-        .map(|release| ReleaseNote {
-            tag: release.tag_name.clone(),
-            shader: release.body.as_deref().and_then(parse_shader_cache),
-        })
-        .collect();
-    let mut best: Option<(&RawRelease, usize)> = None;
-    for release in &releases {
-        let Some(package) = package_of(release) else {
-            continue;
-        };
-        if best.is_none_or(|(held, _)| {
-            compare_versions(&release.tag_name, &held.tag_name) == std::cmp::Ordering::Greater
-        }) {
-            best = Some((release, package));
-        }
-    }
-    let Some((release, package)) = best else {
-        return Err(ReleaseError::NoRelease(flavor));
-    };
-    let asset = &release.assets[package];
-    let sha256 = asset
-        .digest
-        .as_deref()
-        .and_then(parse_digest)
-        .ok_or_else(|| ReleaseError::NoDigest(asset.name.clone()))?;
-    Ok(ReleaseInfo {
-        name: release
-            .name
-            .clone()
-            .unwrap_or_else(|| release.tag_name.clone()),
-        tag: release.tag_name.clone(),
-        flavor,
-        prerelease: release.prerelease,
-        published_at: release.published_at.clone().unwrap_or_default(),
-        html_url: release.html_url.clone(),
-        asset_name: asset.name.clone(),
-        size: asset.size,
-        url: asset.browser_download_url.clone(),
-        sha256,
-        history,
-    })
+    pick_merged(Some(json), None, flavor, prereleases)?.complete(&|_, _| Ok(String::new()))
 }
 
 // ---------------------------------------------------------------------------
@@ -406,34 +729,134 @@ pub(crate) fn status_error(code: u16, reset: Option<&str>) -> ReleaseError {
     }
 }
 
-/// Downloads the releases JSON (unauthenticated).
-pub fn fetch_releases_json() -> Result<String, ReleaseError> {
+/// The text at `url` (unauthenticated), asked for as `accept`; any failure is
+/// told for `source`.
+fn get_text(source: Source, url: &str, accept: &str) -> Result<String, ReleaseError> {
     let agent = agent(Duration::from_secs(30));
-    let mut response = agent
-        .get(RELEASES_URL)
-        .header("User-Agent", user_agent())
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|error| ReleaseError::Network(error.to_string()))?;
-    let code = response.status().as_u16();
-    if code != 200 {
-        let reset = response
-            .headers()
-            .get("x-ratelimit-reset")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        return Err(status_error(code, reset.as_deref()));
-    }
-    response
-        .body_mut()
-        .read_to_string()
-        .map_err(|error| ReleaseError::Network(error.to_string()))
+    let read = || {
+        let mut response = agent
+            .get(url)
+            .header("User-Agent", user_agent())
+            .header("Accept", accept)
+            .call()
+            .map_err(|error| ReleaseError::Network(error.to_string()))?;
+        let code = response.status().as_u16();
+        if code != 200 {
+            let reset = response
+                .headers()
+                .get("x-ratelimit-reset")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            return Err(status_error(code, reset.as_deref()));
+        }
+        response
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| ReleaseError::Network(error.to_string()))
+    };
+    read().map_err(|error| told_for(source, error))
 }
 
-/// The newest release of `flavor` GitHub lists now (`prereleases`: see
-/// [`pick_release`]).
+/// Downloads GitHub's releases JSON.
+pub fn fetch_github_json() -> Result<String, ReleaseError> {
+    get_text(
+        Source::GitHub,
+        GITHUB_RELEASES_URL,
+        "application/vnd.github+json",
+    )
+}
+
+/// Reads a paged list as `fetch_page` gives its pages (1, 2, ...) until one
+/// holds fewer than a full page, or [`LARPCITY_MAX_PAGES`] were read, and
+/// joins them into one JSON list. A page that fails or is no list fails it all.
+fn join_pages(
+    fetch_page: &mut dyn FnMut(usize) -> Result<String, ReleaseError>,
+) -> Result<String, ReleaseError> {
+    let mut all: Vec<serde_json::Value> = Vec::new();
+    for page in 1..=LARPCITY_MAX_PAGES {
+        let text = fetch_page(page)?;
+        let releases: Vec<serde_json::Value> = serde_json::from_str(&text)
+            .map_err(|error| told_for(Source::LarpCity, ReleaseError::Parse(error.to_string())))?;
+        let count = releases.len();
+        all.extend(releases);
+        if count < LARPCITY_PAGE_SIZE {
+            break;
+        }
+    }
+    serde_json::to_string(&all)
+        .map_err(|error| told_for(Source::LarpCity, ReleaseError::Parse(error.to_string())))
+}
+
+/// Downloads git.larpcity.xyz's releases JSON, page by page.
+pub fn fetch_larpcity_json() -> Result<String, ReleaseError> {
+    join_pages(&mut |page| {
+        get_text(
+            Source::LarpCity,
+            &format!("{LARPCITY_RELEASES_URL}&page={page}"),
+            "application/json",
+        )
+    })
+}
+
+/// The listings of one check from what each source's fetch gave: a source that
+/// failed is absent (with a line in `problems`); both failing is GitHub's
+/// error.
+fn listings_of(
+    github: Result<String, ReleaseError>,
+    larpcity: Result<String, ReleaseError>,
+) -> Result<Listings, ReleaseError> {
+    if let (Err(error), Err(_)) = (&github, &larpcity) {
+        return Err(error.clone());
+    }
+    let mut problems = Vec::new();
+    let mut keep = |source: Source, result: Result<String, ReleaseError>| {
+        result
+            .map_err(|error| problems.push(format!("{}: {error}", source.label())))
+            .ok()
+    };
+    let larpcity = keep(Source::LarpCity, larpcity);
+    let github = keep(Source::GitHub, github);
+    Ok(Listings {
+        larpcity,
+        github,
+        problems,
+    })
+}
+
+/// Downloads both sources' releases JSON. One of them failing is fine (it is
+/// left out); both failing is GitHub's error.
+pub fn fetch_listings() -> Result<Listings, ReleaseError> {
+    let github = fetch_github_json();
+    let larpcity = fetch_larpcity_json();
+    listings_of(github, larpcity)
+}
+
+/// A release's checksum file, read from its own source.
+fn fetch_checksum_file(source: Source, url: &str) -> Result<String, ReleaseError> {
+    get_text(source, url, "*/*")
+}
+
+/// The release of `flavor` the listings offer, its SHA-256 settled (the
+/// release's checksum file is read when it has no digest); `prereleases`: see
+/// [`pick_merged`].
+pub fn latest_from(
+    listings: &Listings,
+    flavor: Flavor,
+    prereleases: bool,
+) -> Result<ReleaseInfo, ReleaseError> {
+    pick_merged(
+        listings.github.as_deref(),
+        listings.larpcity.as_deref(),
+        flavor,
+        prereleases,
+    )?
+    .complete(&fetch_checksum_file)
+}
+
+/// The newest release of `flavor` git.larpcity.xyz and GitHub list now
+/// (`prereleases`: see [`pick_merged`]).
 pub fn check_latest(flavor: Flavor, prereleases: bool) -> Result<ReleaseInfo, ReleaseError> {
-    pick_release(&fetch_releases_json()?, flavor, prereleases)
+    latest_from(&fetch_listings()?, flavor, prereleases)
 }
 
 // ---------------------------------------------------------------------------
@@ -459,7 +882,10 @@ pub struct Installed {
 /// first word, which is `larp` or `LarpCity` in any case; the build is AMD
 /// when the tag contains `-amd` (`v1.1.12-amd`, `v1.1.12-amd.2`), or the line
 /// has `[AMD]`, the word `AMD` (`LARP v1.2.0 (FULL — Windows AMD
-/// (amd-test))`) or `amd-test`; anything else is the standard build.
+/// (amd-test))`) or `amd-test`; else Intel Arc when the tag has the word `arc`
+/// in any case (`v1.3.1-arc-rc.4`) or the line has the word `Arc` (`Windows
+/// Intel Arc [Test]`); anything else is the standard build. Words are runs of
+/// letters and digits, so `search` is no `arc`.
 pub fn parse_build_txt(text: &str) -> Option<(String, Flavor)> {
     let line = text.lines().next()?.trim();
     let mut words = line.split_whitespace();
@@ -474,7 +900,20 @@ pub fn parse_build_txt(text: &str) -> Option<(String, Flavor)> {
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|word| word == "AMD")
         || line.to_lowercase().contains("amd-test");
-    Some((tag, if amd { Flavor::Amd } else { Flavor::Standard }))
+    let arc = tag
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("arc"))
+        || line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "Arc");
+    let build = if amd {
+        Flavor::Amd
+    } else if arc {
+        Flavor::Arc
+    } else {
+        Flavor::Standard
+    };
+    Some((tag, build))
 }
 
 /// The installed larp of a home: the launcher's marker, else the package's
@@ -633,6 +1072,12 @@ fn tag_parts(tag: &str) -> (Vec<u64>, Option<(u8, u64)>) {
 /// it before `v1.2.6`).
 pub fn version_key(tag: &str) -> Vec<u64> {
     tag_parts(tag).0
+}
+
+/// Whether a tag has a pre-release marker (`v1.3.1-rc.4`, `v1.3.1-amd-rc.4`,
+/// `-beta.1`, `-alpha`, `-pre`; see [`compare_versions`]).
+pub fn is_pre_release_tag(tag: &str) -> bool {
+    tag_parts(tag).1.is_some()
 }
 
 /// Compares two tags by their numbers (missing numbers count as 0). Of two
@@ -872,8 +1317,8 @@ pub fn stream_to_file(
     }
 }
 
-/// Downloads a release's package into `downloads` (reusing a zip that is
-/// already there and matches its digest) and returns its path.
+/// Downloads a release's package from its source into `downloads` (reusing a
+/// zip that is already there and matches its SHA-256) and returns its path.
 pub fn download(
     info: &ReleaseInfo,
     downloads: &Path,
@@ -888,10 +1333,10 @@ pub fn download(
         .get(&info.url)
         .header("User-Agent", user_agent())
         .call()
-        .map_err(|error| ReleaseError::Network(error.to_string()))?;
+        .map_err(|error| told_for(info.source, ReleaseError::Network(error.to_string())))?;
     let code = response.status().as_u16();
     if code != 200 {
-        return Err(status_error(code, None));
+        return Err(told_for(info.source, status_error(code, None)));
     }
     let total = response
         .headers()
@@ -900,7 +1345,8 @@ pub fn download(
         .and_then(|value| value.parse().ok())
         .unwrap_or(info.size);
     let mut reader = response.body_mut().as_reader();
-    stream_to_file(&mut reader, total, &dest, &info.sha256, progress)?;
+    stream_to_file(&mut reader, total, &dest, &info.sha256, progress)
+        .map_err(|error| told_for(info.source, error))?;
     Ok(dest)
 }
 
@@ -1597,7 +2043,8 @@ pub struct SetupRequest {
     /// larp's home.
     pub home: PathBuf,
     pub flavor: Flavor,
-    /// Pre-releases of the standard build are offered ([`pick_release`]).
+    /// Release candidates (test builds) are offered for the build
+    /// ([`pick_merged`]).
     pub prereleases: bool,
     /// Where the zip is downloaded (`<base>\downloads`).
     pub downloads: PathBuf,
@@ -1656,25 +2103,28 @@ impl Outcome {
 }
 
 /// Checks, and installs, updates or switches when needed:
-/// `releases_json` is the releases list (`None`: fetch it now). A
-/// `running_images` supplier tells which larp.exe processes run. Steps are
-/// told to `log`.
+/// `listings` are the releases lists of the two sources (`None`: fetch them
+/// now). A `running_images` supplier tells which larp.exe processes run. Steps
+/// are told to `log`.
 pub fn run_setup(
     request: &SetupRequest,
-    releases_json: Option<String>,
+    listings: Option<Listings>,
     running_images: &dyn Fn() -> Vec<PathBuf>,
     progress: &Progress,
     log: &mut dyn FnMut(&str),
 ) -> Result<Outcome, ReleaseError> {
     progress.set_stage(Stage::Checking);
-    let json = match releases_json {
-        Some(json) => json,
+    let listings = match listings {
+        Some(listings) => listings,
         None => {
-            log("asking GitHub for larp's releases");
-            fetch_releases_json()?
+            log("asking git.larpcity.xyz and GitHub for larp's releases");
+            fetch_listings()?
         }
     };
-    let latest = pick_release(&json, request.flavor, request.prereleases)?;
+    for problem in &listings.problems {
+        log(&format!("could not read the releases from {problem}"));
+    }
+    let latest = latest_from(&listings, request.flavor, request.prereleases)?;
     log(&format!(
         "latest {} build: {} ({})",
         request.flavor.label(),
@@ -1701,7 +2151,10 @@ pub fn run_setup(
         request.downloads.display()
     ));
     let zip = download(&latest, &request.downloads, progress)?;
-    log("verified: the SHA-256 is the one GitHub lists");
+    log(&format!(
+        "verified: the SHA-256 is the one {} lists",
+        latest.source.label()
+    ));
     let marker = Installed {
         tag: latest.tag.clone(),
         build: request.flavor,
@@ -1836,12 +2289,20 @@ mod tests {
             pick_release("[]", Flavor::Amd, false),
             Err(ReleaseError::NoRelease(Flavor::Amd))
         );
-        // Only prereleases: nothing for the standard build.
+        // Only prereleases: a build with no stable release at all is offered
+        // its newest pre-release, with the opt-in off too.
         let pre = r#"[{"tag_name":"v9-rc","prerelease":true,"draft":false,"assets":[
             {"name":"larp-v9-windows-nvidia-FULL.zip","size":1,"browser_download_url":"u",
              "digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}]}]"#;
+        for prereleases in [false, true] {
+            let info = pick_release(pre, Flavor::Standard, prereleases).expect("a release");
+            assert_eq!(info.tag, "v9-rc", "{prereleases}");
+            assert!(info.prerelease);
+        }
+        // A draft is no release for any opt-in.
+        let draft = pre.replace(r#""draft":false"#, r#""draft":true"#);
         assert_eq!(
-            pick_release(pre, Flavor::Standard, false),
+            pick_release(&draft, Flavor::Standard, true),
             Err(ReleaseError::NoRelease(Flavor::Standard))
         );
     }
@@ -2008,6 +2469,7 @@ mod tests {
             asset_name: String::new(),
             size: 0,
             url: String::new(),
+            source: Source::GitHub,
             sha256: String::new(),
             history: Vec::new(),
         }
@@ -2151,7 +2613,8 @@ mod tests {
     }
 
     /// The standard build is offered pre-releases only when asked; the
-    /// highest version wins, not the first listed; AMD is as it was.
+    /// highest version wins, not the first listed; the AMD build, with no
+    /// stable release in this list, is offered its pre-release either way.
     #[test]
     fn the_standard_build_gets_pre_releases_when_asked_and_the_highest_version_wins() {
         let all = real_releases(true);
@@ -2208,7 +2671,8 @@ mod tests {
             pick_release(linux_only, Flavor::Standard, true),
             Err(ReleaseError::NoRelease(Flavor::Standard))
         );
-        // AMD ignores the choice: its builds are pre-releases anyway.
+        // The AMD build here has no stable release, only a pre-release: the
+        // choice changes nothing, the pre-release is offered either way.
         for prereleases in [false, true] {
             let amd = pick_release(&all, Flavor::Amd, prereleases).expect("a release");
             assert_eq!(amd.tag, "v1.2.4-amd", "{prereleases}");
@@ -3123,7 +3587,7 @@ mod tests {
         let mut log = Vec::new();
         let outcome = run_setup(
             &request,
-            Some(json.clone()),
+            Some(Listings::github_only(json.clone())),
             &Vec::new,
             &Progress::default(),
             &mut |line| log.push(line.to_string()),
@@ -3154,7 +3618,7 @@ mod tests {
         // Again: up to date, nothing downloaded or touched.
         let again = run_setup(
             &request,
-            Some(json.clone()),
+            Some(Listings::github_only(json.clone())),
             &Vec::new,
             &Progress::default(),
             &mut |_| {},
@@ -3175,7 +3639,7 @@ mod tests {
         assert_eq!(
             run_setup(
                 &switch,
-                Some(json),
+                Some(Listings::github_only(json)),
                 &Vec::new,
                 &Progress::default(),
                 &mut |_| {}
@@ -3568,6 +4032,53 @@ mod tests {
         assert_eq!(p(body), Some(No));
     }
 
+    /// Only the first line of the notes that is a shader-cache line decides:
+    /// from v1.3.0 on the notes say it in prose, and each candidate's notes
+    /// repeat the sections of the earlier candidates further down, whose
+    /// labels are not this release's.
+    #[test]
+    fn only_the_first_shader_cache_line_of_the_notes_decides() {
+        // The real lines of v1.3.1-amd-rc.4, in the order of its notes: the
+        // first says it in prose, the later ones are rc.2's and rc.1's.
+        let amd_rc4 = [
+            r#"> - **Shader cache impact against `v1.3.1-amd-rc.3`:** 400 of 1110 translated shader programs change, so the first start after updating is slower once. Coming from v1.3.0 or older, all shaders are translated again once."#,
+            r#"Everything of rc.2 is in rc.3: one crash fix, more figures in the memory lines, and docs. **Shader cache impact against `v1.3.1-amd-rc.2`: NONE** for the shaders: every translated program is byte-identical to rc.2's"#,
+            r#"- **Shader cache impact against `v1.3.1-amd-rc.1`: NONE.** Nothing is translated again."#,
+        ]
+        .join("\n");
+        assert_eq!(parse_shader_cache(&amd_rc4), None);
+        // The first line of v1.3.1-amd-rc.3 (its own, in prose) and of
+        // v1.3.1-arc-rc.1 (a plain FULL).
+        let amd_rc3 = r#"> - **Shader cache impact: one re-translation, no pipeline rebuilt.** See below. The numbers are against `v1.3.0`, as for rc.1; from rc.1: NONE; from rc.2: NONE."#;
+        assert_eq!(parse_shader_cache(amd_rc3), None);
+        let arc_rc1 = r#"> - **Shader cache impact: FULL on Intel Arc** against `v1.3.0-arc-rc.1` (67 of 1,110 programs change). See below."#;
+        assert_eq!(parse_shader_cache(arc_rc1), Some(ShaderCache::Full));
+        // A later NONE does not turn a prose or a FULL line into one, and a
+        // later FULL does not either.
+        assert_eq!(
+            parse_shader_cache(&format!("{arc_rc1}\n{amd_rc4}\nShader cache impact: NONE")),
+            Some(ShaderCache::Full)
+        );
+        assert_eq!(
+            parse_shader_cache(&format!("{amd_rc3}\nShader cache impact: FULL")),
+            None
+        );
+        // Lines that are no shader-cache line are skipped on the way to it.
+        assert_eq!(
+            parse_shader_cache(&format!(
+                "Fixes.\nThe shader cache is kept: FULL is not needed.\nShader cache impact vs v1.3.0\n{arc_rc1}"
+            )),
+            Some(ShaderCache::Full)
+        );
+        // From rc.3 to rc.4 the pop-up says nothing about shaders: rc.4's
+        // notes do not give a plain label.
+        let history = [ReleaseNote {
+            tag: "v1.3.1-amd-rc.4".into(),
+            shader: parse_shader_cache(&amd_rc4),
+        }];
+        assert_eq!(shader_line(&history, "v1.3.1-amd-rc.3"), None);
+    }
+
     #[test]
     fn the_hotfix_popup_says_no_shader_recompile_when_its_notes_say_none() {
         let digest = "b".repeat(64);
@@ -3604,11 +4115,12 @@ mod tests {
         );
     }
 
-    /// The check and the decision against the live GitHub API for an installed
-    /// state read (only read) from the marker file named by
-    /// `EMU_LAUNCHER_MARKER`. Run with `--ignored --nocapture`.
+    /// The merged check (git.larpcity.xyz and GitHub) and the decision for an
+    /// installed state read (only read) from the marker file named by
+    /// `EMU_LAUNCHER_MARKER`, with the release-candidate choice off and on.
+    /// Run with `--ignored --nocapture`.
     #[test]
-    #[ignore = "asks GitHub for larp's releases; reads the marker named by EMU_LAUNCHER_MARKER"]
+    #[ignore = "asks git.larpcity.xyz and GitHub for larp's releases; reads the marker named by EMU_LAUNCHER_MARKER"]
     fn the_real_decision_for_an_installed_marker() {
         let Some(path) = std::env::var_os("EMU_LAUNCHER_MARKER") else {
             eprintln!("skipped: EMU_LAUNCHER_MARKER is not set");
@@ -3617,27 +4129,44 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("the marker");
         let installed: Installed = toml::from_str(&text).expect("a marker");
         println!(
-            "INSTALLED tag={} build={:?}",
-            installed.tag, installed.build
+            "INSTALLED tag={} build={:?} pre-release={}",
+            installed.tag,
+            installed.build,
+            is_pre_release_tag(&installed.tag)
         );
-        let latest = check_latest(installed.build, false).expect("the latest release");
+        let listings = fetch_listings().expect("the releases lists");
         println!(
-            "LATEST tag={} asset={} size={} history={:?}",
-            latest.tag,
-            latest.asset_name,
-            latest.size,
-            latest
-                .history
-                .iter()
-                .map(|n| (n.tag.as_str(), n.shader))
-                .collect::<Vec<_>>()
+            "LISTS git.larpcity.xyz={} GitHub={} problems={:?}",
+            listings.larpcity.is_some(),
+            listings.github.is_some(),
+            listings.problems
         );
-        let action = decide(Some(&installed), &latest, installed.build);
-        println!("ACTION {action:?} -> {}", latest.tag);
-        println!(
-            "SHADER LINE {:?}",
-            shader_line(&latest.history, &installed.tag)
-        );
+        for prereleases in [false, true] {
+            let latest =
+                latest_from(&listings, installed.build, prereleases).expect("the latest release");
+            println!(
+                "LATEST prereleases={prereleases} tag={} source={} asset={} size={} sha256={} history={:?}",
+                latest.tag,
+                latest.source.label(),
+                latest.asset_name,
+                latest.size,
+                latest.sha256,
+                latest
+                    .history
+                    .iter()
+                    .map(|n| (n.tag.as_str(), n.shader))
+                    .collect::<Vec<_>>()
+            );
+            let action = decide(Some(&installed), &latest, installed.build);
+            println!(
+                "ACTION prereleases={prereleases} {action:?} -> {}",
+                latest.tag
+            );
+            println!(
+                "SHADER LINE prereleases={prereleases} {:?}",
+                shader_line(&latest.history, &installed.tag)
+            );
+        }
     }
 
     // -- larp v1.2.0: one release, the standard package renamed ------------------------------
@@ -3809,17 +4338,1178 @@ mod tests {
         );
     }
 
-    /// Both builds' newest release from the live API (read only). Run with
-    /// `--ignored --nocapture`.
+    /// Every build's newest release from the live servers (read only). Run
+    /// with `--ignored --nocapture`.
     #[test]
-    #[ignore = "asks GitHub for larp's releases"]
+    #[ignore = "asks git.larpcity.xyz and GitHub for larp's releases"]
     fn the_real_latest_release_for_both_builds() {
-        for flavor in [Flavor::Standard, Flavor::Amd] {
+        for flavor in [Flavor::Standard, Flavor::Amd, Flavor::Arc] {
             let latest = check_latest(flavor, false).expect("the latest release");
             println!(
-                "LATEST {:?}: {} asset={} size={} sha256={}",
-                flavor, latest.tag, latest.asset_name, latest.size, latest.sha256
+                "LATEST {:?}: {} source={} asset={} size={} sha256={}",
+                flavor,
+                latest.tag,
+                latest.source.label(),
+                latest.asset_name,
+                latest.size,
+                latest.sha256
             );
         }
+    }
+
+    // -- two sources, Intel Arc and the pre-release rule -----------------------------------
+
+    /// The SHA-256 of an asset's name, standing in for the asset's own hash.
+    fn name_hash(name: &str) -> String {
+        hex(&Sha256::digest(name.as_bytes()))
+    }
+
+    /// One release as a listing of `source` gives it: GitHub's assets carry a
+    /// digest, git.larpcity.xyz's do not; `sums` adds a `SHA256SUMS.txt`
+    /// asset; `body` is the release notes.
+    fn listed(
+        source: Source,
+        tag: &str,
+        pre: bool,
+        assets: &[&str],
+        sums: bool,
+        body: &str,
+    ) -> String {
+        let host = match source {
+            Source::GitHub => "https://github.com/larpcity/larp/releases/download",
+            Source::LarpCity => "https://git.larpcity.xyz/larpcity/larp/releases/download",
+        };
+        let mut parts: Vec<String> = assets
+            .iter()
+            .map(|name| {
+                let digest = match source {
+                    Source::GitHub => format!(r#","digest":"sha256:{}""#, name_hash(name)),
+                    Source::LarpCity => String::new(),
+                };
+                format!(
+                    r#"{{"name":"{name}","size":121000000,"browser_download_url":"{host}/{tag}/{name}"{digest}}}"#
+                )
+            })
+            .collect();
+        if sums {
+            parts.push(format!(
+                r#"{{"name":"SHA256SUMS.txt","size":400,"browser_download_url":"{host}/{tag}/SHA256SUMS.txt"}}"#
+            ));
+        }
+        format!(
+            r#"{{"tag_name":"{tag}","name":"{tag}","prerelease":{pre},"draft":false,"published_at":"2026-12-10T10:00:00Z","html_url":"https://example.invalid/{tag}","body":{},"assets":[{}]}}"#,
+            serde_json::to_string(body).expect("json"),
+            parts.join(",")
+        )
+    }
+
+    /// The tags and asset names of one release-candidate round: Linux, Intel
+    /// Arc, AMD and standard.
+    fn round_assets(round: &str) -> [(String, String); 4] {
+        [
+            (
+                format!("v1.3.1-linux-rc.{round}"),
+                format!("larp-v1.3.1-linux-rc.{round}-linux-FULL.zip"),
+            ),
+            (
+                format!("v1.3.1-arc-rc.{round}"),
+                format!("larp-v1.3.1-arc-rc.{round}-windows-arc-FULL.zip"),
+            ),
+            (
+                format!("v1.3.1-amd-rc.{round}"),
+                format!("larp-v1.3.1-amd-rc.{round}-windows-amd-FULL.zip"),
+            ),
+            (
+                format!("v1.3.1-rc.{round}"),
+                format!("larp-v1.3.1-rc.{round}-windows-FULL.zip"),
+            ),
+        ]
+    }
+
+    /// The list as it was on 2026-12-10 (newest first), as `source` gives it:
+    /// four release candidate rounds with a release per card each (the
+    /// fourth with a SHA256SUMS.txt), a test release with an UPDATE zip only,
+    /// an Intel Arc release candidate of v1.3.0 and the stable v1.3.0 with
+    /// six packages in one release.
+    fn the_list_of_2026_12_10(source: Source) -> String {
+        let mut list: Vec<String> = Vec::new();
+        for round in ["4", "3", "2", "1"] {
+            for (tag, asset) in round_assets(round) {
+                list.push(listed(source, &tag, true, &[&asset], round == "4", ""));
+            }
+            if round == "3" {
+                list.push(listed(
+                    source,
+                    "v1.3.1-rc.3-test1",
+                    true,
+                    &["larp-v1.3.1-rc.3-test1-windows-nvidia-UPDATE.zip"],
+                    false,
+                    "",
+                ));
+            }
+        }
+        list.push(listed(
+            source,
+            "v1.3.0-arc-rc.1",
+            true,
+            &["larp-v1.3.0-arc-rc.1-windows-arc-FULL.zip"],
+            false,
+            "",
+        ));
+        list.push(listed(
+            source,
+            "v1.3.0",
+            false,
+            &[
+                "larp-v1.3.0-windows-FULL.zip",
+                "larp-v1.3.0-windows-UPDATE.zip",
+                "larp-v1.3.0-amd-windows-amd-FULL.zip",
+                "larp-v1.3.0-amd-windows-amd-UPDATE.zip",
+                "larp-v1.3.0-linux-linux-FULL.zip",
+                "larp-v1.3.0-linux-linux-UPDATE.zip",
+            ],
+            false,
+            "",
+        ));
+        format!("[{}]", list.join(","))
+    }
+
+    fn tags(info: &ReleaseInfo) -> Vec<&str> {
+        info.history.iter().map(|n| n.tag.as_str()).collect()
+    }
+
+    /// No network: a checksum file must not be read.
+    fn no_sums(_: Source, url: &str) -> Result<String, ReleaseError> {
+        panic!("the checksum file {url} must not be read");
+    }
+
+    #[test]
+    fn each_build_gets_its_own_release_from_the_real_list_of_2026_12_10() {
+        let json = the_list_of_2026_12_10(Source::GitHub);
+        // Standard: the stable release, or with the choice on the newest candidate.
+        let off = pick_release(&json, Flavor::Standard, false).expect("a release");
+        assert_eq!(off.tag, "v1.3.0");
+        assert_eq!(off.asset_name, "larp-v1.3.0-windows-FULL.zip");
+        assert!(!off.prerelease);
+        assert_eq!(off.source, Source::GitHub);
+        assert_eq!(off.sha256, name_hash("larp-v1.3.0-windows-FULL.zip"));
+        assert_eq!(tags(&off), ["v1.3.0"]);
+        let on = pick_release(&json, Flavor::Standard, true).expect("a release");
+        assert_eq!(on.tag, "v1.3.1-rc.4");
+        assert_eq!(on.asset_name, "larp-v1.3.1-rc.4-windows-FULL.zip");
+        assert!(on.prerelease);
+        assert_eq!(
+            tags(&on),
+            [
+                "v1.3.1-rc.4",
+                "v1.3.1-rc.3",
+                "v1.3.1-rc.2",
+                "v1.3.1-rc.1",
+                "v1.3.0"
+            ],
+            "no Linux, AMD or Intel Arc tag, and not the test release"
+        );
+        // AMD: its package of the stable release, or the newest AMD candidate.
+        let off = pick_release(&json, Flavor::Amd, false).expect("a release");
+        assert_eq!(off.tag, "v1.3.0");
+        assert_eq!(off.asset_name, "larp-v1.3.0-amd-windows-amd-FULL.zip");
+        assert!(!off.prerelease);
+        let on = pick_release(&json, Flavor::Amd, true).expect("a release");
+        assert_eq!(on.tag, "v1.3.1-amd-rc.4");
+        assert_eq!(on.asset_name, "larp-v1.3.1-amd-rc.4-windows-amd-FULL.zip");
+        assert!(on.prerelease);
+        // Intel Arc has no stable release: its newest candidate either way.
+        for prereleases in [false, true] {
+            let arc = pick_release(&json, Flavor::Arc, prereleases).expect("a release");
+            assert_eq!(arc.tag, "v1.3.1-arc-rc.4", "{prereleases}");
+            assert_eq!(
+                arc.asset_name, "larp-v1.3.1-arc-rc.4-windows-arc-FULL.zip",
+                "{prereleases}"
+            );
+            assert!(arc.prerelease);
+            assert_eq!(arc.flavor, Flavor::Arc);
+            assert_eq!(
+                tags(&arc),
+                [
+                    "v1.3.1-arc-rc.4",
+                    "v1.3.1-arc-rc.3",
+                    "v1.3.1-arc-rc.2",
+                    "v1.3.1-arc-rc.1",
+                    "v1.3.0-arc-rc.1"
+                ]
+            );
+        }
+        // A Linux package, an UPDATE zip and the test release are never picked.
+        for flavor in [Flavor::Standard, Flavor::Amd, Flavor::Arc] {
+            for prereleases in [false, true] {
+                let info = pick_release(&json, flavor, prereleases).expect("a release");
+                assert!(!info.asset_name.contains("linux"), "{info:?}");
+                assert!(!info.asset_name.contains("UPDATE"), "{info:?}");
+                assert!(!tags(&info).contains(&"v1.3.1-rc.3-test1"), "{info:?}");
+                assert!(
+                    !tags(&info).iter().any(|tag| tag.contains("linux")),
+                    "{info:?}"
+                );
+            }
+        }
+        // Only Linux packages: no release for any build.
+        let linux_only = format!(
+            "[{}]",
+            listed(
+                Source::GitHub,
+                "v1.3.1-linux-rc.4",
+                true,
+                &["larp-v1.3.1-linux-rc.4-linux-FULL.zip"],
+                false,
+                ""
+            )
+        );
+        for flavor in [Flavor::Standard, Flavor::Amd, Flavor::Arc] {
+            assert_eq!(
+                pick_release(&linux_only, flavor, true),
+                Err(ReleaseError::NoRelease(flavor))
+            );
+        }
+    }
+
+    /// With the choice off a build with a stable release is offered only
+    /// stable ones; one without (Intel Arc) is offered what it has.
+    #[test]
+    fn the_pre_release_rule_is_the_same_for_every_build() {
+        let stable =
+            |tag: &str, asset: &str| listed(Source::GitHub, tag, false, &[asset], false, "");
+        let candidate =
+            |tag: &str, asset: &str| listed(Source::GitHub, tag, true, &[asset], false, "");
+        // A candidate listed before a lower stable release, for each build.
+        let json = format!(
+            "[{}]",
+            [
+                candidate("v1.4.0-rc.1", "larp-v1.4.0-rc.1-windows-FULL.zip"),
+                stable("v1.3.0", "larp-v1.3.0-windows-FULL.zip"),
+                candidate(
+                    "v1.4.0-amd-rc.1",
+                    "larp-v1.4.0-amd-rc.1-windows-amd-FULL.zip"
+                ),
+                stable("v1.3.0-amd", "larp-v1.3.0-amd-windows-amd-FULL.zip"),
+                candidate(
+                    "v1.4.0-arc-rc.1",
+                    "larp-v1.4.0-arc-rc.1-windows-arc-FULL.zip"
+                ),
+            ]
+            .join(",")
+        );
+        for (flavor, off, on) in [
+            (Flavor::Standard, "v1.3.0", "v1.4.0-rc.1"),
+            (Flavor::Amd, "v1.3.0-amd", "v1.4.0-amd-rc.1"),
+            (Flavor::Arc, "v1.4.0-arc-rc.1", "v1.4.0-arc-rc.1"),
+        ] {
+            assert_eq!(
+                pick_release(&json, flavor, false).expect("a release").tag,
+                off,
+                "{flavor:?} off"
+            );
+            assert_eq!(
+                pick_release(&json, flavor, true).expect("a release").tag,
+                on,
+                "{flavor:?} on"
+            );
+        }
+        // With the choice off the history is what was considered.
+        let off = pick_release(&json, Flavor::Standard, false).expect("a release");
+        assert_eq!(tags(&off), ["v1.3.0"]);
+        // The first listed of equal versions wins.
+        let equal = format!(
+            "[{}]",
+            [
+                stable("v1.3.0-amd", "larp-v1.3.0-amd-windows-amd-FULL.zip"),
+                stable("v1.3.0", "larp-v1.3.0-amd-windows-amd-FULL.zip"),
+            ]
+            .join(",")
+        );
+        assert_eq!(
+            pick_release(&equal, Flavor::Amd, false)
+                .expect("a release")
+                .tag,
+            "v1.3.0-amd"
+        );
+    }
+
+    #[test]
+    fn the_intel_arc_package_is_its_own_and_the_other_builds_never_match_it() {
+        assert_eq!(Flavor::Arc.label(), "Intel Arc");
+        assert!(Flavor::Arc.is_full_asset("larp-v1.3.1-arc-rc.4-windows-arc-FULL.zip"));
+        assert!(Flavor::Arc.is_full_asset("LARP-V1.3.1-ARC-RC.4-WINDOWS-ARC-FULL.ZIP"));
+        assert!(!Flavor::Arc.is_full_asset("larp-v1.3.1-arc-rc.4-windows-arc-UPDATE.zip"));
+        assert!(!Flavor::Arc.is_full_asset("larp-v1.3.1-rc.4-windows-FULL.zip"));
+        assert!(!Flavor::Arc.is_full_asset("larp-v1.3.1-amd-rc.4-windows-amd-FULL.zip"));
+        assert!(!Flavor::Arc.is_full_asset("larp-v1.3.1-linux-rc.4-linux-FULL.zip"));
+        for other in [
+            "larp-v1.3.1-arc-rc.4-windows-arc-FULL.zip",
+            "larp-v1.3.1-amd-rc.4-windows-amd-FULL.zip",
+            "larp-v1.3.1-linux-rc.4-linux-FULL.zip",
+            "larp-v1.3.0-linux-linux-FULL.zip",
+            "larp-v1.3.1-rc.3-test1-windows-nvidia-UPDATE.zip",
+        ] {
+            assert!(!Flavor::Standard.is_full_asset(other), "{other}");
+        }
+        assert!(Flavor::Standard.is_full_asset("larp-v1.3.1-rc.4-windows-FULL.zip"));
+        assert!(!Flavor::Amd.is_full_asset("larp-v1.3.1-arc-rc.4-windows-arc-FULL.zip"));
+        // The marker of an Intel Arc install reads back.
+        let home = tempfile::tempdir().expect("a temp dir");
+        let marker = Installed {
+            tag: "v1.3.1-arc-rc.4".into(),
+            build: Flavor::Arc,
+            asset: "larp-v1.3.1-arc-rc.4-windows-arc-FULL.zip".into(),
+            sha256: "c".repeat(64),
+            installed_at: 1_800_000_000,
+        };
+        write_marker(home.path(), &marker).expect("written");
+        assert_eq!(read_installed(home.path()), Some(marker));
+    }
+
+    #[test]
+    fn the_build_txt_lines_of_the_new_scheme_name_the_build() {
+        for (line, tag, build) in [
+            (
+                "LarpCity v1.3.1-arc-rc.4 - Windows Intel Arc [Test] (FULL)",
+                "v1.3.1-arc-rc.4",
+                Flavor::Arc,
+            ),
+            (
+                "LarpCity v1.3.1-amd-rc.4 - Windows AMD [Test] (FULL)",
+                "v1.3.1-amd-rc.4",
+                Flavor::Amd,
+            ),
+            (
+                "LarpCity v1.3.1-rc.4 - Windows NVIDIA (release candidate) (FULL)",
+                "v1.3.1-rc.4",
+                Flavor::Standard,
+            ),
+            (
+                "LarpCity v1.3.0-amd - Windows AMD (FULL)",
+                "v1.3.0-amd",
+                Flavor::Amd,
+            ),
+            (
+                "LarpCity v1.3.0 - Windows NVIDIA (FULL)",
+                "v1.3.0",
+                Flavor::Standard,
+            ),
+        ] {
+            assert_eq!(
+                parse_build_txt(line),
+                Some((tag.to_string(), build)),
+                "{line}"
+            );
+        }
+        // The word `arc` counts in the tag in any case, or as `Arc` in the line.
+        assert_eq!(
+            parse_build_txt("LarpCity v1.3.1-ARC-rc.1 - Windows (FULL)").map(|(_, b)| b),
+            Some(Flavor::Arc)
+        );
+        assert_eq!(
+            parse_build_txt("LarpCity v1.3.1 - Windows Intel Arc (FULL)").map(|(_, b)| b),
+            Some(Flavor::Arc)
+        );
+        // Only the whole word: no false positive from a word that has it inside.
+        for line in [
+            "LarpCity v1.3.1-search-rc.1 - Windows NVIDIA (FULL)",
+            "LarpCity v1.3.1 - Windows NVIDIA (FULL) archive",
+            "LarpCity v1.3.1 - Windows Arcade (FULL)",
+            "LarpCity v1.3.1-arcade-rc.1 - Windows (FULL)",
+            "LarpCity v1.3.1 - Windows (research build)",
+        ] {
+            assert_eq!(
+                parse_build_txt(line).map(|(_, b)| b),
+                Some(Flavor::Standard),
+                "{line}"
+            );
+        }
+        // AMD is checked first.
+        assert_eq!(
+            parse_build_txt("LarpCity v1.3.1-amd-rc.4 - Windows AMD, not Intel Arc")
+                .map(|(_, b)| b),
+            Some(Flavor::Amd)
+        );
+    }
+
+    #[test]
+    fn a_tag_with_a_pre_release_marker_is_a_pre_release_tag() {
+        for tag in [
+            "v1.3.1-rc.4",
+            "v1.3.1-amd-rc.4",
+            "v1.3.1-arc-rc.1",
+            "v1.2.6-rc2",
+            "v1.2.6-beta.1",
+            "v1.2.6-alpha",
+            "v1.2.6-pre.3",
+        ] {
+            assert!(is_pre_release_tag(tag), "{tag}");
+        }
+        for tag in ["v1.3.0", "v1.3.0-amd", "v1.1.12-amd.2", "v1.2.6-rcx", "v2"] {
+            assert!(!is_pre_release_tag(tag), "{tag}");
+        }
+    }
+
+    // -- merging the two sources -----------------------------------------------------------
+
+    /// The SHA256SUMS.txt of a release, as the server writes it: CRLF lines,
+    /// upper-case hashes.
+    fn sums_text(assets: &[&str]) -> String {
+        assets
+            .iter()
+            .map(|name| format!("{}  {name}\r\n", name_hash(name).to_uppercase()))
+            .collect()
+    }
+
+    #[test]
+    fn a_release_only_git_larpcity_xyz_has_beats_an_older_one_of_github() {
+        let std = |round: &str| format!("larp-v1.3.1-rc.{round}-windows-FULL.zip");
+        let github = format!(
+            "[{}]",
+            [
+                listed(Source::GitHub, "v1.3.1-rc.3", true, &[&std("3")], true, ""),
+                listed(
+                    Source::GitHub,
+                    "v1.3.0",
+                    false,
+                    &["larp-v1.3.0-windows-FULL.zip"],
+                    false,
+                    ""
+                ),
+            ]
+            .join(",")
+        );
+        let larpcity = format!(
+            "[{}]",
+            [
+                listed(
+                    Source::LarpCity,
+                    "v1.3.1-rc.4",
+                    true,
+                    &[&std("4")],
+                    true,
+                    ""
+                ),
+                listed(
+                    Source::LarpCity,
+                    "v1.3.1-rc.3",
+                    true,
+                    &[&std("3")],
+                    true,
+                    ""
+                ),
+                listed(
+                    Source::LarpCity,
+                    "v1.3.0",
+                    false,
+                    &["larp-v1.3.0-windows-FULL.zip"],
+                    false,
+                    ""
+                ),
+            ]
+            .join(",")
+        );
+        let picked =
+            pick_merged(Some(&github), Some(&larpcity), Flavor::Standard, true).expect("a release");
+        assert_eq!(picked.info.tag, "v1.3.1-rc.4");
+        assert_eq!(picked.info.source, Source::LarpCity);
+        assert_eq!(
+            picked.info.url,
+            "https://git.larpcity.xyz/larpcity/larp/releases/download/v1.3.1-rc.4/larp-v1.3.1-rc.4-windows-FULL.zip"
+        );
+        assert_eq!(picked.info.sha256, "", "not settled before complete");
+        // Its checksum comes from its own SHA256SUMS.txt (CRLF, upper case),
+        // read from the server it is on.
+        let info = picked
+            .complete(&|source, url| {
+                assert_eq!(source, Source::LarpCity);
+                assert_eq!(
+                    url,
+                    "https://git.larpcity.xyz/larpcity/larp/releases/download/v1.3.1-rc.4/SHA256SUMS.txt"
+                );
+                Ok(sums_text(&[
+                    "larp-v1.3.1-rc.4-windows-amd-FULL.zip",
+                    "larp-v1.3.1-rc.4-windows-FULL.zip",
+                ]))
+            })
+            .expect("settled");
+        assert_eq!(info.sha256, name_hash("larp-v1.3.1-rc.4-windows-FULL.zip"));
+        assert_eq!(info.sha256, info.sha256.to_lowercase());
+        // A tag that is in both lists is in the history once; newest first.
+        assert_eq!(tags(&info), ["v1.3.1-rc.4", "v1.3.1-rc.3", "v1.3.0"]);
+        // With the choice off the stable release stays the offer (the entry
+        // of GitHub, which has it: its digest, its address).
+        let off = pick_merged(Some(&github), Some(&larpcity), Flavor::Standard, false)
+            .expect("a release")
+            .complete(&no_sums)
+            .expect("settled");
+        assert_eq!(off.tag, "v1.3.0");
+        assert_eq!(off.source, Source::GitHub);
+    }
+
+    #[test]
+    fn a_tag_in_both_lists_is_the_github_entry_with_its_digest() {
+        let asset = "larp-v1.3.1-rc.4-windows-FULL.zip";
+        let github = format!(
+            "[{}]",
+            listed(Source::GitHub, "v1.3.1-rc.4", true, &[asset], false, "")
+        );
+        let larpcity = format!(
+            "[{}]",
+            listed(Source::LarpCity, "v1.3.1-rc.4", true, &[asset], true, "")
+        );
+        let info = pick_merged(Some(&github), Some(&larpcity), Flavor::Standard, true)
+            .expect("a release")
+            .complete(&no_sums)
+            .expect("settled without reading anything");
+        assert_eq!(info.source, Source::GitHub);
+        assert_eq!(info.sha256, name_hash(asset));
+        assert!(info.url.starts_with("https://github.com/"), "{}", info.url);
+        assert_eq!(tags(&info), ["v1.3.1-rc.4"]);
+    }
+
+    #[test]
+    fn one_source_alone_is_enough() {
+        let asset = "larp-v1.3.1-arc-rc.4-windows-arc-FULL.zip";
+        let github = format!(
+            "[{}]",
+            listed(Source::GitHub, "v1.3.1-arc-rc.4", true, &[asset], false, "")
+        );
+        let larpcity = format!(
+            "[{}]",
+            listed(
+                Source::LarpCity,
+                "v1.3.1-arc-rc.4",
+                true,
+                &[asset],
+                true,
+                ""
+            )
+        );
+        // GitHub absent (its fetch failed): git.larpcity.xyz's release, its
+        // checksum from its file.
+        let info = pick_merged(None, Some(&larpcity), Flavor::Arc, false)
+            .expect("a release")
+            .complete(&|_, _| Ok(sums_text(&[asset])))
+            .expect("settled");
+        assert_eq!(
+            (info.tag.as_str(), info.source),
+            ("v1.3.1-arc-rc.4", Source::LarpCity)
+        );
+        assert_eq!(info.sha256, name_hash(asset));
+        // git.larpcity.xyz absent: GitHub's, its digest.
+        let info = pick_merged(Some(&github), None, Flavor::Arc, false)
+            .expect("a release")
+            .complete(&no_sums)
+            .expect("settled");
+        assert_eq!(
+            (info.tag.as_str(), info.source),
+            ("v1.3.1-arc-rc.4", Source::GitHub)
+        );
+        assert_eq!(info.sha256, name_hash(asset));
+        // Neither: nothing to pick from.
+        assert_eq!(
+            pick_merged(None, None, Flavor::Arc, false),
+            Err(ReleaseError::NoRelease(Flavor::Arc))
+        );
+        // A list that is no JSON counts as absent while the other is fine.
+        let info = pick_merged(Some("not json"), Some(&larpcity), Flavor::Arc, false)
+            .expect("a release")
+            .complete(&|_, _| Ok(sums_text(&[asset])))
+            .expect("settled");
+        assert_eq!(info.source, Source::LarpCity);
+        let info = pick_merged(Some(&github), Some("not json"), Flavor::Arc, false)
+            .expect("a release")
+            .complete(&no_sums)
+            .expect("settled");
+        assert_eq!(info.source, Source::GitHub);
+    }
+
+    #[test]
+    fn a_github_copy_without_the_builds_full_package_gives_way_to_the_other_source() {
+        let github = format!(
+            "[{}]",
+            listed(
+                Source::GitHub,
+                "v1.3.1-rc.4",
+                true,
+                &["larp-v1.3.1-rc.4-windows-nvidia-UPDATE.zip"],
+                false,
+                ""
+            )
+        );
+        let asset = "larp-v1.3.1-rc.4-windows-FULL.zip";
+        let larpcity = format!(
+            "[{}]",
+            listed(Source::LarpCity, "v1.3.1-rc.4", true, &[asset], true, "")
+        );
+        let info = pick_merged(Some(&github), Some(&larpcity), Flavor::Standard, true)
+            .expect("a release")
+            .complete(&|_, _| Ok(sums_text(&[asset])))
+            .expect("settled");
+        assert_eq!(info.tag, "v1.3.1-rc.4");
+        assert_eq!(info.source, Source::LarpCity);
+        assert_eq!(info.asset_name, asset);
+        // A draft copy gives way too.
+        let draft = github
+            .replace(r#""draft":false"#, r#""draft":true"#)
+            .replace("windows-nvidia-UPDATE", "windows-FULL");
+        let info = pick_merged(Some(&draft), Some(&larpcity), Flavor::Standard, true)
+            .expect("a release")
+            .complete(&|_, _| Ok(sums_text(&[asset])))
+            .expect("settled");
+        assert_eq!(info.source, Source::LarpCity);
+    }
+
+    /// Whether the build has a stable release is told from both lists
+    /// together: one that is only on git.larpcity.xyz counts.
+    #[test]
+    fn a_stable_release_only_one_source_has_still_wins_with_the_choice_off() {
+        let rc = "larp-v1.3.1-rc.4-windows-FULL.zip";
+        let github = format!(
+            "[{}]",
+            listed(Source::GitHub, "v1.3.1-rc.4", true, &[rc], false, "")
+        );
+        let notes = format!(
+            "larp-v1.3.0-windows-FULL.zip   {}\n",
+            name_hash("larp-v1.3.0-windows-FULL.zip").to_uppercase()
+        );
+        let larpcity = format!(
+            "[{}]",
+            listed(
+                Source::LarpCity,
+                "v1.3.0",
+                false,
+                &["larp-v1.3.0-windows-FULL.zip"],
+                false,
+                &notes
+            )
+        );
+        let off = pick_merged(Some(&github), Some(&larpcity), Flavor::Standard, false)
+            .expect("a release")
+            .complete(&no_sums)
+            .expect("settled from the notes");
+        assert_eq!((off.tag.as_str(), off.source), ("v1.3.0", Source::LarpCity));
+        assert_eq!(off.sha256, name_hash("larp-v1.3.0-windows-FULL.zip"));
+        let on =
+            pick_merged(Some(&github), Some(&larpcity), Flavor::Standard, true).expect("a release");
+        assert_eq!(on.info.tag, "v1.3.1-rc.4");
+        assert_eq!(on.info.source, Source::GitHub);
+    }
+
+    #[test]
+    fn both_lists_failing_is_githubs_error_and_git_larpcity_xyz_never_says_github() {
+        // Both unreadable: GitHub's error.
+        match pick_merged(Some("nope"), Some("nope"), Flavor::Amd, false) {
+            Err(error @ ReleaseError::Parse(_)) => {
+                assert!(error.to_string().contains("GitHub"), "{error}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // git.larpcity.xyz's list alone unreadable: an error that names it.
+        let alone = pick_merged(None, Some("nope"), Flavor::Amd, false).expect_err("refused");
+        assert!(matches!(
+            alone,
+            ReleaseError::Remote {
+                source: Source::LarpCity,
+                ..
+            }
+        ));
+        assert!(alone.to_string().contains("git.larpcity.xyz"), "{alone}");
+        assert!(!alone.to_string().contains("GitHub"), "{alone}");
+        // Every failure told for git.larpcity.xyz names it and not GitHub; the
+        // GitHub ones are not touched.
+        for error in [
+            ReleaseError::Network("dns error".into()),
+            ReleaseError::RateLimited("try again in a while".into()),
+            ReleaseError::Http(502),
+            ReleaseError::Parse("expected value".into()),
+        ] {
+            let told = told_for(Source::LarpCity, error.clone());
+            let text = told.to_string();
+            assert!(matches!(told, ReleaseError::Remote { .. }), "{text}");
+            assert!(text.contains("git.larpcity.xyz"), "{text}");
+            assert!(!text.contains("GitHub"), "{text}");
+            assert_eq!(told_for(Source::GitHub, error.clone()), error);
+        }
+        assert_eq!(
+            told_for(Source::LarpCity, ReleaseError::Cancelled),
+            ReleaseError::Cancelled
+        );
+        assert_eq!(
+            told_for(Source::LarpCity, ReleaseError::Http(404)).to_string(),
+            "git.larpcity.xyz answered with HTTP 404"
+        );
+        // The refusal text does not claim a source.
+        let refused = ReleaseError::NoDigest("larp-x.zip".into()).to_string();
+        assert!(!refused.contains("GitHub"), "{refused}");
+        assert!(refused.contains("cannot be verified"), "{refused}");
+    }
+
+    #[test]
+    fn the_fetches_of_both_sources_make_one_check() {
+        let down = |source: Source| told_for(source, ReleaseError::Network("offline".into()));
+        // Both fail: GitHub's error.
+        assert_eq!(
+            listings_of(Err(down(Source::GitHub)), Err(down(Source::LarpCity))),
+            Err(down(Source::GitHub))
+        );
+        // One fails: left out, and told in the log lines.
+        let listings =
+            listings_of(Ok("[]".into()), Err(down(Source::LarpCity))).expect("one is enough");
+        assert_eq!(listings.github.as_deref(), Some("[]"));
+        assert_eq!(listings.larpcity, None);
+        assert_eq!(listings.problems.len(), 1);
+        assert!(
+            listings.problems[0].starts_with("git.larpcity.xyz: "),
+            "{listings:?}"
+        );
+        assert!(!listings.problems[0].contains("GitHub"), "{listings:?}");
+        let listings =
+            listings_of(Err(down(Source::GitHub)), Ok("[]".into())).expect("one is enough");
+        assert_eq!(listings.github, None);
+        assert_eq!(listings.larpcity.as_deref(), Some("[]"));
+        assert!(listings.problems[0].starts_with("GitHub: "), "{listings:?}");
+        // Both fine: no problems.
+        let both = listings_of(Ok("[1]".into()), Ok("[2]".into())).expect("both");
+        assert!(both.problems.is_empty());
+        assert_eq!(
+            Listings::github_only("[3]"),
+            Listings {
+                github: Some("[3]".into()),
+                ..Listings::default()
+            }
+        );
+    }
+
+    #[test]
+    fn git_larpcity_xyz_is_read_page_by_page_up_to_three_pages() {
+        let page = |count: usize| {
+            format!(
+                "[{}]",
+                (0..count)
+                    .map(|n| format!(r#"{{"tag_name":"v{n}"}}"#))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        let count_of = |text: &str| {
+            serde_json::from_str::<Vec<serde_json::Value>>(text)
+                .expect("a list")
+                .len()
+        };
+        // A short first page is the only one.
+        let mut asked = Vec::new();
+        let joined = join_pages(&mut |n| {
+            asked.push(n);
+            Ok(page(12))
+        })
+        .expect("joined");
+        assert_eq!((asked, count_of(&joined)), (vec![1], 12));
+        // Full pages go on until a short one.
+        let mut asked = Vec::new();
+        let joined = join_pages(&mut |n| {
+            asked.push(n);
+            Ok(page(if n < 3 { 50 } else { 14 }))
+        })
+        .expect("joined");
+        assert_eq!((asked, count_of(&joined)), (vec![1, 2, 3], 114));
+        let mut asked = Vec::new();
+        let joined = join_pages(&mut |n| {
+            asked.push(n);
+            Ok(page(if n < 2 { 50 } else { 3 }))
+        })
+        .expect("joined");
+        assert_eq!((asked, count_of(&joined)), (vec![1, 2], 53));
+        // Never more than three pages, even when every one is full.
+        let mut asked = Vec::new();
+        let joined = join_pages(&mut |n| {
+            asked.push(n);
+            Ok(page(50))
+        })
+        .expect("joined");
+        assert_eq!((asked, count_of(&joined)), (vec![1, 2, 3], 150));
+        // A page that fails, or is no list, fails it all, told for the server.
+        let failed = join_pages(&mut |n| {
+            if n == 2 {
+                Err(ReleaseError::Http(500))
+            } else {
+                Ok(page(50))
+            }
+        });
+        assert_eq!(failed, Err(ReleaseError::Http(500)));
+        let not_a_list = join_pages(&mut |_| Ok("{}".to_string())).expect_err("refused");
+        assert!(
+            matches!(not_a_list, ReleaseError::Remote { .. }),
+            "{not_a_list:?}"
+        );
+        assert!(!not_a_list.to_string().contains("GitHub"), "{not_a_list}");
+        assert!(LARPCITY_RELEASES_URL.starts_with("https://git.larpcity.xyz/api/v1/"));
+        assert!(LARPCITY_RELEASES_URL.ends_with("?limit=50"));
+        assert!(GITHUB_RELEASES_URL.ends_with("?per_page=100"));
+        assert_eq!(Source::LarpCity.label(), "git.larpcity.xyz");
+        assert_eq!(Source::GitHub.label(), "GitHub");
+    }
+
+    // -- checksums ---------------------------------------------------------------------
+
+    #[test]
+    fn a_checksum_is_read_from_a_sums_file_or_from_a_line_of_the_notes() {
+        let asset = "larp-v1.3.1-amd-rc.4-windows-amd-FULL.zip";
+        let hash = "5453B8E75DF84B4E25277DEA33FD084BF4BB545E7C658F2EDBDEF4AE75C962CF";
+        let lower = hash.to_lowercase();
+        // The sums file: CRLF, upper-case hash first.
+        let sums = format!(
+            "{hash}  {asset}\r\n{}  larp-v1.3.1-amd-rc.4-windows-amd-UPDATE.zip\r\n",
+            "A".repeat(64)
+        );
+        assert_eq!(find_checksum(&sums, asset), Checksum::Found(lower.clone()));
+        // The notes: the name first, then the hash.
+        let notes = format!(
+            "Packages\n\n{asset}         {hash}\nlarp-v1.3.0-windows-FULL.zip   {}\n",
+            "B".repeat(64)
+        );
+        assert_eq!(find_checksum(&notes, asset), Checksum::Found(lower.clone()));
+        // Any case in the name, marks around it.
+        assert_eq!(
+            find_checksum(&format!("| `{}` | {hash} |", asset.to_uppercase()), asset),
+            Checksum::Found(lower.clone())
+        );
+        assert_eq!(
+            find_checksum(&format!("{hash} *{asset}"), asset),
+            Checksum::Found(lower.clone())
+        );
+        // The same hash twice is no disagreement.
+        assert_eq!(
+            find_checksum(&format!("{hash}  {asset}\n{lower}  {asset}\n"), asset),
+            Checksum::Found(lower.clone())
+        );
+        // Two different hashes for the file: a conflict.
+        assert_eq!(
+            find_checksum(
+                &format!("{hash}  {asset}\n{}  {asset}\n", "C".repeat(64)),
+                asset
+            ),
+            Checksum::Conflict
+        );
+        // Nothing: no line with the name, no hash on it, two hashes on it, a
+        // longer or shorter hex run, or the name inside a longer file name.
+        for text in [
+            String::new(),
+            format!("{hash}  larp-v1.3.1-amd-rc.4-windows-amd-UPDATE.zip"),
+            format!("{asset} is the package"),
+            format!("{asset}  {hash}  {}", "D".repeat(64)),
+            format!("{asset}  {hash}0"),
+            format!("{asset}  {}", &hash[..63]),
+            format!("{hash}  {asset}.sig"),
+            format!("{hash}  my-{asset}"),
+            format!("{hash}\n{asset}"),
+        ] {
+            assert_eq!(find_checksum(&text, asset), Checksum::Nothing, "{text}");
+        }
+        // The standard build's file is not found in the AMD build's line.
+        assert_eq!(
+            find_checksum(
+                &format!("{hash}  larp-v1.3.0-amd-windows-amd-FULL.zip"),
+                "larp-v1.3.0-windows-FULL.zip"
+            ),
+            Checksum::Nothing
+        );
+        // A sentence ending in the name still counts.
+        assert_eq!(
+            find_checksum(&format!("The package is {asset}. SHA-256: {hash}"), asset),
+            Checksum::Found(lower)
+        );
+    }
+
+    #[test]
+    fn a_release_with_no_digest_is_settled_by_its_sums_file_then_its_notes() {
+        let asset = "larp-v1.3.1-amd-rc.4-windows-amd-FULL.zip";
+        let hash = name_hash(asset);
+        let from = |body: &str, sums: bool| {
+            let json = format!(
+                "[{}]",
+                listed(
+                    Source::LarpCity,
+                    "v1.3.1-amd-rc.4",
+                    true,
+                    &[asset],
+                    sums,
+                    body
+                )
+            );
+            pick_merged(None, Some(&json), Flavor::Amd, true).expect("a release")
+        };
+        // The sums file wins over the notes.
+        let notes = format!("{asset}  {}\n", "e".repeat(64));
+        let info = from(&notes, true)
+            .complete(&|_, _| Ok(sums_text(&[asset])))
+            .expect("settled");
+        assert_eq!(info.sha256, hash);
+        // A sums file that does not name the asset: the notes.
+        let notes = format!("{asset}  {}\n", hash.to_uppercase());
+        let info = from(&notes, true)
+            .complete(&|_, _| Ok(sums_text(&["larp-other.zip"])))
+            .expect("settled");
+        assert_eq!(info.sha256, hash);
+        // A sums file that cannot be read: the notes too.
+        let info = from(&notes, true)
+            .complete(&|_, _| Err(ReleaseError::Http(500)))
+            .expect("settled");
+        assert_eq!(info.sha256, hash);
+        // No file: the notes alone, and the network is not touched.
+        let info = from(&notes, false).complete(&no_sums).expect("settled");
+        assert_eq!(info.sha256, hash);
+        // Two disagreeing lines, in the file or in the notes: refused.
+        let conflict = format!("{}  {asset}\n{}  {asset}\n", "1".repeat(64), "2".repeat(64));
+        assert_eq!(
+            from("", true).complete(&|_, _| Ok(conflict.clone())),
+            Err(ReleaseError::NoDigest(asset.into()))
+        );
+        assert_eq!(
+            from(&conflict, false).complete(&no_sums),
+            Err(ReleaseError::NoDigest(asset.into()))
+        );
+        // A conflicting file is refused even when the notes have a hash.
+        assert_eq!(
+            from(&notes, true).complete(&|_, _| Ok(conflict.clone())),
+            Err(ReleaseError::NoDigest(asset.into()))
+        );
+        // No hash anywhere: refused.
+        assert_eq!(
+            from("Nothing about hashes here.", false).complete(&no_sums),
+            Err(ReleaseError::NoDigest(asset.into()))
+        );
+        assert_eq!(
+            from("", true).complete(&|_, _| Ok(String::new())),
+            Err(ReleaseError::NoDigest(asset.into()))
+        );
+        // A file that cannot be read and no notes line: the read failure is told.
+        assert_eq!(
+            from("", true).complete(&|_, _| Err(ReleaseError::Http(500))),
+            Err(ReleaseError::Http(500))
+        );
+        // The release's checksum file is found by either name, in any case.
+        for name in [
+            "SHA256SUMS.txt",
+            "sha256sums.TXT",
+            "sha256.txt",
+            "SHA256.TXT",
+        ] {
+            assert!(is_sums_file(name), "{name}");
+        }
+        assert!(!is_sums_file("sha256sums.txt.sig"));
+        assert!(!is_sums_file("README.txt"));
+    }
+
+    /// A GitHub digest is used as it is; the sums file is not read for it.
+    #[test]
+    fn a_digest_settles_a_release_without_reading_anything() {
+        let asset = "larp-v1.3.0-amd-windows-amd-FULL.zip";
+        let json = format!(
+            "[{}]",
+            listed(Source::GitHub, "v1.3.0", false, &[asset], true, "")
+        );
+        let info = pick_release(&json, Flavor::Amd, false).expect("a release");
+        assert_eq!(info.sha256, name_hash(asset));
+        let info = pick_merged(Some(&json), None, Flavor::Amd, false)
+            .expect("a release")
+            .complete(&no_sums)
+            .expect("settled");
+        assert_eq!(info.sha256, name_hash(asset));
+    }
+
+    /// Without the network `pick_release` takes the notes' line too.
+    #[test]
+    fn pick_release_reads_a_notes_line_but_never_the_network() {
+        let asset = "larp-v1.3.0-windows-FULL.zip";
+        let notes = format!("{asset}   {}\n", name_hash(asset).to_uppercase());
+        let json = format!(
+            "[{}]",
+            listed(Source::LarpCity, "v1.3.0", false, &[asset], false, &notes)
+        );
+        assert_eq!(
+            pick_release(&json, Flavor::Standard, false)
+                .expect("a release")
+                .sha256,
+            name_hash(asset)
+        );
+        // A sums file there is not read: no line in the notes, no digest.
+        let json = format!(
+            "[{}]",
+            listed(Source::LarpCity, "v1.3.0", false, &[asset], true, "")
+        );
+        assert_eq!(
+            pick_release(&json, Flavor::Standard, false),
+            Err(ReleaseError::NoDigest(asset.into()))
+        );
+    }
+
+    // -- a setup from the second source --------------------------------------------------
+
+    #[test]
+    fn a_setup_from_git_larpcity_xyz_alone_is_checked_and_says_whose_hash_it_trusted() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("home");
+        let downloads = dir.path().join("downloads");
+        let asset = "larp-v1.3.1-arc-rc.4-windows-arc-FULL.zip";
+        // The package is already downloaded (so the network is not touched).
+        let zip = full_package(dir.path(), "v1.3.1-arc-rc.4", &[]);
+        let digest = sha256_file(&zip).expect("hash");
+        std::fs::create_dir_all(&downloads).expect("downloads");
+        std::fs::copy(&zip, downloads.join(asset)).expect("copy");
+        let notes = format!("Packages\n\n{asset}   {}\n", digest.to_uppercase());
+        let larpcity = format!(
+            "[{}]",
+            listed(
+                Source::LarpCity,
+                "v1.3.1-arc-rc.4",
+                true,
+                &[asset],
+                false,
+                &notes
+            )
+        );
+        let listings = Listings {
+            larpcity: Some(larpcity),
+            github: None,
+            problems: vec!["GitHub: could not reach GitHub: offline".to_string()],
+        };
+        let request = SetupRequest {
+            home: home.clone(),
+            flavor: Flavor::Arc,
+            prereleases: false,
+            downloads,
+        };
+        let mut log = Vec::new();
+        let outcome = run_setup(
+            &request,
+            Some(listings.clone()),
+            &Vec::new,
+            &Progress::default(),
+            &mut |line| log.push(line.to_string()),
+        )
+        .expect("installed");
+        assert!(
+            matches!(&outcome, Outcome::Installed { tag, .. } if tag == "v1.3.1-arc-rc.4"),
+            "{outcome:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|l| l == "verified: the SHA-256 is the one git.larpcity.xyz lists"),
+            "{log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|l| l.contains("GitHub: could not reach GitHub: offline")),
+            "{log:?}"
+        );
+        let marker = read_installed(&home).expect("a marker");
+        assert_eq!(
+            (marker.tag.as_str(), marker.build),
+            ("v1.3.1-arc-rc.4", Flavor::Arc)
+        );
+        assert_eq!(marker.sha256, digest);
+        // Again: up to date.
+        let again = run_setup(
+            &request,
+            Some(listings),
+            &Vec::new,
+            &Progress::default(),
+            &mut |_| {},
+        )
+        .expect("checked");
+        assert_eq!(
+            again,
+            Outcome::UpToDate {
+                tag: "v1.3.1-arc-rc.4".into()
+            }
+        );
+    }
+
+    // -- the live servers ------------------------------------------------------------------
+
+    /// Every build's check against the live servers (read only; nothing is
+    /// written): the merged check for the standard, AMD and Intel Arc builds
+    /// with the release-candidate choice off and on, then the same picks from
+    /// git.larpcity.xyz's list ALONE, whose checksum (from the release's
+    /// SHA256SUMS.txt or its notes) must be the digest GitHub lists for that
+    /// tag and asset. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "asks git.larpcity.xyz and GitHub for larp's releases (read only)"]
+    fn the_real_merged_check_and_the_larpcity_listing_alone() {
+        let builds = [Flavor::Standard, Flavor::Amd, Flavor::Arc];
+        for flavor in builds {
+            for prereleases in [false, true] {
+                let latest = check_latest(flavor, prereleases).expect("the latest release");
+                println!(
+                    "MERGED {flavor:?} prereleases={prereleases}: tag={} source={} asset={} sha256={}",
+                    latest.tag,
+                    latest.source.label(),
+                    latest.asset_name,
+                    latest.sha256
+                );
+                assert_eq!(latest.flavor, flavor);
+                assert_eq!(latest.sha256.len(), 64);
+            }
+        }
+        let github: Vec<RawRelease> =
+            serde_json::from_str(&fetch_github_json().expect("GitHub's list"))
+                .expect("GitHub's list parses");
+        let larpcity_json = fetch_larpcity_json().expect("git.larpcity.xyz's list");
+        let larpcity: Vec<RawRelease> =
+            serde_json::from_str(&larpcity_json).expect("git.larpcity.xyz's list parses");
+        println!(
+            "LISTS github={} releases, git.larpcity.xyz={} releases",
+            github.len(),
+            larpcity.len()
+        );
+        let mut compared = 0;
+        for flavor in builds {
+            for prereleases in [false, true] {
+                let alone = pick_merged(None, Some(&larpcity_json), flavor, prereleases)
+                    .expect("a release")
+                    .complete(&fetch_checksum_file)
+                    .expect("a checksum");
+                println!(
+                    "LARPCITY ALONE {flavor:?} prereleases={prereleases}: tag={} source={} asset={} sha256={}",
+                    alone.tag,
+                    alone.source.label(),
+                    alone.asset_name,
+                    alone.sha256
+                );
+                assert_eq!(alone.source, Source::LarpCity);
+                assert!(
+                    alone.url.starts_with("https://git.larpcity.xyz/"),
+                    "{}",
+                    alone.url
+                );
+                let theirs = github
+                    .iter()
+                    .find(|release| release.tag_name == alone.tag)
+                    .and_then(|release| {
+                        release
+                            .assets
+                            .iter()
+                            .find(|asset| asset.name == alone.asset_name)
+                    })
+                    .and_then(|asset| asset.digest.as_deref())
+                    .and_then(parse_digest);
+                match theirs {
+                    Some(digest) => {
+                        assert_eq!(
+                            alone.sha256, digest,
+                            "{} {}: the checksum of git.larpcity.xyz is not GitHub's digest",
+                            alone.tag, alone.asset_name
+                        );
+                        compared += 1;
+                        println!("  equals GitHub's digest for the same tag and asset");
+                    }
+                    None => println!("  GitHub has no digest for this tag and asset (yet)"),
+                }
+            }
+        }
+        assert!(compared > 0, "nothing could be compared with GitHub");
     }
 }

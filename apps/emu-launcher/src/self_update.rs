@@ -646,7 +646,7 @@ impl SelfUpdater {
                             if crate::larp_install::calm_error(why)
                                 == crate::larp_install::UNREACHABLE =>
                         {
-                            self.say(crate::larp_install::UNREACHABLE, Tone::Muted, false);
+                            self.say(crate::larp_install::UNREACHABLE_GITHUB, Tone::Muted, false);
                         }
                         other => {
                             self.say(format!("Update check failed: {other}"), Tone::Bad, false);

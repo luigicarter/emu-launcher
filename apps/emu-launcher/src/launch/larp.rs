@@ -85,12 +85,12 @@ const LARP_HOST_MAX_WAVE_DEFAULT: &str = "32";
 /// mouths on AMD cards), the AMD build's faces fix. Only larp's AMD build
 /// reads it at run time (it accepts the value within the card's wave range,
 /// so it only changes AMD cards that report up to 64, where it fixes the
-/// faces); the standard (NVIDIA) build ignores it and reads the card's wave
-/// size itself, and its shader-cache key uses the wave size it really runs
-/// with, so leaving it out changes nothing in the game and rebuilds no
-/// shaders. So it is added for the AMD build and when `build` (the installed
-/// package's, [`installed_build`]) is not known (a source build, no
-/// BUILD.txt or marker), and not for the standard build. The AMD build's
+/// faces); the standard (NVIDIA) and Intel Arc builds ignore it and read the
+/// card's wave size themselves, and their shader-cache key uses the wave size
+/// they really run with, so leaving it out changes nothing in the game and
+/// rebuilds no shaders. So it is added for the AMD build and when `build` (the
+/// installed package's, [`installed_build`]) is not known (a source build, no
+/// BUILD.txt or marker), and not for the standard or Intel Arc build. The AMD build's
 /// shader-cache key changes with it, so the first start after the launcher
 /// began passing it recompiles the shaders once. `None` also when the
 /// launcher's own `LARP_HOST_MAX_WAVE` (`inherited_max_wave`) or
@@ -102,7 +102,10 @@ pub fn larp_host_max_wave(
     build: Option<Flavor>,
 ) -> Option<(String, String)> {
     let set = |value: Option<&OsStr>| value.is_some_and(|value| !value.is_empty());
-    if build == Some(Flavor::Standard) || set(inherited_max_wave) || set(inherited_wave) {
+    if matches!(build, Some(Flavor::Standard | Flavor::Arc))
+        || set(inherited_max_wave)
+        || set(inherited_wave)
+    {
         return None;
     }
     Some((
@@ -984,8 +987,8 @@ mod tests {
 
     /// The face fix is the AMD build's: passed for the AMD build and when the
     /// build is not known (a source build, no BUILD.txt), not for the
-    /// standard (NVIDIA) build, which reads the card's wave size itself. The
-    /// user's own value still wins in every case.
+    /// standard (NVIDIA) or Intel Arc build, which read the card's wave size
+    /// themselves. The user's own value still wins in every case.
     #[test]
     fn the_face_fix_is_not_passed_with_the_standard_build() {
         let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
@@ -993,6 +996,7 @@ mod tests {
             larp_host_max_wave(max.map(OsStr::new), wave.map(OsStr::new), build)
         };
         assert_eq!(wave(None, None, Some(Flavor::Standard)), None);
+        assert_eq!(wave(None, None, Some(Flavor::Arc)), None);
         assert_eq!(
             wave(None, None, Some(Flavor::Amd)),
             Some(pair("LARP_HOST_MAX_WAVE", "32"))
@@ -1001,7 +1005,12 @@ mod tests {
             wave(None, None, None),
             Some(pair("LARP_HOST_MAX_WAVE", "32"))
         );
-        for build in [None, Some(Flavor::Amd), Some(Flavor::Standard)] {
+        for build in [
+            None,
+            Some(Flavor::Amd),
+            Some(Flavor::Arc),
+            Some(Flavor::Standard),
+        ] {
             assert_eq!(wave(Some("64"), None, build), None, "{build:?}");
             assert_eq!(wave(None, Some("32"), build), None, "{build:?}");
         }
@@ -1011,6 +1020,7 @@ mod tests {
         for (build, passed) in [
             (None, true),
             (Some(Flavor::Amd), true),
+            (Some(Flavor::Arc), false),
             (Some(Flavor::Standard), false),
         ] {
             let inherited = Inherited {

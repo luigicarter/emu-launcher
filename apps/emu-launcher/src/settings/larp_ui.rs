@@ -195,14 +195,14 @@ fn choice<'a, T: Copy + PartialEq>(
 }
 
 /// Whether the NVIDIA-only choices (DLSS, 3x/4x frame generation, Reflex)
-/// apply: on an NVIDIA card always, on an AMD card never, otherwise (another
-/// make, or the card not known yet) when a detected hardware adapter is
-/// NVIDIA's (`nvidia`: `None` while the GPUs are still being detected).
+/// apply: on an NVIDIA card always, on an AMD card never, otherwise (Intel or
+/// another make, or the card not known yet) when a detected hardware adapter
+/// is NVIDIA's (`nvidia`: `None` while the GPUs are still being detected).
 pub fn nvidia_choices_apply(vendor: Option<GpuVendor>, nvidia: Option<bool>) -> bool {
     match vendor {
         Some(GpuVendor::Nvidia) => true,
         Some(GpuVendor::Amd) => false,
-        Some(GpuVendor::Other) | None => nvidia == Some(true),
+        Some(GpuVendor::Intel | GpuVendor::Other) | None => nvidia == Some(true),
     }
 }
 
@@ -1059,6 +1059,9 @@ mod tests {
         );
         assert!(nvidia_choices_apply(Some(Other), Some(true)));
         assert!(!nvidia_choices_apply(Some(Other), Some(false)));
+        // Intel is grouped with the other makes.
+        assert!(nvidia_choices_apply(Some(GpuVendor::Intel), Some(true)));
+        assert!(!nvidia_choices_apply(Some(GpuVendor::Intel), Some(false)));
         assert!(!nvidia_choices_apply(None, None), "still scanning");
         // The AMD view: Auto / FSR / Off, and frame generation to 2x.
         let amd_upscalers = offered(&LarpUpscaler::ALL, LarpUpscaler::GameDefault, |choice| {
@@ -1163,7 +1166,11 @@ mod tests {
         assert!(nvidia.contains(NVIDIA_PROFILE_NOTE), "{nvidia}");
         assert!(!nvidia.contains("needs an NVIDIA card"), "{nvidia}");
         // Generic (other make, or scanning): the current generic set.
-        for (vendor, nvidia_seen) in [(Some(GpuVendor::Other), Some(false)), (None, None)] {
+        for (vendor, nvidia_seen) in [
+            (Some(GpuVendor::Other), Some(false)),
+            (Some(GpuVendor::Intel), Some(false)),
+            (None, None),
+        ] {
             let generic = drawn_text(defaults, vendor, nvidia_seen);
             assert!(
                 generic.contains("Auto (DLSS on NVIDIA, else FSR)"),

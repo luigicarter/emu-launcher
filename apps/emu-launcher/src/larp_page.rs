@@ -1305,6 +1305,7 @@ mod tests {
             asset_name: String::new(),
             size: 1,
             url: String::new(),
+            source: crate::larp_release::Source::GitHub,
             sha256: String::new(),
             history: Vec::new(),
         });

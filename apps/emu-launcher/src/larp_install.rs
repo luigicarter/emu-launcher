@@ -117,19 +117,25 @@ pub fn other_larp_exe(settings: &Settings, installed: Option<&Path>) -> Option<P
     (norm(chosen) != norm(installed)).then(|| chosen.clone())
 }
 
-/// What a failed check or download says when GitHub could not be reached or
-/// answered with something unusable: calm, and the same for every cause.
-pub const UNREACHABLE: &str = "Couldn't reach GitHub; try again later.";
+/// What a failed check or download says when neither GitHub nor
+/// git.larpcity.xyz could be reached or answered with something unusable:
+/// calm, and the same for every cause.
+pub const UNREACHABLE: &str = "Couldn't reach GitHub or git.larpcity.xyz; try again later.";
+
+/// What the launcher's own update check says for the same causes: it reads
+/// GitHub only, so it never names git.larpcity.xyz.
+pub const UNREACHABLE_GITHUB: &str = "Couldn't reach GitHub; try again later.";
 
 /// The line for a failed check or download: [`UNREACHABLE`] when it is about
-/// reaching GitHub (no network, a missing repository, rate limits, an answer
-/// that is not the releases list), else what went wrong.
+/// reaching GitHub or git.larpcity.xyz (no network, a missing repository, rate
+/// limits, an answer that is not the releases list), else what went wrong.
 pub fn calm_error(error: &ReleaseError) -> String {
     match error {
         ReleaseError::Network(_)
         | ReleaseError::RateLimited(_)
         | ReleaseError::Http(_)
-        | ReleaseError::Parse(_) => UNREACHABLE.to_string(),
+        | ReleaseError::Parse(_)
+        | ReleaseError::Remote { .. } => UNREACHABLE.to_string(),
         other => other.to_string(),
     }
 }
@@ -280,7 +286,8 @@ impl InstallState {
         self.kept = release::kept_versions(home);
     }
 
-    /// Asks GitHub for the newest release of the chosen build (on a thread).
+    /// Asks git.larpcity.xyz and GitHub for the newest release of the chosen
+    /// build (on a thread).
     /// `manual`: the user asked (Check now, Install…): a failure is told, as
     /// one calm line. The automatic check at start fails silently and tries
     /// again at the next start.
@@ -714,10 +721,19 @@ fn path_value(ui: &mut egui::Ui, path: &Path, max: usize) {
     );
 }
 
-/// The pre-releases checkbox of the standard build.
+/// The pre-releases checkbox, shown for every build.
 pub const PRERELEASES_LABEL: &str = "Offer pre-releases (test builds)";
 /// What the row says under it.
-pub const PRERELEASES_HINT: &str = "Release candidates of the standard (NVIDIA) build. AMD builds are always test builds. You can switch back to a kept version at any time.";
+pub const PRERELEASES_HINT: &str = "Release candidates (test builds) of the chosen build. A build with no stable release yet (Intel Arc for now) uses its test builds either way. You can switch back to a kept version at any time.";
+
+/// The line under the hint when the offered release is a test build although
+/// the choice is off: the build has no stable release.
+pub fn no_stable_line(flavor: Flavor) -> String {
+    format!(
+        "No stable {} release yet; offering the newest test build.",
+        build_label(flavor)
+    )
+}
 
 /// Draws "larp for this PC". Returns whether settings.toml has to be saved.
 pub fn install_section(
@@ -781,31 +797,37 @@ pub fn install_section(
                     });
             });
         });
-        // Release candidates are the standard build's opt-in (the AMD build
-        // is made of test builds). Changing it makes the last check stale:
-        // look again at once, so the offer follows the choice.
-        if flavor == Flavor::Standard {
-            style::divider(ui);
-            style::row(ui, "", |ui| {
-                ui.vertical(|ui| {
-                    let mut on = settings.larp_prereleases;
-                    let changed = ui
-                        .add_enabled(
-                            !busy && !state.checking(),
-                            egui::Checkbox::new(&mut on, PRERELEASES_LABEL),
-                        )
-                        .changed();
-                    if changed {
-                        settings.larp_prereleases = on;
-                        save = true;
-                        state.latest = None;
-                        state.check_error = None;
-                        state.start_check(settings, true);
-                    }
-                    small(ui, PRERELEASES_HINT, Tone::Muted);
-                });
+        // Release candidates are an opt-in of every build. Changing it makes
+        // the last check stale: look again at once, so the offer follows the
+        // choice.
+        style::divider(ui);
+        style::row(ui, "", |ui| {
+            ui.vertical(|ui| {
+                let mut on = settings.larp_prereleases;
+                let changed = ui
+                    .add_enabled(
+                        !busy && !state.checking(),
+                        egui::Checkbox::new(&mut on, PRERELEASES_LABEL),
+                    )
+                    .changed();
+                if changed {
+                    settings.larp_prereleases = on;
+                    save = true;
+                    state.latest = None;
+                    state.check_error = None;
+                    state.start_check(settings, true);
+                }
+                small(ui, PRERELEASES_HINT, Tone::Muted);
+                if !settings.larp_prereleases
+                    && state
+                        .latest
+                        .as_ref()
+                        .is_some_and(|latest| latest.prerelease && latest.flavor == flavor)
+                {
+                    small(ui, no_stable_line(flavor), Tone::Muted);
+                }
             });
-        }
+        });
         style::divider(ui);
         match &kind {
             Kind::Source { clone, .. } => {
@@ -1089,10 +1111,11 @@ pub const NO_KEPT_VERSIONS: &str = "When larp updates, the versions it replaces 
 /// What the confirmation of a switch says under its title.
 pub const SWITCH_WARNING: &str = "Your saves, settings and shader cache stay. larp keeps every version's shaders in its cache, so this usually needs no rebuild.";
 
-/// "AMD" or "Standard", for a kept version's row.
+/// "AMD", "Intel Arc" or "Standard", for a kept version's row.
 pub fn build_label(build: Flavor) -> &'static str {
     match build {
         Flavor::Amd => "AMD",
+        Flavor::Arc => "Intel Arc",
         Flavor::Standard => "Standard",
     }
 }
@@ -1242,13 +1265,14 @@ pub struct HeadlessEnv {
 /// `emu-launcher --setup-larp`: checks, and installs, updates or switches
 /// larp for this PC with the saved settings (build choice, install folder),
 /// writing its steps to `env.log_path`. Exit code: 0 for installed, updated or
-/// up to date; 1 for a failure. `releases_json` is the releases list (`None`:
-/// ask GitHub); `images` the running larp.exe processes.
+/// up to date; 1 for a failure. `listings` are the two sources' releases lists
+/// (`None`: ask git.larpcity.xyz and GitHub); `images` the running larp.exe
+/// processes.
 pub fn run_headless(
     settings: &Settings,
     vendor: Option<GpuVendor>,
     env: &HeadlessEnv,
-    releases_json: Option<String>,
+    listings: Option<release::Listings>,
     images: &dyn Fn() -> Vec<PathBuf>,
 ) -> i32 {
     use std::io::Write;
@@ -1310,7 +1334,7 @@ pub fn run_headless(
         downloads: env.downloads.clone(),
     };
     let progress = Progress::default();
-    let result = release::run_setup(&request, releases_json, images, &progress, &mut |line| {
+    let result = release::run_setup(&request, listings, images, &progress, &mut |line| {
         write(line)
     });
     match result {
@@ -1341,6 +1365,7 @@ mod tests {
             asset_name: "a.zip".into(),
             size,
             url: String::new(),
+            source: release::Source::GitHub,
             sha256: "0".repeat(64),
             history: Vec::new(),
         }
@@ -1570,9 +1595,10 @@ mod tests {
         state.check_manual = true;
         assert!(!state.tick(&mut settings, 1_800_000_600));
         assert_eq!(settings.larp_last_check, Some(1_800_000_000));
+        assert_eq!(state.check_error.as_deref(), Some(UNREACHABLE));
         assert_eq!(
-            state.check_error.as_deref(),
-            Some("Couldn't reach GitHub; try again later.")
+            UNREACHABLE,
+            "Couldn't reach GitHub or git.larpcity.xyz; try again later."
         );
     }
 
@@ -1712,11 +1738,11 @@ mod tests {
         assert!(drawn(&mut state, &mut settings).contains(LarpBuild::Standard.label()));
     }
 
-    /// The standard build can opt into pre-releases (release candidates);
-    /// the AMD build, which is all test builds, has no such row. The choice
-    /// goes into the setup request.
+    /// Every build can opt into pre-releases (release candidates): the row
+    /// shows for the standard, the AMD and the Intel Arc build alike. The
+    /// choice goes into the setup request.
     #[test]
-    fn the_standard_build_offers_a_pre_releases_choice_and_the_amd_build_does_not() {
+    fn every_build_offers_a_pre_releases_choice() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let home = dir.path().join("larp");
         std::fs::create_dir_all(&home).expect("an empty install folder");
@@ -1739,13 +1765,20 @@ mod tests {
         assert!(!nvidia.setup_request(&settings).prereleases);
         settings.larp_prereleases = true;
         assert!(nvidia.setup_request(&settings).prereleases);
-        // The AMD build, chosen: no row (its setup request carries the
-        // choice, which the AMD pick ignores).
+        // The AMD build, chosen: the row too, and its request carries the
+        // choice.
         settings.larp_build = LarpBuild::Amd;
         let text = drawn(&mut nvidia, &mut settings);
-        assert!(!text.contains(PRERELEASES_LABEL), "{text}");
-        assert!(!text.contains(PRERELEASES_HINT), "{text}");
-        // An AMD card, automatic: no row; the standard build chosen there: the row.
+        assert!(text.lines().any(|l| l == PRERELEASES_LABEL), "{text}");
+        assert!(text.contains(PRERELEASES_HINT), "{text}");
+        assert!(nvidia.setup_request(&settings).prereleases);
+        // The Intel Arc build, chosen: the row.
+        settings.larp_build = LarpBuild::Arc;
+        let text = drawn(&mut nvidia, &mut settings);
+        assert!(text.lines().any(|l| l == PRERELEASES_LABEL), "{text}");
+        assert!(text.contains(PRERELEASES_HINT), "{text}");
+        assert_eq!(nvidia.setup_request(&settings).flavor, Flavor::Arc);
+        // An AMD card, automatic: the row; the standard build chosen: the row.
         let mut amd = InstallState {
             vendor: Some(GpuVendor::Amd),
             gpu_name: Some("AMD Radeon RX 9070 XT".into()),
@@ -1753,9 +1786,74 @@ mod tests {
             ..Default::default()
         };
         settings.larp_build = LarpBuild::Auto;
-        assert!(!drawn(&mut amd, &mut settings).contains(PRERELEASES_LABEL));
+        assert!(drawn(&mut amd, &mut settings).contains(PRERELEASES_LABEL));
         settings.larp_build = LarpBuild::Standard;
         assert!(drawn(&mut amd, &mut settings).contains(PRERELEASES_LABEL));
+        // An Intel card, automatic: the Intel Arc build, the row too.
+        let mut intel = InstallState {
+            vendor: Some(GpuVendor::Intel),
+            gpu_name: Some("Intel Arc B580".into()),
+            scanned: true,
+            ..Default::default()
+        };
+        settings.larp_build = LarpBuild::Auto;
+        assert_eq!(intel.flavor(&settings), Flavor::Arc);
+        let text = drawn(&mut intel, &mut settings);
+        assert!(text.contains(PRERELEASES_LABEL), "{text}");
+        assert!(text.contains("Automatic (Intel Arc)"), "{text}");
+    }
+
+    /// A build with no stable release (Intel Arc for now) is offered its newest
+    /// test build while the choice is off, and the tab says so; with the
+    /// choice on, or a stable release offered, it says nothing.
+    #[test]
+    fn a_test_build_offered_without_the_choice_is_explained() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("larp");
+        std::fs::create_dir_all(&home).expect("an empty install folder");
+        let mut settings = Settings {
+            larp_home: Some(home),
+            larp_build: LarpBuild::Arc,
+            ..Default::default()
+        };
+        let mut state = InstallState {
+            vendor: Some(GpuVendor::Intel),
+            gpu_name: Some("Intel Arc B580".into()),
+            scanned: true,
+            ..Default::default()
+        };
+        let mut arc_rc = info("v1.3.1-arc-rc.4", Flavor::Arc, 121_000_000);
+        arc_rc.prerelease = true;
+        state.latest = Some(arc_rc.clone());
+        assert!(!settings.larp_prereleases);
+        let text = drawn(&mut state, &mut settings);
+        assert!(text.lines().any(|l| l == PRERELEASES_LABEL), "{text}");
+        assert!(
+            text.contains("No stable Intel Arc release yet; offering the newest test build."),
+            "{text}"
+        );
+        assert_eq!(
+            no_stable_line(Flavor::Arc),
+            "No stable Intel Arc release yet; offering the newest test build."
+        );
+        // The choice on: the test build is what was asked for.
+        settings.larp_prereleases = true;
+        let text = drawn(&mut state, &mut settings);
+        assert!(!text.contains("No stable"), "{text}");
+        // A stable release offered: nothing to explain.
+        settings.larp_prereleases = false;
+        state.latest = Some(info("v1.3.0-arc", Flavor::Arc, 121_000_000));
+        let text = drawn(&mut state, &mut settings);
+        assert!(!text.contains("No stable"), "{text}");
+        // Nothing checked yet: nothing to explain.
+        state.latest = None;
+        let text = drawn(&mut state, &mut settings);
+        assert!(!text.contains("No stable"), "{text}");
+        // A release found for another build is not this build's offer.
+        state.latest = Some(arc_rc);
+        settings.larp_build = LarpBuild::Amd;
+        let text = drawn(&mut state, &mut settings);
+        assert!(!text.contains("No stable"), "{text}");
     }
 
     #[test]
@@ -1829,12 +1927,12 @@ mod tests {
             downloads,
             log_path: dir.path().join("logs").join("larp").join("setup-test.log"),
         };
-        // An Intel card: automatic means the standard build. Exit 0.
+        // A card of another make: automatic means the standard build. Exit 0.
         let code = run_headless(
             &settings,
             Some(GpuVendor::Other),
             &env,
-            Some(json.clone()),
+            Some(release::Listings::github_only(json.clone())),
             &Vec::new,
         );
         assert_eq!(code, 0);
@@ -1857,7 +1955,7 @@ mod tests {
                 &settings,
                 Some(GpuVendor::Other),
                 &env,
-                Some(json.clone()),
+                Some(release::Listings::github_only(json.clone())),
                 &Vec::new
             ),
             0
@@ -1886,9 +1984,13 @@ mod tests {
         )
         .expect("an older marker");
         assert_eq!(
-            run_headless(&other_home, None, &env, Some(json.clone()), &move || {
-                running.clone()
-            }),
+            run_headless(
+                &other_home,
+                None,
+                &env,
+                Some(release::Listings::github_only(json.clone())),
+                &move || running.clone()
+            ),
             1
         );
         assert!(
@@ -1898,7 +2000,13 @@ mod tests {
         );
         // A releases answer that is not JSON: exit 1.
         assert_eq!(
-            run_headless(&settings, None, &env, Some("nope".into()), &Vec::new),
+            run_headless(
+                &settings,
+                None,
+                &env,
+                Some(release::Listings::github_only("nope")),
+                &Vec::new
+            ),
             1
         );
         assert!(
@@ -1987,7 +2095,7 @@ mod tests {
         };
         let outcome = release::run_setup(
             &request,
-            Some(json),
+            Some(release::Listings::github_only(json)),
             &Vec::new,
             &Progress::default(),
             &mut |_| {},
@@ -2191,7 +2299,7 @@ mod tests {
                 settings,
                 Some(GpuVendor::Other),
                 &env,
-                Some(json.clone()),
+                Some(release::Listings::github_only(json.clone())),
                 &Vec::new,
             );
             (
@@ -2282,6 +2390,10 @@ mod tests {
             ReleaseError::Http(429),
             ReleaseError::RateLimited("try again in about 5 min".into()),
             ReleaseError::Parse("expected value".into()),
+            ReleaseError::Remote {
+                source: release::Source::LarpCity,
+                why: "could not reach git.larpcity.xyz: dns error".into(),
+            },
         ] {
             let dir = tempfile::tempdir().expect("a temp dir");
             let mut settings = settings_with_install(dir.path());
@@ -2353,12 +2465,16 @@ mod tests {
             ReleaseError::Http(404),
             ReleaseError::RateLimited("soon".into()),
             ReleaseError::Parse("x".into()),
+            ReleaseError::Remote {
+                source: release::Source::LarpCity,
+                why: "git.larpcity.xyz answered with HTTP 502".into(),
+            },
         ] {
             send_check(&mut state, Err(error), true);
             state.tick(&mut settings, 6_000);
             assert_eq!(
                 state.check_error.as_deref(),
-                Some("Couldn't reach GitHub; try again later.")
+                Some("Couldn't reach GitHub or git.larpcity.xyz; try again later.")
             );
             assert_eq!(
                 settings.larp_last_check,
@@ -2367,7 +2483,7 @@ mod tests {
             );
             let text = drawn(&mut state, &mut settings);
             assert!(
-                text.contains("Couldn't reach GitHub; try again later."),
+                text.contains("Couldn't reach GitHub or git.larpcity.xyz; try again later."),
                 "{text}"
             );
         }
@@ -2394,7 +2510,7 @@ mod tests {
             text.contains(UNREACHABLE) && !text.contains("Failed"),
             "{text}"
         );
-        // A cause that is not about reaching GitHub is still told.
+        // A cause that is not about reaching a server is still told.
         assert!(
             calm_error(&ReleaseError::DigestMismatch {
                 expected: "a".into(),
