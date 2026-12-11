@@ -140,8 +140,10 @@ fn larp_file_textures(settings: &Settings, data_dir: Option<&Path>) -> Option<La
 }
 
 /// The larp launch: `larp.exe run <game> --execute` from larp.exe's own
-/// folder, followed by the profile argument and, with optimized textures,
-/// `--stream-budget 3000` ([`crate::settings::LarpOptions::to_args`]). larp
+/// folder, followed by the profile argument ([`crate::settings::LarpOptions::to_args`]).
+/// Never a `--stream-budget`, not even with optimized textures: those are
+/// only `texture_detail` in larp's settings.ini, and larp's own automatic
+/// budget sizes the streaming pool. larp
 /// finds its files from its own exe path and is configured through the
 /// user's own `LARP_*` environment, which is inherited untouched, and its own
 /// `settings.ini`). The textures choice is the file's `texture_detail` when
@@ -804,10 +806,10 @@ mod tests {
         );
     }
 
-    /// The Memory settings reach larp: the profile and the optimized
-    /// textures' stream budget as arguments after `--execute`, quiet logs as
-    /// environment after the face fix and the display mode (the textures'
-    /// detail level lives in settings.ini).
+    /// The Memory settings reach larp: the profile as an argument after
+    /// `--execute` (the optimized textures add none: no stream budget), quiet
+    /// logs as environment after the face fix and the display mode (the
+    /// textures' detail level lives in settings.ini).
     #[test]
     fn the_larp_memory_settings_become_arguments_and_environment() {
         let (dir, mut settings) = larp_fixture();
@@ -827,21 +829,16 @@ mod tests {
                 "--execute".to_string(),
                 "--console".to_string(),
                 "series-s".to_string(),
-                "--stream-budget".to_string(),
-                "3000".to_string(),
             ]
         );
         let mut expected_env = default_larp_env();
         // Quiet logs only: the texture detail is not environment any more.
         expected_env.push(("LARP_LOG".to_string(), "warn".to_string()));
         assert_eq!(made.env, expected_env);
-        // Optimized textures on Series X: the budget alone, no console.
+        // Optimized textures on Series X: no console and no budget either.
         settings.larp.profile = LarpProfile::SeriesX;
         let made = spec_with(&settings, None, None, None, None).expect("a larp spec");
-        assert_eq!(
-            made.args[3..],
-            ["--stream-budget".to_string(), "3000".to_string()]
-        );
+        assert_eq!(made.args.len(), 3);
         // The defaults add nothing: the command stays exactly three arguments.
         settings.larp = LarpOptions::default();
         let made = spec_with(&settings, None, None, None, None).expect("a larp spec");
@@ -869,12 +866,15 @@ mod tests {
         .expect("a settings file");
     }
 
-    /// The texture preset is read from larp's own settings.ini: one level
-    /// down passes `--stream-budget 3000` whatever the launcher's own
-    /// (migration-source) field says; no file falls back to that field.
-    /// Nothing of the six settings.ini options becomes environment.
+    /// No launch passes a `--stream-budget`, whatever larp's own settings.ini
+    /// holds for `texture_detail` (default, full, one or two levels down) and
+    /// whatever the launcher's own (migration-source) field says, with and
+    /// without the Series S profile: larp's automatic budget decides. The
+    /// file's value still reads as Quality (default, full) or Optimized (one
+    /// or two levels down). Nothing of the six settings.ini options becomes
+    /// environment.
     #[test]
-    fn the_stream_budget_follows_the_settings_files_texture_detail() {
+    fn no_stream_budget_is_passed_whatever_the_settings_files_texture_detail() {
         let (dir, mut settings) = larp_fixture();
         std::fs::write(
             dir.path().join("MicrosoftGame.Config"),
@@ -882,44 +882,60 @@ mod tests {
         )
         .expect("a config");
         let data = tempfile::tempdir().expect("a data dir");
-        let budget = ["--stream-budget".to_string(), "3000".to_string()];
-        // No file yet: the launcher's own value decides.
-        let made = spec_in(&settings, Some(data.path())).expect("a spec");
-        assert_eq!(made.args.len(), 3);
-        settings.larp.textures = LarpTextures::Optimized;
-        let made = spec_in(&settings, Some(data.path())).expect("a spec");
-        assert_eq!(made.args[3..], budget);
-        // A file saying one level down: the budget, even with the launcher's
-        // field back at its default (after the migration).
-        ini_with_texture_detail(data.path(), "1 level down");
-        settings.larp.textures = LarpTextures::Quality;
-        let made = spec_in(&settings, Some(data.path())).expect("a spec");
-        assert_eq!(made.args[3..], budget);
-        let made = spec_in(&settings, Some(data.path())).expect("a spec");
-        assert_eq!(
-            made.env,
-            default_env_with_saves(),
-            "texture detail is not environment"
-        );
-        ini_with_texture_detail(data.path(), "2 levels down");
-        let made = spec_in(&settings, Some(data.path())).expect("a spec");
-        assert_eq!(made.args[3..], budget);
-        // The file's default or full: no budget, even with a stale launcher
-        // value.
-        settings.larp.textures = LarpTextures::Optimized;
-        for value in ["default", "full"] {
-            ini_with_texture_detail(data.path(), value);
-            let made = spec_in(&settings, Some(data.path())).expect("a spec");
-            assert_eq!(made.args.len(), 3, "{value}");
+        // Three arguments (run, the game, --execute), plus the console pair
+        // with Series S: nothing else, and no budget anywhere.
+        let check = |settings: &Settings, what: &str| {
+            let made = spec_in(settings, Some(data.path())).expect("a spec");
+            let console: &[&str] = match settings.larp.profile {
+                LarpProfile::SeriesX => &[],
+                LarpProfile::SeriesS => &["--console", "series-s"],
+            };
+            assert_eq!(
+                made.args[3..],
+                console.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                "{what}"
+            );
+            assert!(
+                !made.args.iter().any(|arg| arg == "--stream-budget"),
+                "{what}: {:?}",
+                made.args
+            );
+            assert_eq!(
+                made.env,
+                default_env_with_saves(),
+                "{what}: texture detail is not environment"
+            );
+        };
+        for profile in LarpProfile::ALL {
+            settings.larp.profile = profile;
+            // No file yet: the launcher's own value, either way.
+            for textures in LarpTextures::ALL {
+                settings.larp.textures = textures;
+                check(&settings, &format!("no file, {textures:?}, {profile:?}"));
+            }
+            // A file: every texture_detail it can hold, with the launcher's
+            // own field at either value (stale or back at its default).
+            for (value, expected) in [
+                ("default", LarpTextures::Quality),
+                ("full", LarpTextures::Quality),
+                ("1 level down", LarpTextures::Optimized),
+                ("2 levels down", LarpTextures::Optimized),
+            ] {
+                ini_with_texture_detail(data.path(), value);
+                assert_eq!(
+                    larp_file_textures(&settings, Some(data.path())),
+                    Some(expected),
+                    "{value}"
+                );
+                for textures in LarpTextures::ALL {
+                    settings.larp.textures = textures;
+                    check(&settings, &format!("{value}, {textures:?}, {profile:?}"));
+                }
+            }
+            // Next profile starts with no file again.
+            std::fs::remove_file(data.path().join("7952987A").join("settings.ini"))
+                .expect("the settings file");
         }
-        // With Series S the console comes first.
-        ini_with_texture_detail(data.path(), "1 level down");
-        settings.larp.profile = LarpProfile::SeriesS;
-        let made = spec_in(&settings, Some(data.path())).expect("a spec");
-        assert_eq!(
-            made.args[3..],
-            ["--console", "series-s", "--stream-budget", "3000"].map(String::from)
-        );
     }
 
     /// None of the six settings.ini options reach larp as environment, whatever
@@ -2096,11 +2112,15 @@ mod tests {
             "[picture]\n\n; Texture detail. x.\n; Values: default, full, 1 level down, 2 levels down.\ntexture_detail = 1 level down\n",
         )
         .expect("ini");
+        // The folder's file is found (one level down reads as Optimized), and
+        // the launch still passes no stream budget for it.
+        assert_eq!(
+            larp_file_textures(&settings, Some(&data)),
+            Some(LarpTextures::Optimized)
+        );
         let made = spec_in(&settings, Some(&data)).expect("a spec");
         assert!(
-            made.args
-                .windows(2)
-                .any(|w| w == ["--stream-budget", "3000"]),
+            !made.args.iter().any(|arg| arg == "--stream-budget"),
             "{:?}",
             made.args
         );

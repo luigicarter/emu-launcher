@@ -31,6 +31,9 @@ anywhere. It keeps its files in `Documents\emu-launcher`.
   another runner, the launcher backs your saves up first, to
   `Documents\emu-launcher\backups` (the newest ten are kept). **Back up now** is
   on the Launch tab.
+- **Optimized textures** (Launch tab → Memory) lowers larp's texture detail one
+  level and nothing else: larp's streaming budget stays automatic, because a
+  budget set too low leaves textures blurry or missing.
 - **Settings** → **Game settings** is larp's in-game settings; **Settings** →
   **Flags** is larp's `LARP_*` switches, for fixes and testing, with a Reset
   button.

@@ -337,11 +337,13 @@ impl LarpProfile {
     }
 }
 
-/// The texture memory choice. `Optimized` is larp's lower-VRAM preset:
-/// `--stream-budget 3000` (3000 MB is its docs' Series X budget for cards
-/// that run out of memory) and `LARP_TEXTURE_DETAIL=1` (one level down cuts
-/// about three quarters off the nearest textures' memory). `Quality` passes
-/// neither: larp's own budget and its menu (F10) decide.
+/// The texture memory choice. `Optimized` is larp's `texture_detail` one level
+/// down (written to its settings.ini; one level down cuts about three
+/// quarters off the nearest textures' memory) and nothing else: the launcher
+/// never passes a stream budget, larp's own automatic one sizes the streaming
+/// pool on every card (a starved budget leaves textures missing or blurry and
+/// can crash). `Quality` leaves `texture_detail` at `default`; larp's menu
+/// (F10) decides from there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LarpTextures {
     #[default]
@@ -401,8 +403,7 @@ pub struct LarpOptions {
     #[serde(default)]
     pub profile: LarpProfile,
     /// The texture memory preset (migration source; the launch reads the
-    /// file's `texture_detail`, and passes `--stream-budget 3000` with the
-    /// optimized preset).
+    /// file's `texture_detail` and passes no argument for either choice).
     #[serde(default)]
     pub textures: LarpTextures,
     /// Only warnings and errors in the log (`LARP_LOG=warn`).
@@ -413,17 +414,13 @@ pub struct LarpOptions {
 impl LarpOptions {
     /// The arguments after `run <exe> --execute` these options ask for:
     /// `--console series-s` for the Series S profile (Series X is larp's
-    /// default and passes nothing), then `--stream-budget 3000` with the
-    /// optimized textures.
+    /// default and passes nothing). Never a `--stream-budget`, whatever the
+    /// textures choice: larp's own automatic budget decides.
     pub fn to_args(&self) -> Vec<String> {
         let mut args = Vec::new();
         if self.profile == LarpProfile::SeriesS {
             args.push("--console".to_string());
             args.push("series-s".to_string());
-        }
-        if self.textures == LarpTextures::Optimized {
-            args.push("--stream-budget".to_string());
-            args.push("3000".to_string());
         }
         args
     }
@@ -2115,8 +2112,8 @@ larp_auto_check = false
     }
 
     /// The exact arguments of the larp options: nothing by default, the
-    /// Series S profile as `--console series-s` first, then
-    /// `--stream-budget 3000` with the optimized textures.
+    /// Series S profile as `--console series-s`, and never a
+    /// `--stream-budget`, whichever textures choice is made.
     #[test]
     fn the_larp_options_args_are_exact() {
         let args =
@@ -2138,20 +2135,32 @@ larp_auto_check = false
             ..Default::default()
         };
         assert!(quality.to_args().is_empty());
+        // Optimized textures are texture_detail in settings.ini only: no
+        // argument, so larp's own automatic stream budget stays in charge.
         let optimized = LarpOptions {
             textures: LarpTextures::Optimized,
             ..Default::default()
         };
-        assert_eq!(optimized.to_args(), args(&["--stream-budget", "3000"]));
+        assert!(optimized.to_args().is_empty());
         let both = LarpOptions {
             profile: LarpProfile::SeriesS,
             textures: LarpTextures::Optimized,
             ..Default::default()
         };
-        assert_eq!(
-            both.to_args(),
-            args(&["--console", "series-s", "--stream-budget", "3000"])
-        );
+        assert_eq!(both.to_args(), args(&["--console", "series-s"]));
+        for textures in LarpTextures::ALL {
+            for profile in LarpProfile::ALL {
+                let options = LarpOptions {
+                    profile,
+                    textures,
+                    ..Default::default()
+                };
+                assert!(
+                    !options.to_args().contains(&"--stream-budget".to_string()),
+                    "{textures:?} {profile:?}"
+                );
+            }
+        }
         // A switch that is environment only adds no argument.
         let env_only = LarpOptions {
             quiet_logs: true,
