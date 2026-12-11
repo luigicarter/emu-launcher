@@ -1,0 +1,490 @@
+//! The VODKA launch: `vodka.exe run <game> --execute` from VODKA's home, and
+//! the larp environment it is given (its saves, its cache, the display mode,
+//! and the runtime folders beside `vodka.exe`).
+//!
+//! VODKA is configured through larp's `LARP_*` variables, but the user's larp
+//! flags (Settings -> Flags) are larp's catalog (its AMD-only `LARP_HOST_MAX_WAVE`
+//! and the like): none of them is applied here, and none is removed.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+use super::LaunchSpec;
+use crate::settings::Settings;
+use crate::vodka_release::{EXE_NAME, read_installed, runtimes_ready};
+
+/// What the VODKA launch says when `vodka.exe` is not in the home.
+pub const NOT_INSTALLED: &str = "VODKA is not installed.";
+
+/// What it says when the Direct3D 12 runtime is not beside `vodka.exe`.
+pub const RUNTIMES_MISSING: &str = "VODKA's runtimes are missing: download them first.";
+
+/// The user's own values of the variables a VODKA launch adds on its own; a
+/// set and not blank one is the user's choice and is left alone.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Inherited<'a> {
+    pub data_dir: Option<&'a OsStr>,
+    pub cache_dir: Option<&'a OsStr>,
+    pub dlss_path: Option<&'a OsStr>,
+    pub streamline_dir: Option<&'a OsStr>,
+    pub mfg_unlocker: Option<&'a OsStr>,
+    pub fsr_path: Option<&'a OsStr>,
+}
+
+/// Whether the user's own value counts: set and not blank.
+fn user_set(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+}
+
+/// The VODKA launch of these settings: its home, the machine's shared save
+/// folder and the launcher's own environment.
+pub fn spec(settings: &Settings) -> anyhow::Result<LaunchSpec> {
+    let var = |name: &str| std::env::var_os(name);
+    let (data_dir, cache_dir, dlss_path, streamline_dir, mfg_unlocker, fsr_path) = (
+        var("LARP_DATA_DIR"),
+        var("LARP_CACHE_DIR"),
+        var("LARP_DLSS_PATH"),
+        var("LARP_STREAMLINE_DIR"),
+        var("LARP_MFG_UNLOCKER"),
+        var("LARP_FSR_PATH"),
+    );
+    spec_in(
+        settings,
+        &settings.vodka_home_dir(),
+        crate::settings::shared_saves_dir().as_deref(),
+        &Inherited {
+            data_dir: data_dir.as_deref(),
+            cache_dir: cache_dir.as_deref(),
+            dlss_path: dlss_path.as_deref(),
+            streamline_dir: streamline_dir.as_deref(),
+            mfg_unlocker: mfg_unlocker.as_deref(),
+            fsr_path: fsr_path.as_deref(),
+        },
+    )
+}
+
+/// [`spec`] with VODKA's home, the shared save folder (`None`: there is none)
+/// and the user's own variables given.
+///
+/// - The program is `<home>\vodka.exe`, the working folder the home, the
+///   arguments `run <game> --execute` and the Series S console argument
+///   ([`crate::settings::LarpOptions::to_args`]).
+/// - The environment, in this order: `LARP_DATA_DIR` (the shared save folder,
+///   so switching between VODKA and larp keeps the same progress), then
+///   `LARP_CACHE_DIR` (`<home>\cache`: VODKA's shader translator is not larp's,
+///   so it never shares larp's cache), the display mode and `LARP_LOG=warn`
+///   with quiet logs ([`crate::settings::LarpOptions::to_env`]), then the
+///   runtimes beside `vodka.exe` that are there: `LARP_DLSS_PATH`
+///   (`<home>\dlss`), `LARP_STREAMLINE_DIR` (`<home>\streamline`),
+///   `LARP_MFG_UNLOCKER` (`<home>\mfg\MFGUnlocker.dll`) and `LARP_FSR_PATH`
+///   (`<home>\fsr`). A variable the user has set (not blank) is theirs and is
+///   not added.
+/// - No larp flag of the user's is applied.
+///
+/// An error when VODKA is not installed, no game is chosen, or the Direct3D 12
+/// runtime is missing (`scripts\get-runtimes.ps1` fetches it).
+pub fn spec_in(
+    settings: &Settings,
+    home: &Path,
+    shared_saves: Option<&Path>,
+    inherited: &Inherited<'_>,
+) -> anyhow::Result<LaunchSpec> {
+    let program = home.join(EXE_NAME);
+    if !program.is_file() {
+        anyhow::bail!(NOT_INSTALLED);
+    }
+    let game = settings
+        .resolved_game_exe()
+        .ok_or_else(|| anyhow::anyhow!("No game executable selected."))?;
+    if !runtimes_ready(home) {
+        anyhow::bail!(RUNTIMES_MISSING);
+    }
+    let mut env: Vec<(String, String)> = Vec::new();
+    if !user_set(inherited.data_dir)
+        && let Some(shared) = shared_saves
+    {
+        env.push(("LARP_DATA_DIR".to_string(), shared.display().to_string()));
+    }
+    if !user_set(inherited.cache_dir) {
+        env.push((
+            "LARP_CACHE_DIR".to_string(),
+            home.join("cache").display().to_string(),
+        ));
+    }
+    env.extend(settings.larp.to_env());
+    // The runtimes the script put beside vodka.exe: a folder each, and the
+    // one file of the frame generation unlocker.
+    let runtimes: [(&str, Option<&OsStr>, PathBuf, bool); 4] = [
+        (
+            "LARP_DLSS_PATH",
+            inherited.dlss_path,
+            home.join("dlss"),
+            home.join("dlss").is_dir(),
+        ),
+        (
+            "LARP_STREAMLINE_DIR",
+            inherited.streamline_dir,
+            home.join("streamline"),
+            home.join("streamline").is_dir(),
+        ),
+        (
+            "LARP_MFG_UNLOCKER",
+            inherited.mfg_unlocker,
+            home.join("mfg").join("MFGUnlocker.dll"),
+            home.join("mfg").join("MFGUnlocker.dll").is_file(),
+        ),
+        (
+            "LARP_FSR_PATH",
+            inherited.fsr_path,
+            home.join("fsr"),
+            home.join("fsr").is_dir(),
+        ),
+    ];
+    for (name, user, path, there) in runtimes {
+        if there && !user_set(user) {
+            env.push((name.to_string(), path.display().to_string()));
+        }
+    }
+    let mut args = vec![
+        "run".to_string(),
+        game.display().to_string(),
+        "--execute".to_string(),
+    ];
+    args.extend(settings.larp.to_args());
+    let version = read_installed(home)
+        .map_or_else(|| "version unknown".to_string(), |installed| installed.tag);
+    Ok(LaunchSpec {
+        program,
+        args,
+        cwd: home.to_path_buf(),
+        env,
+        env_remove: Vec::new(),
+        log_header: vec![format!("VODKA {version} in {}", home.display())],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{LarpDisplay, LarpOptions, LarpProfile, LarpTextures};
+    use crate::vodka_release::{VodkaInstalled, write_marker};
+
+    /// A VODKA home with `vodka.exe` and the D3D12 runtime, a game folder with
+    /// the title's exe, and settings that point at that game.
+    fn fixture() -> (tempfile::TempDir, Settings, PathBuf) {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("vodka");
+        std::fs::create_dir_all(home.join("D3D12")).expect("the runtime folder");
+        std::fs::write(home.join("vodka.exe"), b"MZ").expect("an exe");
+        std::fs::write(home.join("D3D12").join("D3D12Core.dll"), b"MZ").expect("a dll");
+        let game = dir.path().join("game");
+        std::fs::create_dir_all(&game).expect("the game folder");
+        std::fs::write(game.join("game_scarlett_master.exe"), b"MZ").expect("a game");
+        let settings = Settings {
+            game_dir: Some(game),
+            vodka_home: Some(home.clone()),
+            ..Default::default()
+        };
+        (dir, settings, home)
+    }
+
+    fn shared() -> PathBuf {
+        PathBuf::from(r"C:\Users\someone\AppData\Local\larp\data")
+    }
+
+    fn make(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
+        std::fs::write(path, content).expect("a file");
+    }
+
+    fn env(pairs: &[(&str, String)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect()
+    }
+
+    fn spec_of(settings: &Settings, home: &Path) -> anyhow::Result<LaunchSpec> {
+        spec_in(settings, home, Some(&shared()), &Inherited::default())
+    }
+
+    /// What a launch that must fail says (`LaunchSpec` has no `Debug`, so
+    /// `expect_err` is not there).
+    fn error_of(result: anyhow::Result<LaunchSpec>) -> String {
+        match result {
+            Ok(_) => panic!("the launch should have failed"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_command_is_vodka_exe_run_the_game_execute_from_the_home() {
+        let (dir, mut settings, home) = fixture();
+        let game = dir.path().join("game").join("game_scarlett_master.exe");
+        let made = spec_of(&settings, &home).expect("a spec");
+        assert_eq!(made.program, home.join("vodka.exe"));
+        assert_eq!(made.cwd, home);
+        assert_eq!(
+            made.args,
+            [
+                "run".to_string(),
+                game.display().to_string(),
+                "--execute".to_string()
+            ]
+        );
+        assert!(made.env_remove.is_empty());
+        // Series S adds the console, the optimized textures nothing.
+        settings.larp.profile = LarpProfile::SeriesS;
+        settings.larp.textures = LarpTextures::Optimized;
+        let made = spec_of(&settings, &home).expect("a spec");
+        assert_eq!(
+            made.args,
+            [
+                "run".to_string(),
+                game.display().to_string(),
+                "--execute".to_string(),
+                "--console".to_string(),
+                "series-s".to_string(),
+            ]
+        );
+        settings.larp.profile = LarpProfile::SeriesX;
+        let made = spec_of(&settings, &home).expect("a spec");
+        assert_eq!(made.args.len(), 3);
+        assert!(!made.args.iter().any(|arg| arg == "--stream-budget"));
+    }
+
+    #[test]
+    fn the_environment_is_the_saves_the_cache_the_display_and_the_runtimes_in_order() {
+        let (_dir, mut settings, home) = fixture();
+        settings.larp.display = LarpDisplay::Fullscreen;
+        settings.larp.quiet_logs = true;
+        for (path, content) in [
+            ("dlss/nvngx_dlss.dll", "dlss"),
+            ("streamline/sl.interposer.dll", "sl"),
+            ("mfg/MFGUnlocker.dll", "mfg"),
+            ("fsr/amd_fidelityfx_loader_dx12.dll", "fsr"),
+        ] {
+            make(&home.join(path), content);
+        }
+        let made = spec_of(&settings, &home).expect("a spec");
+        let at = |name: &str| home.join(name).display().to_string();
+        assert_eq!(
+            made.env,
+            env(&[
+                ("LARP_DATA_DIR", shared().display().to_string()),
+                ("LARP_CACHE_DIR", at("cache")),
+                ("LARP_DISPLAY_MODE", "fullscreen".to_string()),
+                ("LARP_LOG", "warn".to_string()),
+                ("LARP_DLSS_PATH", at("dlss")),
+                ("LARP_STREAMLINE_DIR", at("streamline")),
+                (
+                    "LARP_MFG_UNLOCKER",
+                    home.join("mfg")
+                        .join("MFGUnlocker.dll")
+                        .display()
+                        .to_string()
+                ),
+                ("LARP_FSR_PATH", at("fsr")),
+            ])
+        );
+        // The launcher's own two options are larp's helper's values.
+        assert_eq!(made.env[2..4], settings.larp.to_env()[..]);
+    }
+
+    #[test]
+    fn a_runtime_that_is_not_there_is_not_passed() {
+        let (_dir, mut settings, home) = fixture();
+        settings.larp = LarpOptions::default();
+        // None of the optional runtimes: only saves, cache and display.
+        let made = spec_of(&settings, &home).expect("a spec");
+        let names: Vec<&str> = made.env.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            names,
+            ["LARP_DATA_DIR", "LARP_CACHE_DIR", "LARP_DISPLAY_MODE"]
+        );
+        // Each one alone shows up alone, and only for what it is: a folder
+        // for three, the DLL for the unlocker (its folder alone is not it).
+        let one = |setup: &dyn Fn(&Path), expected: &[&str]| {
+            let (_dir, settings, home) = fixture();
+            setup(&home);
+            let made = spec_of(&settings, &home).expect("a spec");
+            let extra: Vec<&str> = made.env[3..].iter().map(|(key, _)| key.as_str()).collect();
+            assert_eq!(extra, expected);
+        };
+        one(
+            &|home| make(&home.join("dlss").join("nvngx_dlss.dll"), "x"),
+            &["LARP_DLSS_PATH"],
+        );
+        one(
+            &|home| make(&home.join("streamline").join("sl.interposer.dll"), "x"),
+            &["LARP_STREAMLINE_DIR"],
+        );
+        one(
+            &|home| make(&home.join("mfg").join("MFGUnlocker.dll"), "x"),
+            &["LARP_MFG_UNLOCKER"],
+        );
+        one(
+            &|home| make(&home.join("fsr").join("loader.dll"), "x"),
+            &["LARP_FSR_PATH"],
+        );
+        one(
+            &|home| std::fs::create_dir_all(home.join("mfg")).expect("a folder"),
+            &[],
+        );
+        one(
+            &|home| make(&home.join("dlss"), "a file, not a folder"),
+            &[],
+        );
+    }
+
+    #[test]
+    fn the_users_own_variables_are_left_alone() {
+        let (_dir, settings, home) = fixture();
+        for (path, content) in [
+            ("dlss/nvngx_dlss.dll", "dlss"),
+            ("streamline/sl.interposer.dll", "sl"),
+            ("mfg/MFGUnlocker.dll", "mfg"),
+            ("fsr/loader.dll", "fsr"),
+        ] {
+            make(&home.join(path), content);
+        }
+        let mine = OsStr::new(r"D:\mine");
+        let made = spec_in(
+            &settings,
+            &home,
+            Some(&shared()),
+            &Inherited {
+                data_dir: Some(mine),
+                cache_dir: Some(mine),
+                dlss_path: Some(mine),
+                streamline_dir: Some(mine),
+                mfg_unlocker: Some(mine),
+                fsr_path: Some(mine),
+            },
+        )
+        .expect("a spec");
+        let names: Vec<&str> = made.env.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(names, ["LARP_DISPLAY_MODE"], "all six are the user's");
+        // A blank value is no choice: the launcher's own is passed.
+        let blank = OsStr::new("  ");
+        let empty = OsStr::new("");
+        let made = spec_in(
+            &settings,
+            &home,
+            Some(&shared()),
+            &Inherited {
+                data_dir: Some(blank),
+                cache_dir: Some(empty),
+                dlss_path: Some(blank),
+                ..Default::default()
+            },
+        )
+        .expect("a spec");
+        let names: Vec<&str> = made.env.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "LARP_DATA_DIR",
+                "LARP_CACHE_DIR",
+                "LARP_DISPLAY_MODE",
+                "LARP_DLSS_PATH",
+                "LARP_STREAMLINE_DIR",
+                "LARP_MFG_UNLOCKER",
+                "LARP_FSR_PATH"
+            ]
+        );
+        // No shared folder on this machine: no data folder is passed at all.
+        let made = spec_in(&settings, &home, None, &Inherited::default()).expect("a spec");
+        assert!(made.env.iter().all(|(key, _)| key != "LARP_DATA_DIR"));
+    }
+
+    #[test]
+    fn the_users_larp_flags_are_not_applied() {
+        let (_dir, mut settings, home) = fixture();
+        settings
+            .larp_flags
+            .insert("LARP_HOST_MAX_WAVE".into(), "32".into());
+        settings
+            .larp_flags
+            .insert("LARP_SHADER_REPLACE".into(), r"D:\shaders".into());
+        settings.larp_flags_off.insert("LARP_FSR_PATH".into());
+        settings.larp_flags_off.insert("LARP_CACHE_DIR".into());
+        make(&home.join("fsr").join("loader.dll"), "fsr");
+        let without_flags = Settings {
+            larp_flags: Default::default(),
+            larp_flags_off: Default::default(),
+            ..settings.clone()
+        };
+        let plain = spec_of(&without_flags, &home).expect("a spec");
+        let made = spec_of(&settings, &home).expect("a spec");
+        assert_eq!(made.env, plain.env, "the flags change nothing");
+        assert!(made.env.iter().any(|(key, _)| key == "LARP_CACHE_DIR"));
+        assert!(made.env.iter().any(|(key, _)| key == "LARP_FSR_PATH"));
+        assert!(
+            made.env
+                .iter()
+                .all(|(key, _)| key != "LARP_HOST_MAX_WAVE" && key != "LARP_SHADER_REPLACE")
+        );
+        assert!(made.env_remove.is_empty(), "no variable is taken away");
+    }
+
+    #[test]
+    fn a_missing_exe_game_or_runtime_is_an_error() {
+        let (dir, settings, home) = fixture();
+        // Not installed: no vodka.exe (a folder of that name is not it).
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(empty.join("vodka.exe")).expect("a folder");
+        for home in [empty, dir.path().join("nothing-here")] {
+            assert_eq!(
+                error_of(spec_of(&settings, &home)),
+                "VODKA is not installed."
+            );
+        }
+        // No game.
+        let no_game = Settings {
+            game_dir: None,
+            ..settings.clone()
+        };
+        assert_eq!(
+            error_of(spec_of(&no_game, &home)),
+            "No game executable selected."
+        );
+        // No D3D12 runtime: other runtimes do not stand in for it.
+        std::fs::remove_file(home.join("D3D12").join("D3D12Core.dll")).expect("removed");
+        make(&home.join("dlss").join("nvngx_dlss.dll"), "dlss");
+        assert_eq!(
+            error_of(spec_of(&settings, &home)),
+            "VODKA's runtimes are missing: download them first."
+        );
+        // The real entry point looks at the settings' own home the same way.
+        let elsewhere = Settings {
+            vodka_home: Some(dir.path().join("elsewhere")),
+            ..settings
+        };
+        assert_eq!(error_of(spec(&elsewhere)), NOT_INSTALLED);
+    }
+
+    #[test]
+    fn the_log_header_names_vodka_its_tag_and_the_home() {
+        let (_dir, settings, home) = fixture();
+        let made = spec_of(&settings, &home).expect("a spec");
+        assert_eq!(
+            made.log_header,
+            [format!("VODKA version unknown in {}", home.display())]
+        );
+        write_marker(
+            &home,
+            &VodkaInstalled {
+                tag: "v0.5.5".into(),
+                sha256: "a".repeat(64),
+                installed_at: 1_800_000_000,
+            },
+        )
+        .expect("a marker");
+        let made = spec_of(&settings, &home).expect("a spec");
+        assert_eq!(
+            made.log_header,
+            [format!("VODKA v0.5.5 in {}", home.display())]
+        );
+    }
+}

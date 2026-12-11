@@ -600,6 +600,13 @@ pub struct Settings {
     pub larp_home: Option<PathBuf>,
     /// When the last update check ran (unix seconds).
     pub larp_last_check: Option<u64>,
+    /// Where VODKA is installed. `None`: `<Documents>\emu-launcher\vodka`
+    /// ([`vodka_home`]).
+    #[serde(default)]
+    pub vodka_home: Option<PathBuf>,
+    /// When the last VODKA update check ran (unix seconds).
+    #[serde(default)]
+    pub vodka_last_check: Option<u64>,
     /// Look for larp updates by itself (every six hours).
     #[serde(default = "default_true")]
     pub larp_auto_check: bool,
@@ -664,6 +671,8 @@ impl Default for Settings {
             larp_build: LarpBuild::default(),
             larp_home: None,
             larp_last_check: None,
+            vodka_home: None,
+            vodka_last_check: None,
             larp_auto_check: true,
             larp_prereleases: false,
             larp_prereleases_every_build: true,
@@ -862,6 +871,18 @@ pub fn larp_home() -> PathBuf {
     base_dir().join("larp")
 }
 
+/// VODKA's home: `<Documents>\emu-launcher\vodka`. Where VODKA is installed
+/// unless a path is chosen.
+pub fn vodka_home() -> PathBuf {
+    // The unit tests must never look at (or depend on) a real VODKA home.
+    if cfg!(test) {
+        return std::env::temp_dir()
+            .join("emu-launcher-test-home-that-is-never-created")
+            .join("vodka");
+    }
+    base_dir().join("vodka")
+}
+
 /// The `larp.exe` inside a larp home: `bin\larp.exe` (the layout of larp's
 /// release package), else `target\release\larp.exe` (a source clone built in
 /// place). `None` when neither is a file.
@@ -884,6 +905,11 @@ impl Settings {
     /// larp's home: the chosen install folder, else [`larp_home`].
     pub fn larp_home_dir(&self) -> PathBuf {
         self.larp_home.clone().unwrap_or_else(larp_home)
+    }
+
+    /// VODKA's home: the chosen install folder, else [`vodka_home`].
+    pub fn vodka_home_dir(&self) -> PathBuf {
+        self.vodka_home.clone().unwrap_or_else(vodka_home)
     }
 
     /// The folder larp's package is installed in, the one Setup updates:
@@ -1367,6 +1393,8 @@ mod tests {
             larp_build: LarpBuild::Amd,
             larp_home: Some(PathBuf::from(r"D:\Tools\larp")),
             larp_last_check: Some(1_800_000_000),
+            vodka_home: Some(PathBuf::from(r"D:\Tools\vodka")),
+            vodka_last_check: Some(1_800_000_050),
             larp_auto_check: false,
             larp_prereleases: true,
             larp_prereleases_every_build: true,
@@ -1930,6 +1958,52 @@ larp_auto_check = false
         let text = toml::to_string(&settings).expect("serializes");
         let back: Settings = toml::from_str(&text).expect("parses");
         assert_eq!(back, settings);
+    }
+
+    /// The VODKA settings are optional: a settings.toml from before them (or
+    /// without them) loads with none, they survive TOML, and the home is the
+    /// chosen folder, else `vodka` beside larp's (a temp folder in the tests,
+    /// never a real one).
+    #[test]
+    fn the_vodka_settings_default_to_none_and_round_trip() {
+        let old: Settings = toml::from_str(
+            "larp_last_check = 1796502981\nlarp_auto_check = false\n\n[larp]\nquiet_logs = true\n",
+        )
+        .expect("parses");
+        assert_eq!(old.vodka_home, None);
+        assert_eq!(old.vodka_last_check, None);
+        assert_eq!(old.larp_last_check, Some(1_796_502_981));
+        assert!(old.larp.quiet_logs);
+        let empty: Settings = toml::from_str("").expect("parses");
+        assert_eq!((empty.vodka_home, empty.vodka_last_check), (None, None));
+        let defaults = Settings::default();
+        assert_eq!(
+            (defaults.vodka_home, defaults.vodka_last_check),
+            (None, None)
+        );
+        // Unset keys are not written.
+        let text = toml::to_string(&Settings::default()).expect("serializes");
+        assert!(!text.contains("vodka"), "{text}");
+        let settings = Settings {
+            vodka_home: Some(PathBuf::from(r"D:\Tools\vodka")),
+            vodka_last_check: Some(1_800_000_000),
+            ..Default::default()
+        };
+        let text = toml::to_string(&settings).expect("serializes");
+        let back: Settings = toml::from_str(&text).expect("parses");
+        assert_eq!(back, settings);
+        assert_eq!(back.vodka_home_dir(), PathBuf::from(r"D:\Tools\vodka"));
+        assert_eq!(Settings::default().vodka_home_dir(), vodka_home());
+        assert_eq!(
+            vodka_home().file_name(),
+            Some(std::ffi::OsStr::new("vodka"))
+        );
+        assert_eq!(
+            vodka_home().parent(),
+            larp_home().parent(),
+            "beside larp's home"
+        );
+        assert!(!vodka_home().exists(), "the test home is never made");
     }
 
     /// The clone is the chosen folder, else the one above larp.exe, else

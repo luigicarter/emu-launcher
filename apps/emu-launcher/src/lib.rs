@@ -19,3 +19,5 @@ pub mod self_update;
 pub mod settings;
 pub mod style;
 pub mod update_popup;
+pub mod vodka_page;
+pub mod vodka_release;

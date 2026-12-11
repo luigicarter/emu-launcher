@@ -1,6 +1,8 @@
 //! emu launcher: one standalone window for launching emulators, in a refined
-//! dark look ([`emu_launcher::style`]). The top bar has a tab per emulator (larp today) and the active GPU;
-//! larp's page has three sub-tabs, Launch, Setup and Settings.
+//! dark look ([`emu_launcher::style`]). The top bar has a tab per emulator
+//! (larp, and VODKA, which is greyed out unless the card is NVIDIA's) and the
+//! active GPU; larp's page has three sub-tabs, Launch, Setup and Settings,
+//! VODKA's one page of its own.
 //!
 //! Two switches run without a window: `--setup-larp` (install or update larp
 //! for this PC) and `--update` (update this exe from its GitHub releases).
@@ -23,6 +25,7 @@ use emu_launcher::self_update::{self, SelfUpdater};
 use emu_launcher::settings::{self, Settings};
 use emu_launcher::style;
 use emu_launcher::update_popup::{self, PopupState};
+use emu_launcher::vodka_page::VodkaPage;
 
 /// What the command line asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,13 +183,39 @@ fn main() -> Result<(), eframe::Error> {
             Ok(Box::new(LauncherApp {
                 watcher: ScanWatcher::new(),
                 settings,
-                emulator: Emulator::default(),
+                emulator: demo_tab(),
                 larp: LarpPage::new(),
+                vodka: VodkaPage::new(),
                 updater,
                 popup: PopupState::default(),
             }))
         }),
     )
+}
+
+/// The tab the window opens on: larp, except that a debug build can be asked
+/// for another one with `EMU_LAUNCHER_DEMO_TAB=vodka` (to look at that page
+/// without clicking; a tab that cannot be used on this card is put back on
+/// larp by the top bar). It does not exist in a release build.
+fn demo_tab() -> Emulator {
+    #[cfg(debug_assertions)]
+    {
+        demo_tab_from(std::env::var("EMU_LAUNCHER_DEMO_TAB").ok().as_deref())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        Emulator::default()
+    }
+}
+
+/// What `EMU_LAUNCHER_DEMO_TAB` asks for (an emulator's name, any case;
+/// anything else is larp).
+#[cfg(debug_assertions)]
+fn demo_tab_from(value: Option<&str>) -> Emulator {
+    Emulator::ALL
+        .into_iter()
+        .find(|emulator| value.is_some_and(|v| v.trim().eq_ignore_ascii_case(emulator.name())))
+        .unwrap_or_default()
 }
 
 /// A debug build can fake an available update to show its pop-up:
@@ -265,6 +294,7 @@ struct LauncherApp {
     /// The emulator tab showing.
     emulator: Emulator,
     larp: LarpPage,
+    vodka: VodkaPage,
     /// The launcher's own update (check, button, download, restart).
     updater: SelfUpdater,
     /// The "update available" pop-up (the launcher's, then larp's).
@@ -283,9 +313,11 @@ impl LauncherApp {
 
 impl eframe::App for LauncherApp {
     /// Closing the window while larp is being built stops the build (its
-    /// whole process tree), so no cargo is left running behind it.
+    /// whole process tree), so no cargo is left running behind it; a VODKA
+    /// install that is still downloading is cancelled the same way.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.larp.on_exit();
+        self.vodka.on_exit();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -302,6 +334,7 @@ impl eframe::App for LauncherApp {
         // Background work of every emulator is collected each frame,
         // whichever tab shows.
         let mut save = self.larp.tick(ui.ctx(), &mut self.settings);
+        save |= self.vodka.tick(ui.ctx(), &mut self.settings);
         if self.updater.tick() && self.updater.restart_into_new() {
             // The new exe is in place and started: this window is done.
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -311,20 +344,36 @@ impl eframe::App for LauncherApp {
                 .request_repaint_after(std::time::Duration::from_millis(200));
         }
         let gpu = emulators::gpu_label(&adapters, scanning);
+        // Which tabs can be used on this card (VODKA: NVIDIA's alone); the
+        // top bar greys the others out and puts an active one back on larp.
+        let availability = emulators::availabilities(&self.settings, &adapters, scanning);
         egui::Panel::top("emulators")
             .frame(emulators::panel_frame())
             .show_separator_line(false)
             .show(ui, |ui| {
-                emulators::top_bar(ui, &mut self.emulator, &gpu, &mut self.updater);
+                emulators::top_bar(
+                    ui,
+                    &mut self.emulator,
+                    &gpu,
+                    &mut self.updater,
+                    &availability,
+                );
             });
         match self.emulator {
             Emulator::Larp => {
                 save |= self.larp.show(ui, &mut self.settings, &adapters, !scanning);
             }
+            Emulator::Vodka => {
+                save |= self
+                    .vodka
+                    .show(ui, &mut self.settings, &adapters, !scanning);
+            }
         }
         // The update pop-up, over everything: the launcher's first, then
         // larp's; never while a launch runs.
-        let launch_active = self.larp.launch_active();
+        let larp_launching = self.larp.launch_active();
+        let vodka_launching = self.vodka.launch_active();
+        let launch_active = larp_launching || vodka_launching;
         #[cfg(debug_assertions)]
         demo_popup(
             &mut self.updater,
@@ -385,6 +434,21 @@ mod tests {
         let icon = app_icon();
         assert_eq!((icon.width, icon.height), (256, 256));
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_demo_tab_switch_names_an_emulator_and_anything_else_is_larp() {
+        assert_eq!(demo_tab_from(None), Emulator::Larp);
+        assert_eq!(demo_tab_from(Some("")), Emulator::Larp);
+        assert_eq!(demo_tab_from(Some("nope")), Emulator::Larp);
+        assert_eq!(demo_tab_from(Some("larp")), Emulator::Larp);
+        assert_eq!(demo_tab_from(Some("vodka")), Emulator::Vodka);
+        assert_eq!(demo_tab_from(Some(" VODKA ")), Emulator::Vodka);
+        // Without the variable a start is on larp.
+        if std::env::var_os("EMU_LAUNCHER_DEMO_TAB").is_none() {
+            assert_eq!(demo_tab(), Emulator::Larp);
+        }
     }
 
     #[cfg(debug_assertions)]

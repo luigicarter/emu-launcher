@@ -88,6 +88,15 @@ pub enum ReleaseError {
     BadZip(String),
     /// The zip has no `bin\larp.exe`.
     NoLarpExe,
+    /// A request to VODKA's mirror failed; the text says how, naming that
+    /// server ([`crate::vodka_release`]).
+    Mirror(String),
+    /// Neither VODKA listing has a stable release with `vodka-win64.zip`.
+    NoVodkaRelease,
+    /// `vodka.exe` or `vodka-launcher.exe` of this home is running.
+    VodkaRunning,
+    /// The VODKA zip has no `vodka.exe`.
+    NoVodkaExe,
 }
 
 impl std::fmt::Display for ReleaseError {
@@ -122,13 +131,23 @@ impl std::fmt::Display for ReleaseError {
             ),
             ReleaseError::BadZip(why) => write!(f, "the package is not a usable zip: {why}"),
             ReleaseError::NoLarpExe => write!(f, "the package has no bin\\larp.exe"),
+            ReleaseError::Mirror(why) => write!(f, "{why}"),
+            ReleaseError::NoVodkaRelease => write!(
+                f,
+                "VODKA has no stable release with a vodka-win64.zip package"
+            ),
+            ReleaseError::VodkaRunning => write!(
+                f,
+                "VODKA is running; close the game and VODKA's launcher first"
+            ),
+            ReleaseError::NoVodkaExe => write!(f, "the package has no vodka.exe"),
         }
     }
 }
 
 impl std::error::Error for ReleaseError {}
 
-fn io_error(what: &str, error: std::io::Error) -> ReleaseError {
+pub(crate) fn io_error(what: &str, error: std::io::Error) -> ReleaseError {
     ReleaseError::Io(format!("{what}: {error}"))
 }
 
@@ -159,7 +178,20 @@ fn told_for(source: Source, error: ReleaseError) -> ReleaseError {
     if source == Source::GitHub {
         return error;
     }
-    let label = source.label();
+    told_about(source.label(), error, |why| ReleaseError::Remote {
+        source,
+        why,
+    })
+}
+
+/// `error` as told about the server called `label`: the four network errors
+/// get words that name it, and `wrap` makes the error of that text; any other
+/// error is left as it is.
+pub(crate) fn told_about(
+    label: &str,
+    error: ReleaseError,
+    wrap: impl FnOnce(String) -> ReleaseError,
+) -> ReleaseError {
     let why = match error {
         ReleaseError::Network(why) => format!("could not reach {label}: {why}"),
         ReleaseError::RateLimited(why) => format!("{label} is limiting requests: {why}"),
@@ -167,7 +199,7 @@ fn told_for(source: Source, error: ReleaseError) -> ReleaseError {
         ReleaseError::Parse(why) => format!("unexpected answer from {label}: {why}"),
         other => return other,
     };
-    ReleaseError::Remote { source, why }
+    wrap(why)
 }
 
 // ---------------------------------------------------------------------------
@@ -209,35 +241,38 @@ impl Flavor {
     }
 }
 
+/// One asset of a GitHub or Gitea release listing (the two share these keys;
+/// `digest` is GitHub's alone). Read by [`crate::vodka_release`] too.
 #[derive(Debug, Deserialize)]
-struct RawAsset {
-    name: String,
+pub(crate) struct RawAsset {
+    pub(crate) name: String,
     #[serde(default)]
-    size: u64,
+    pub(crate) size: u64,
     #[serde(default)]
-    browser_download_url: String,
+    pub(crate) browser_download_url: String,
     #[serde(default)]
-    digest: Option<String>,
+    pub(crate) digest: Option<String>,
 }
 
+/// One release of a GitHub or Gitea listing.
 #[derive(Debug, Deserialize)]
-struct RawRelease {
-    tag_name: String,
+pub(crate) struct RawRelease {
+    pub(crate) tag_name: String,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
-    prerelease: bool,
+    pub(crate) prerelease: bool,
     #[serde(default)]
-    draft: bool,
+    pub(crate) draft: bool,
     #[serde(default)]
-    published_at: Option<String>,
+    pub(crate) published_at: Option<String>,
     #[serde(default)]
     html_url: String,
     /// The release notes.
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
-    assets: Vec<RawAsset>,
+    pub(crate) assets: Vec<RawAsset>,
 }
 
 /// What a release's notes say about larp's shader and pipeline cache.
@@ -415,14 +450,14 @@ pub struct Picked {
 }
 
 /// Whether an asset is a release's checksum file.
-fn is_sums_file(name: &str) -> bool {
+pub(crate) fn is_sums_file(name: &str) -> bool {
     let name = name.to_lowercase();
     name == "sha256sums.txt" || name == "sha256.txt"
 }
 
 /// What a text says about one asset's SHA-256.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Checksum {
+pub(crate) enum Checksum {
     /// The (lower-case) hash every counting line gives.
     Found(String),
     /// Counting lines give different hashes.
@@ -452,7 +487,7 @@ fn names_asset(line: &str, asset: &str) -> bool {
 /// `SHA256SUMS.txt` lines (`<hash>  <name>`, any line ending) and notes lines
 /// (`<name>  <hash>`) read the same way. Lines that disagree are a
 /// [`Checksum::Conflict`].
-fn find_checksum(text: &str, asset: &str) -> Checksum {
+pub(crate) fn find_checksum(text: &str, asset: &str) -> Checksum {
     let asset = asset.to_lowercase();
     let mut found: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -732,6 +767,16 @@ pub(crate) fn status_error(code: u16, reset: Option<&str>) -> ReleaseError {
 /// The text at `url` (unauthenticated), asked for as `accept`; any failure is
 /// told for `source`.
 fn get_text(source: Source, url: &str, accept: &str) -> Result<String, ReleaseError> {
+    get_text_told(url, accept, &|error| told_for(source, error))
+}
+
+/// [`get_text`] with the failure told by `told` (the errors are GitHub's
+/// words until then).
+pub(crate) fn get_text_told(
+    url: &str,
+    accept: &str,
+    told: &dyn Fn(ReleaseError) -> ReleaseError,
+) -> Result<String, ReleaseError> {
     let agent = agent(Duration::from_secs(30));
     let read = || {
         let mut response = agent
@@ -754,7 +799,7 @@ fn get_text(source: Source, url: &str, accept: &str) -> Result<String, ReleaseEr
             .read_to_string()
             .map_err(|error| ReleaseError::Network(error.to_string()))
     };
-    read().map_err(|error| told_for(source, error))
+    read().map_err(told)
 }
 
 /// Downloads GitHub's releases JSON.
@@ -1233,7 +1278,7 @@ impl Progress {
 // ---------------------------------------------------------------------------
 // Download and verify.
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1328,26 +1373,46 @@ pub fn download(
     if dest.is_file() && sha256_file(&dest).is_ok_and(|got| got == info.sha256) {
         return Ok(dest);
     }
+    download_url(
+        &info.url,
+        info.size,
+        &info.sha256,
+        &dest,
+        progress,
+        &|error| told_for(info.source, error),
+    )?;
+    Ok(dest)
+}
+
+/// Downloads `url` to `dest` ([`stream_to_file`]: it is there only when its
+/// SHA-256 is `sha256`); `size` is the total when the answer does not say,
+/// and `told` words a failure for the server.
+pub(crate) fn download_url(
+    url: &str,
+    size: u64,
+    sha256: &str,
+    dest: &Path,
+    progress: &Progress,
+    told: &dyn Fn(ReleaseError) -> ReleaseError,
+) -> Result<(), ReleaseError> {
     let agent = agent(Duration::from_secs(60 * 60));
     let mut response = agent
-        .get(&info.url)
+        .get(url)
         .header("User-Agent", user_agent())
         .call()
-        .map_err(|error| told_for(info.source, ReleaseError::Network(error.to_string())))?;
+        .map_err(|error| told(ReleaseError::Network(error.to_string())))?;
     let code = response.status().as_u16();
     if code != 200 {
-        return Err(told_for(info.source, status_error(code, None)));
+        return Err(told(status_error(code, None)));
     }
     let total = response
         .headers()
         .get("content-length")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok())
-        .unwrap_or(info.size);
+        .unwrap_or(size);
     let mut reader = response.body_mut().as_reader();
-    stream_to_file(&mut reader, total, &dest, &info.sha256, progress)
-        .map_err(|error| told_for(info.source, error))?;
-    Ok(dest)
+    stream_to_file(&mut reader, total, dest, sha256, progress).map_err(told)
 }
 
 // ---------------------------------------------------------------------------
@@ -1368,8 +1433,14 @@ pub struct InstallReport {
 }
 
 /// The entry's path inside the package: the zip's own `enclosed_name` (which
-/// refuses absolute and `..` paths) minus a leading `Larp` folder, any case.
-fn package_path(name: Option<PathBuf>, raw: &str) -> Result<Option<PathBuf>, ReleaseError> {
+/// refuses absolute and `..` paths) minus the leading `strip` folder, any case
+/// (larp's packages have everything under `Larp/`; `None`: a flat zip, nothing
+/// is stripped).
+fn package_path_without(
+    name: Option<PathBuf>,
+    raw: &str,
+    strip: Option<&str>,
+) -> Result<Option<PathBuf>, ReleaseError> {
     let unsafe_path = || ReleaseError::BadZip(format!("unsafe path {raw:?}"));
     // Our own check of the name as written, besides the zip crate's: no `..`
     // part, no absolute path, no drive letter, whichever slash it uses.
@@ -1383,11 +1454,11 @@ fn package_path(name: Option<PathBuf>, raw: &str) -> Result<Option<PathBuf>, Rel
     }
     let path = name.ok_or_else(unsafe_path)?;
     let mut parts = path.components().peekable();
-    if let Some(first) = parts.peek()
+    if let (Some(first), Some(strip)) = (parts.peek(), strip)
         && first
             .as_os_str()
             .to_string_lossy()
-            .eq_ignore_ascii_case("larp")
+            .eq_ignore_ascii_case(strip)
     {
         parts.next();
     }
@@ -1397,6 +1468,17 @@ fn package_path(name: Option<PathBuf>, raw: &str) -> Result<Option<PathBuf>, Rel
 
 /// Unpacks the zip into `staging` (made empty first), stripping `Larp/`.
 fn unpack(zip_path: &Path, staging: &Path, progress: &Progress) -> Result<usize, ReleaseError> {
+    unpack_without(zip_path, staging, progress, Some("larp"))
+}
+
+/// [`unpack`] with the leading folder that is stripped given (`None`: the
+/// zip is flat and nothing is stripped).
+pub(crate) fn unpack_without(
+    zip_path: &Path,
+    staging: &Path,
+    progress: &Progress,
+    strip: Option<&str>,
+) -> Result<usize, ReleaseError> {
     let file = std::fs::File::open(zip_path).map_err(|e| io_error("opening the package", e))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| ReleaseError::BadZip(e.to_string()))?;
@@ -1414,7 +1496,7 @@ fn unpack(zip_path: &Path, staging: &Path, progress: &Progress) -> Result<usize,
             .name()
             .map(|name| name.into_owned())
             .unwrap_or_else(|_| "<unreadable name>".to_string());
-        let Some(relative) = package_path(entry.enclosed_name(), &raw)? else {
+        let Some(relative) = package_path_without(entry.enclosed_name(), &raw, strip)? else {
             progress.add_done(1);
             continue;
         };

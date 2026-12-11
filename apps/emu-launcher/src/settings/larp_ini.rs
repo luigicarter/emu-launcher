@@ -520,21 +520,52 @@ pub fn reset_migrated_fields(larp: &mut LarpOptions) {
 /// Whether larp is busy with its settings file: the launcher's own child is
 /// running, or a `larp.exe` whose image is the configured one is.
 pub fn larp_busy(child_running: bool, larp_exe: Option<&Path>, running_images: &[PathBuf]) -> bool {
+    child_running || larp_exe.is_some_and(|exe| image_is_running(exe, running_images))
+}
+
+/// Whether one of the running `images` is `exe`: the same path in any case,
+/// slashes and a `\\?\` prefix aside.
+pub fn image_is_running(exe: &Path, running_images: &[PathBuf]) -> bool {
     fn normal(path: &Path) -> String {
         path.to_string_lossy()
             .replace('/', "\\")
             .trim_start_matches(r"\\?\")
             .to_lowercase()
     }
-    child_running
-        || larp_exe.is_some_and(|exe| {
-            let exe = normal(exe);
-            running_images.iter().any(|image| normal(image) == exe)
-        })
+    let exe = normal(exe);
+    running_images.iter().any(|image| normal(image) == exe)
+}
+
+/// Whether the VODKA of `home` runs: its `vodka.exe` or its
+/// `vodka-launcher.exe` is one of the running `images`.
+pub fn vodka_running_in(home: &Path, running_images: &[PathBuf]) -> bool {
+    ["vodka.exe", "vodka-launcher.exe"]
+        .iter()
+        .any(|name| image_is_running(&home.join(name), running_images))
+}
+
+/// Whether the VODKA of the settings' VODKA home runs: its `vodka.exe` is
+/// there (the process list is not read otherwise) and it or its launcher is
+/// one of the images `vodka_images` gives.
+pub fn vodka_busy(settings: &Settings, vodka_images: &dyn Fn() -> Vec<PathBuf>) -> bool {
+    let home = settings.vodka_home_dir();
+    home.join("vodka.exe").is_file() && vodka_running_in(&home, &vodka_images())
 }
 
 /// The image paths of the running `larp.exe` processes.
 pub fn running_larp_images() -> Vec<PathBuf> {
+    running_images_named(&["larp.exe"])
+}
+
+/// The image paths of the running `vodka.exe` and `vodka-launcher.exe`
+/// processes (VODKA keeps its settings.ini in the same data folder as larp).
+pub fn running_vodka_images() -> Vec<PathBuf> {
+    running_images_named(&["vodka.exe", "vodka-launcher.exe"])
+}
+
+/// The image paths of the running processes whose exe is called one of
+/// `names` (any case).
+pub fn running_images_named(names: &[&str]) -> Vec<PathBuf> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -565,7 +596,7 @@ pub fn running_larp_images() -> Vec<PathBuf> {
                 .position(|&unit| unit == 0)
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
-            if name.eq_ignore_ascii_case("larp.exe")
+            if names.iter().any(|wanted| name.eq_ignore_ascii_case(wanted))
                 && let Ok(process) = OpenProcess(
                     PROCESS_QUERY_LIMITED_INFORMATION,
                     false,
@@ -617,6 +648,8 @@ pub struct IniSession {
     stamp: Option<(SystemTime, u64)>,
     backed_up: bool,
     busy: bool,
+    /// What keeps the file busy is VODKA (and no larp): the refusal names it.
+    vodka_running: bool,
     checked: Option<Instant>,
     /// The last failure to write, for the window to show.
     pub error: Option<String>,
@@ -693,13 +726,27 @@ impl IniSession {
     /// (`child_running`: the launcher's own child; `images`: the running
     /// `larp.exe` images, asked only when due), and moves the launcher's own
     /// values of the six options into the file once it exists and larp is not
-    /// running. Returns whether `settings` changed (to be saved).
+    /// running. A `vodka.exe` of the VODKA home counts as running too (it
+    /// reads and writes the same file): that is looked at only when VODKA is
+    /// installed. Returns whether `settings` changed (to be saved).
     pub fn tick(
         &mut self,
         now: Instant,
         settings: &mut Settings,
         child_running: bool,
         images: &dyn Fn() -> Vec<PathBuf>,
+    ) -> bool {
+        self.tick_with(now, settings, child_running, images, &running_vodka_images)
+    }
+
+    /// [`Self::tick`] with the lookup of the running VODKA images given too.
+    pub(crate) fn tick_with(
+        &mut self,
+        now: Instant,
+        settings: &mut Settings,
+        child_running: bool,
+        images: &dyn Fn() -> Vec<PathBuf>,
+        vodka_images: &dyn Fn() -> Vec<PathBuf>,
     ) -> bool {
         if self
             .checked
@@ -723,7 +770,10 @@ impl IniSession {
         let game_exe = settings.resolved_game_exe();
         self.refresh(game_exe.as_deref());
         let larp_exe = settings.resolved_larp_exe();
-        self.busy = larp_busy(child_running, larp_exe.as_deref(), &images());
+        let larp_busy = larp_busy(child_running, larp_exe.as_deref(), &images());
+        let vodka_busy = vodka_busy(settings, vodka_images);
+        self.busy = larp_busy || vodka_busy;
+        self.vodka_running = vodka_busy && !larp_busy;
         if self.ini.is_some() && !self.busy {
             return self.migrate(&mut settings.larp);
         }
@@ -785,7 +835,14 @@ impl IniSession {
         change: impl FnOnce(&mut LarpIni) -> Result<usize, IniError>,
     ) -> Result<usize, IniError> {
         if self.busy {
-            return Err(IniError::Io("larp is running".to_string()));
+            return Err(IniError::Io(
+                if self.vodka_running {
+                    "VODKA is running"
+                } else {
+                    "larp is running"
+                }
+                .to_string(),
+            ));
         }
         let path = self.path.clone().ok_or(IniError::NoFile)?;
         if Self::stamp_of(&path) != self.stamp {
@@ -1494,6 +1551,115 @@ pub(crate) mod tests {
         session
             .set("frame_rate", "60")
             .expect("larp is not running");
+    }
+
+    #[test]
+    fn a_vodka_of_its_home_counts_as_running_like_larp() {
+        let home = PathBuf::from(r"D:\vodka");
+        assert!(vodka_running_in(
+            &home,
+            &[PathBuf::from(r"d:\VODKA\VODKA.EXE")]
+        ));
+        assert!(
+            vodka_running_in(&home, &[PathBuf::from(r"\\?\D:\vodka\vodka-launcher.exe")]),
+            "its own launcher too, a verbatim path"
+        );
+        assert!(!vodka_running_in(&home, &[]));
+        assert!(
+            !vodka_running_in(
+                &home,
+                &[
+                    PathBuf::from(r"D:\other\vodka.exe"),
+                    PathBuf::from(r"D:\vodka\larp.exe"),
+                ]
+            ),
+            "another folder's vodka.exe, or larp.exe"
+        );
+        // larp's own check is what it was: a vodka image is no larp.exe.
+        let larp = PathBuf::from(r"D:\larp\larp.exe");
+        assert!(!larp_busy(false, Some(&larp), &[home.join("vodka.exe")]));
+        assert!(image_is_running(
+            &larp,
+            &[PathBuf::from(r"d:\LARP\larp.exe")]
+        ));
+    }
+
+    #[test]
+    fn the_session_does_not_write_while_vodka_runs_either() {
+        let text = fixture("\n");
+        let mut world = world(Some(&text));
+        let vodka_home = world._root.path().join("vodka");
+        std::fs::create_dir_all(&vodka_home).expect("the VODKA folder");
+        std::fs::write(vodka_home.join("vodka.exe"), b"MZ").expect("a vodka");
+        world.settings.vodka_home = Some(vodka_home.clone());
+        let mut session = session_for(&world);
+        let none = || Vec::new();
+        let vodka_exe = vodka_home.join("vodka.exe");
+        let running = move || vec![vodka_exe.clone()];
+        let t0 = Instant::now();
+        session.tick_with(t0, &mut world.settings, false, &none, &running);
+        assert!(session.busy());
+        assert_eq!(
+            session.set("frame_rate", "60"),
+            Err(IniError::Io("VODKA is running".into())),
+            "it names VODKA, not larp"
+        );
+        assert_eq!(std::fs::read_to_string(&world.ini).expect("read"), text);
+        // larp running as well: the older words stay for larp.
+        let larp_exe = world.settings.larp_exe.clone().expect("a larp exe");
+        let both_running = move || vec![larp_exe.clone()];
+        session.tick_with(
+            t0 + Duration::from_millis(1100),
+            &mut world.settings,
+            false,
+            &both_running,
+            &running,
+        );
+        assert_eq!(
+            session.set("frame_rate", "60"),
+            Err(IniError::Io("larp is running".into()))
+        );
+        // It ends: the next look finds the file free again.
+        session.tick_with(
+            t0 + Duration::from_millis(2200),
+            &mut world.settings,
+            false,
+            &none,
+            &none,
+        );
+        assert!(!session.busy());
+        session
+            .set("frame_rate", "60")
+            .expect("VODKA is not running");
+    }
+
+    #[test]
+    fn the_vodka_images_are_asked_only_when_vodka_is_installed() {
+        let text = fixture("\n");
+        let mut world = world(Some(&text));
+        let mut session = session_for(&world);
+        let none = || Vec::new();
+        // No vodka.exe in the (temp, never made) VODKA home: the process list
+        // is not read for it, so a lookup that must not run is not run.
+        let must_not_run = || -> Vec<PathBuf> { panic!("VODKA is not installed") };
+        session.tick_with(
+            Instant::now(),
+            &mut world.settings,
+            false,
+            &none,
+            &must_not_run,
+        );
+        assert!(!session.busy());
+        assert!(!vodka_busy(&world.settings, &must_not_run));
+        // A vodka.exe image of another folder does not count once it is.
+        let vodka_home = world._root.path().join("vodka");
+        std::fs::create_dir_all(&vodka_home).expect("the VODKA folder");
+        std::fs::write(vodka_home.join("vodka.exe"), b"MZ").expect("a vodka");
+        world.settings.vodka_home = Some(vodka_home.clone());
+        let other = || vec![vodka_home.join("..").join("elsewhere").join("vodka.exe")];
+        assert!(!vodka_busy(&world.settings, &other));
+        let own = || vec![vodka_home.join("vodka.exe")];
+        assert!(vodka_busy(&world.settings, &own));
     }
 
     #[test]

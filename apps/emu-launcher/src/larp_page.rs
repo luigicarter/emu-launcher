@@ -141,6 +141,33 @@ enum BrowseTarget {
     LarpExe,
 }
 
+/// Spawns the folder dialog (`folder`) or the .exe dialog on a thread of its
+/// own (a fresh thread has a fresh COM apartment; the event loop's thread has
+/// shown itself unwilling), starting in `start_dir` when given. The result
+/// comes back on the channel (`None`: cancelled). The VODKA page's game rows
+/// use it too.
+pub(crate) fn spawn_dialog(
+    folder: bool,
+    start_dir: Option<PathBuf>,
+) -> std::sync::mpsc::Receiver<Option<PathBuf>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _handle = std::thread::Builder::new()
+        .name("emu-browse".into())
+        .spawn(move || {
+            let mut dialog = rfd::FileDialog::new();
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let picked = if folder {
+                dialog.pick_folder()
+            } else {
+                dialog.add_filter("Game executable", &["exe"]).pick_file()
+            };
+            let _ = tx.send(picked);
+        });
+    rx
+}
+
 /// What the launcher keeps for larp: the sub-tab, the running launch, its
 /// log, the settings.ini session and the Setup state.
 pub struct LarpPage {
@@ -434,23 +461,8 @@ impl LarpPage {
         let start_dir = (target == BrowseTarget::GameExe)
             .then(|| settings.game_dir.clone())
             .flatten();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _handle = std::thread::Builder::new()
-            .name("emu-browse".into())
-            .spawn(move || {
-                let mut dialog = rfd::FileDialog::new();
-                if let Some(dir) = start_dir {
-                    dialog = dialog.set_directory(dir);
-                }
-                let picked = if folder {
-                    dialog.pick_folder()
-                } else {
-                    dialog.add_filter("Game executable", &["exe"]).pick_file()
-                };
-                let _ = tx.send(picked);
-            });
         self.browse_target = target;
-        self.browse = Some(rx);
+        self.browse = Some(spawn_dialog(folder, start_dir));
     }
 
     /// Draws the page: the sub-tab bar, then the sub-tab's content (Launch
@@ -1142,7 +1154,7 @@ fn check_line(ui: &mut egui::Ui, holds: bool, text: &str, _tone: Tone) {
 
 /// The Game card's status line under the path rows, and its validation
 /// issues.
-fn game_status(ui: &mut egui::Ui, settings: &Settings, issues: &[Issue]) {
+pub(crate) fn game_status(ui: &mut egui::Ui, settings: &Settings, issues: &[Issue]) {
     let found = settings.resolved_game_exe();
     match &found {
         Some(exe)

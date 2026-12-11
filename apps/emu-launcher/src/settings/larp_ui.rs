@@ -115,8 +115,24 @@ fn chars_for(width: f32) -> usize {
 /// aligned. `compact` is for the narrow window: the buttons are the same, the
 /// paths cut shorter. Returns what was clicked, if anything.
 pub fn path_rows(ui: &mut egui::Ui, settings: &Settings, compact: bool) -> Option<PathAction> {
+    draw_rows(ui, settings, compact, 3)
+}
+
+/// [`path_rows`] without the larp.exe row: the game folder and the game exe,
+/// which every translation layer shares (the VODKA page draws these).
+pub fn game_path_rows(ui: &mut egui::Ui, settings: &Settings, compact: bool) -> Option<PathAction> {
+    draw_rows(ui, settings, compact, 2)
+}
+
+/// The first `count` of the path rows.
+fn draw_rows(
+    ui: &mut egui::Ui,
+    settings: &Settings,
+    compact: bool,
+    count: usize,
+) -> Option<PathAction> {
     let mut action = None;
-    for row in rows(settings) {
+    for row in rows(settings).into_iter().take(count) {
         style::row(ui, row.label, |ui| {
             let width = ui.available_width();
             ui.allocate_ui_with_layout(

@@ -1,8 +1,8 @@
 # emu launcher
 
-A launcher for translation layers. It supports larp only for now. One
-standalone `.exe`, Windows 10/11 x64 only. No game files are included: you need
-your own copy of the game.
+A launcher for translation layers. It supports larp, and VODKA on NVIDIA
+cards. One standalone `.exe`, Windows 10/11 x64 only. No game files are
+included: you need your own copy of the game.
 
 ## Get it
 
@@ -51,6 +51,31 @@ anywhere. It keeps its files in `Documents\emu-launcher`.
   is checked against its SHA-256 before it is installed.
 - Building larp from source is optional (**Setup** → **Build from source**). A
   source build borrows D3D12, FSR and DLSS from the installed larp.
+
+## VODKA
+
+[VODKA](https://github.com/skuza-oss/vodka) is skuza's separate fork of larp for
+NVIDIA cards. It has a tab of its own.
+
+- **NVIDIA GeForce RTX only.** On an AMD or Intel card the VODKA tab is greyed
+  out, with the reason on hover (AMD cards crash in its shader compiler; use
+  larp's AMD build there). It is also greyed out while the card is still being
+  detected.
+- **Install / Update** reads VODKA's releases from GitHub, or from the
+  git.gtahub.st mirror when GitHub fails. The download is checked against the
+  release's SHA-256 (GitHub's digest, else the release's `SHA256SUMS.txt`) and
+  nothing unverified is installed. It goes to `Documents\emu-launcher\vodka`;
+  an update replaces only VODKA's own files and keeps its runtimes, cache and
+  anything you added.
+- **Runtimes** (Direct3D 12 and the upscalers) are fetched by VODKA's own
+  `scripts\get-runtimes.ps1`, which checks pinned hashes. The launcher starts it
+  for you after an install; **Download runtimes** runs it again, and its log is
+  one click away.
+- VODKA has **its own shader cache**, apart from larp's. **Saves are shared**
+  with larp and backed up automatically when you switch between the two, like
+  switching larp builds. The game folder is the same one.
+- **Open VODKA's settings** starts VODKA's own app for graphics, controls and PC
+  Setup.
 
 ## Build the launcher from source
 

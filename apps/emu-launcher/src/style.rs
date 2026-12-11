@@ -822,6 +822,24 @@ pub fn pill(ui: &mut Ui, text: &str, active: bool) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// A tab that cannot be used now, drawn like [`pill`] but in the faint colour:
+/// no fill under the pointer, no pointing hand, and it never reports a click.
+/// `reason` shows on hover. (It senses hover only: a disabled `Ui` would fade
+/// the faint text further.)
+pub fn pill_disabled(ui: &mut Ui, text: &str, reason: &str) -> egui::Response {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_string(), semibold_font(ui.ctx(), size::BODY), FAINT);
+    let size = vec2(galley.size().x + 28.0, 30.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x / 2.0,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(pos, galley, FAINT);
+    response.on_hover_text(reason)
+}
+
 // ---------------------------------------------------------------------------
 // Buttons.
 
