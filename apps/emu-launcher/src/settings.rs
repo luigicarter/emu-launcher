@@ -694,6 +694,11 @@ pub struct Settings {
     /// `LARP_*` values the user set (Settings -> Flags); they replace any
     /// value the launcher works out or inherits.
     pub larp_flags: BTreeMap<String, String>,
+    /// Per-port 120 or 240 FPS cap ([`HIGH_FPS_CAPS`]) keyed by port id
+    /// (`"vodka"`, `"darner"`, `"larp-amd"`, `"minixs"`), stored separately
+    /// from [`Self::larp_frame_rate_high`].
+    #[serde(default)]
+    pub port_frame_rate_high: BTreeMap<String, u32>,
     /// larp's start-up options.
     pub larp: LarpOptions,
 }
@@ -738,6 +743,7 @@ impl Default for Settings {
             larp_frame_rate_high: None,
             larp_flags_off: BTreeSet::new(),
             larp_flags: BTreeMap::new(),
+            port_frame_rate_high: BTreeMap::new(),
             larp: LarpOptions::default(),
         }
     }
@@ -861,9 +867,156 @@ fn pick_settings_file(places: &[PathBuf]) -> Option<PathBuf> {
     places.iter().find(|path| path.is_file()).cloned()
 }
 
+/// Names of compatibility-port / launcher executables that must never be
+/// mistaken for the game's own executable if dropped inside `game_dir`.
+fn is_non_game_exe(name_lower: &str) -> bool {
+    name_lower.starts_with("unins")
+        || name_lower.starts_with("crash")
+        || name_lower.starts_with("setup")
+        || matches!(
+            name_lower,
+            "larp.exe"
+                | "vodka.exe"
+                | "vodka-launcher.exe"
+                | "darner.exe"
+                | "minixs.exe"
+                | "jaxe.exe"
+                | "victory.exe"
+                | "emu-launcher.exe"
+        )
+}
+
+fn is_candidate_game_exe(path: &Path) -> bool {
+    if !path.is_file()
+        || !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    !is_non_game_exe(&name)
+}
+
+fn should_skip_game_scan_dir(name: &str) -> bool {
+    [
+        ".git",
+        "cache",
+        "logs",
+        "backups",
+        "D3D12",
+        "dlss",
+        "fsr",
+        "streamline",
+        "shader-replace",
+    ]
+    .iter()
+    .any(|skip| name.eq_ignore_ascii_case(skip))
+}
+
+/// Parses `<Executable ... Name="..."/>` from a `MicrosoftGame.Config` file.
+pub fn executable_name_from_config(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find("<executable") {
+        let tag_start = offset + rel;
+        let rest = &text[tag_start..];
+        let Some(tag_end) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..tag_end];
+        let tag_lower = &lower[tag_start..tag_start + tag_end];
+        if let Some(name_pos) = tag_lower.find("name=") {
+            let after_eq = tag[name_pos + "name=".len()..].trim_start();
+            let quote = after_eq.chars().next()?;
+            if quote == '"' || quote == '\'' {
+                let inner = &after_eq[quote.len_utf8()..];
+                if let Some(close) = inner.find(quote) {
+                    let candidate = inner[..close].trim();
+                    if !candidate.is_empty() {
+                        return Some(candidate.replace('/', "\\"));
+                    }
+                }
+            }
+        }
+        offset = tag_start + tag_end + 1;
+    }
+    None
+}
+
+fn largest_game_exe_in_dir(dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| is_candidate_game_exe(path))
+        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.len(), path)))
+        .collect();
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    candidates.into_iter().next().map(|(_, path)| path)
+}
+
+fn collect_game_scan(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    configs: &mut Vec<PathBuf>,
+    exes: &mut Vec<(u64, PathBuf)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_file() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.eq_ignore_ascii_case("MicrosoftGame.config") {
+                configs.push(path);
+            } else if is_candidate_game_exe(&path)
+                && let Ok(meta) = entry.metadata()
+            {
+                exes.push((meta.len(), path));
+            }
+        } else if path.is_dir() && depth < max_depth {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !should_skip_game_scan_dir(&name) {
+                subdirs.push(path);
+            }
+        }
+    }
+    subdirs.sort();
+    for sub in subdirs {
+        collect_game_scan(&sub, depth + 1, max_depth, configs, exes);
+    }
+}
+
+/// Resolves the actual game root directory containing `MicrosoftGame.Config`
+/// for `game_exe`, falling back to `game_exe.parent()` or `configured_game_dir`.
+pub fn resolve_game_root(game_exe: &Path, configured_game_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(config) = crate::settings::larp_ini::game_config_beside(game_exe)
+        && let Some(dir) = config.parent()
+    {
+        return Some(dir.to_path_buf());
+    }
+    game_exe
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            configured_game_dir
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+}
+
 /// The game executable inside `dir`: the title's own name first, then
-/// `Files\`, then the largest `.exe` whose name is not an installer's or a
-/// crash reporter's. `None` when nothing fits.
+/// `Files\`, then nested `MicrosoftGame.Config` `<Executable Name="..."/>`
+/// (up to depth 3), then the largest `.exe` that is neither an installer,
+/// crash reporter, nor compatibility-port executable. `None` when nothing fits.
 pub fn resolve_game_exe(dir: &Path) -> Option<PathBuf> {
     let own = dir.join(TITLE_EXE);
     if own.is_file() {
@@ -873,26 +1026,31 @@ pub fn resolve_game_exe(dir: &Path) -> Option<PathBuf> {
     if files.is_file() {
         return Some(files);
     }
-    let mut candidates: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        })
-        .filter(|path| {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            !(name.starts_with("unins") || name.starts_with("crash"))
-        })
-        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.len(), path)))
-        .collect();
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-    candidates.into_iter().next().map(|(_, path)| path)
+    let mut configs = Vec::new();
+    let mut exes = Vec::new();
+    collect_game_scan(dir, 0, 3, &mut configs, &mut exes);
+    for config in configs {
+        let Some(config_dir) = config.parent() else {
+            continue;
+        };
+        if let Ok(text) = std::fs::read_to_string(&config)
+            && let Some(exec_name) = executable_name_from_config(&text)
+        {
+            let candidate = config_dir.join(&exec_name);
+            if is_candidate_game_exe(&candidate) {
+                return Some(candidate);
+            }
+        }
+        let title_beside = config_dir.join(TITLE_EXE);
+        if title_beside.is_file() {
+            return Some(title_beside);
+        }
+        if let Some(largest_beside) = largest_game_exe_in_dir(config_dir) {
+            return Some(largest_beside);
+        }
+    }
+    exes.sort_by_key(|a| std::cmp::Reverse(a.0));
+    exes.into_iter().next().map(|(_, path)| path)
 }
 
 /// Whether `path` lies inside `dir` (or is it), comparing component by
@@ -976,6 +1134,26 @@ impl Settings {
     pub fn frame_rate_high(&self) -> Option<u32> {
         self.larp_frame_rate_high
             .filter(|rate| HIGH_FPS_CAPS.contains(rate))
+    }
+
+    /// The 120 or 240 FPS cap configured for `port_id`, when valid.
+    pub fn port_frame_rate_high(&self, port_id: &str) -> Option<u32> {
+        self.port_frame_rate_high
+            .get(port_id)
+            .copied()
+            .filter(|rate| HIGH_FPS_CAPS.contains(rate))
+    }
+
+    /// Sets or clears the per-port 120 or 240 FPS cap for `port_id`.
+    pub fn set_port_frame_rate_high(&mut self, port_id: &str, cap: Option<u32>) {
+        match cap.filter(|rate| HIGH_FPS_CAPS.contains(rate)) {
+            Some(rate) => {
+                self.port_frame_rate_high.insert(port_id.to_string(), rate);
+            }
+            None => {
+                self.port_frame_rate_high.remove(port_id);
+            }
+        }
     }
 
     /// VODKA's home: the chosen install folder, else [`vodka_home`].
@@ -1533,6 +1711,7 @@ mod tests {
                 ("LARP_CONTROLS".to_string(), "mnk".to_string()),
             ]
             .into(),
+            port_frame_rate_high: [("darner".to_string(), 120), ("vodka".to_string(), 240)].into(),
             larp: LarpOptions {
                 quiet_logs: true,
                 ..Default::default()
@@ -1974,6 +2153,52 @@ larp_auto_check = false
         std::fs::write(&game, b"MZ").expect("a game");
         std::fs::write(dir.path().join("SmallGame.exe"), b"M").expect("a smaller game");
         assert_eq!(resolve_game_exe(dir.path()), Some(game), "the largest wins");
+    }
+
+    #[test]
+    fn resolve_game_exe_discovers_nested_config_and_skips_runner_exes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for runner in [
+            "darner.exe",
+            "vodka.exe",
+            "MiniXS.exe",
+            "larp.exe",
+            "setup.exe",
+        ] {
+            std::fs::write(dir.path().join(runner), vec![b'M'; 4096]).expect(runner);
+        }
+        assert_eq!(
+            resolve_game_exe(dir.path()),
+            None,
+            "runner and setup executables in game_dir must never be picked as the game"
+        );
+
+        let content = dir.path().join("Content");
+        std::fs::create_dir_all(&content).expect("Content dir");
+        std::fs::write(
+            content.join("MicrosoftGame.Config"),
+            r#"<Game><TitleId>7952987A</TitleId><ExecutableList><Executable Name="CustomTitle.exe" /></ExecutableList></Game>"#,
+        )
+        .expect("config");
+        let custom_exe = content.join("CustomTitle.exe");
+        std::fs::write(&custom_exe, b"MZ").expect("custom title exe");
+        assert_eq!(resolve_game_exe(dir.path()), Some(custom_exe));
+    }
+
+    #[test]
+    fn port_frame_rate_high_filters_and_round_trips() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.port_frame_rate_high("darner"), None);
+        settings.set_port_frame_rate_high("darner", Some(120));
+        assert_eq!(settings.port_frame_rate_high("darner"), Some(120));
+        settings.set_port_frame_rate_high("darner", Some(90));
+        assert_eq!(settings.port_frame_rate_high("darner"), None);
+        settings.port_frame_rate_high.insert("vodka".into(), 999);
+        assert_eq!(settings.port_frame_rate_high("vodka"), None);
+        settings.set_port_frame_rate_high("vodka", Some(240));
+        assert_eq!(settings.port_frame_rate_high("vodka"), Some(240));
+        settings.set_port_frame_rate_high("vodka", None);
+        assert_eq!(settings.port_frame_rate_high("vodka"), None);
     }
 
     /// An explicit `game_exe` that is a file wins over the exe found in

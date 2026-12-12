@@ -840,6 +840,72 @@ pub fn pill_disabled(ui: &mut Ui, text: &str, reason: &str) -> egui::Response {
     response.on_hover_text(reason)
 }
 
+/// Top-only corner radius for flush desktop port tabs.
+fn tab_top_radius(radius: u8) -> CornerRadius {
+    CornerRadius {
+        nw: radius,
+        ne: radius,
+        sw: 0,
+        se: 0,
+    }
+}
+
+/// A desktop top-bar port tab sitting flush on the top panel's bottom border.
+/// Active tabs merge into [`BG`] with a top accent indicator and open bottom.
+pub fn tab(ui: &mut Ui, text: &str, active: bool) -> egui::Response {
+    let font = semibold_font(ui.ctx(), size::BODY);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), TEXT);
+    let size = vec2(galley.size().x + 32.0, 34.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let top_radius = tab_top_radius(7);
+    let color = if active {
+        ui.painter().rect_filled(rect, top_radius, BG);
+        ui.painter()
+            .rect_stroke(rect, top_radius, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+        // Open the bottom edge cleanly over the header baseline into `BG`.
+        let open_bottom = Rect::from_min_max(
+            egui::pos2(rect.left() + 1.0, rect.bottom() - 2.0),
+            egui::pos2(rect.right() - 1.0, rect.bottom() + 1.0),
+        );
+        ui.painter().rect_filled(open_bottom, CornerRadius::ZERO, BG);
+        let accent_bar = Rect::from_min_max(
+            egui::pos2(rect.left() + 5.0, rect.top() + 1.0),
+            egui::pos2(rect.right() - 5.0, rect.top() + 3.5),
+        );
+        ui.painter()
+            .rect_filled(accent_bar, CornerRadius::same(1), ACCENT);
+        Color32::WHITE
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, top_radius, with_alpha(RAISED, 120));
+        TEXT
+    } else {
+        MUTED
+    };
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x / 2.0,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(pos, galley, color);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// An unavailable desktop port tab: same flat-bottom footprint as [`tab`], in
+/// faint text, never clickable, showing `reason` on hover.
+pub fn tab_disabled(ui: &mut Ui, text: &str, reason: &str) -> egui::Response {
+    let font = semibold_font(ui.ctx(), size::BODY);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, FAINT);
+    let size = vec2(galley.size().x + 32.0, 34.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x / 2.0,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(pos, galley, FAINT);
+    response.on_hover_text(reason)
+}
+
 // ---------------------------------------------------------------------------
 // Buttons.
 
@@ -1172,9 +1238,9 @@ pub fn segmented<T: Copy + PartialEq>(
     segmented_impl(ui, id_salt, value, options, None, false)
 }
 
-/// The navigation form (sub-tabs): a larger control whose active segment has
-/// the accent fill. `flagged` marks one option (an update waits there) with
-/// accent text.
+/// The navigation form (sub-tabs): a full-width underline tab strip with a
+/// gliding accent bar along the bottom divider. `flagged` marks one inactive
+/// option (an update waits there) with accent text.
 pub fn segmented_nav<T: Copy + PartialEq>(
     ui: &mut Ui,
     id_salt: impl egui::AsIdSalt,
@@ -1182,8 +1248,101 @@ pub fn segmented_nav<T: Copy + PartialEq>(
     options: &[(T, &str)],
     flagged: Option<T>,
 ) -> bool {
+    let id = ui.make_persistent_id(id_salt);
     let flag = flagged.and_then(|flag| options.iter().position(|(v, _)| *v == flag));
-    segmented_impl(ui, id_salt, value, options, flag, true)
+    let height = 34.0;
+    let pad = 14.0;
+    let gap = 4.0;
+    let font = semibold_font(ui.ctx(), size::BODY);
+    let galleys: Vec<_> = options
+        .iter()
+        .map(|(_, label)| {
+            ui.painter()
+                .layout_no_wrap((*label).to_string(), font.clone(), TEXT)
+        })
+        .collect();
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 2.0 * pad).collect();
+    let min_total = widths.iter().sum::<f32>() + gap * (widths.len().saturating_sub(1) as f32);
+    let total = ui.available_width().max(min_total);
+    let (rect, _) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
+
+    // 1px bottom hairline spanning the full tab strip.
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, DIVIDER),
+    );
+
+    let mut changed = false;
+    let mut cells = Vec::with_capacity(widths.len());
+    let mut x = rect.left();
+    for (index, width) in widths.iter().enumerate() {
+        let cell = Rect::from_min_size(
+            egui::pos2(x, rect.top()),
+            vec2(*width, height - 1.0),
+        );
+        x += width + gap;
+        let response = ui.interact(cell, id.with(("nav", index)), Sense::click());
+        if response.clicked() && *value != options[index].0 {
+            *value = options[index].0;
+            changed = true;
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        cells.push((cell, response.hovered()));
+    }
+
+    let selected = options.iter().position(|(v, _)| *v == *value);
+    for (index, (cell, hovered)) in cells.iter().copied().enumerate() {
+        let active = selected == Some(index);
+        if !active && hovered {
+            ui.painter()
+                .rect_filled(cell, tab_top_radius(6), with_alpha(RAISED, 110));
+        }
+    }
+
+    if let Some(selected) = selected {
+        let target = cells[selected].0;
+        let hx = ui
+            .ctx()
+            .animate_value_with_time(id.with("hx"), target.left(), 0.14);
+        let hw = ui
+            .ctx()
+            .animate_value_with_time(id.with("hw"), target.width(), 0.14);
+        let bar = Rect::from_min_max(
+            egui::pos2(hx, rect.bottom() - 2.5),
+            egui::pos2(hx + hw, rect.bottom()),
+        );
+        ui.painter()
+            .rect_filled(bar, tab_top_radius(2), ACCENT);
+        if (hx - target.left()).abs() > 0.5 || (hw - target.width()).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    drop(galleys);
+    for (index, (cell, hovered)) in cells.iter().copied().enumerate() {
+        let active = selected == Some(index);
+        let color = if active {
+            Color32::WHITE
+        } else if flag == Some(index) {
+            ACCENT
+        } else if hovered {
+            TEXT
+        } else {
+            MUTED
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(options[index].1.to_string(), font.clone(), color);
+        let pos = egui::pos2(
+            cell.center().x - galley.size().x / 2.0,
+            cell.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, color);
+    }
+    changed
 }
 
 fn segmented_impl<T: Copy + PartialEq>(
@@ -1769,6 +1928,8 @@ mod tests {
                     status_row(ui, Tone::Warn, "careful", Some("detail"));
                     chip_with(ui, Some(glyph::DISPLAY), "GPU", Tone::Muted);
                     pill(ui, "larp", true);
+                    super::tab(ui, "larp", true);
+                    tab_disabled(ui, "VODKA", "reason");
                     banner(ui, Tone::Bad, "broken", Some("Fix"));
                     button(
                         ui,
@@ -1798,5 +1959,77 @@ mod tests {
             open_state = false;
         }
         assert_eq!(tab, 0);
+    }
+
+    #[test]
+    fn desktop_tabs_and_underline_nav_click_and_reject_disabled() {
+        let ctx = egui::Context::default();
+        let mut clicked_tab = false;
+        let mut disabled_clicked = false;
+        let mut nav = 0usize;
+        let mut tab_rect = Rect::NOTHING;
+        let mut disabled_rect = Rect::NOTHING;
+        let mut setup_rect = Rect::NOTHING;
+
+        for frame in 0..4 {
+            let mut events = Vec::new();
+            let target = match frame {
+                1 => Some(tab_rect.center()),
+                2 => Some(disabled_rect.center()),
+                3 => Some(setup_rect.center()),
+                _ => None,
+            };
+            if let Some(pos) = target {
+                events.push(egui::Event::PointerMoved(pos));
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                });
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 200.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let r1 = tab(ui, "Darner", false);
+                    tab_rect = r1.rect;
+                    clicked_tab |= r1.clicked();
+                    let r2 = tab_disabled(ui, "MiniXS", "Unsupported");
+                    disabled_rect = r2.rect;
+                    disabled_clicked |= r2.clicked();
+                    segmented_nav(ui, "sub", &mut nav, &[(0, "Launch"), (1, "Setup")], Some(1));
+                },
+            );
+            out.textures_delta.clear();
+            if frame == 0 {
+                fn find_text(s: &egui::epaint::Shape, want: &str, out: &mut Option<Rect>) {
+                    match s {
+                        egui::epaint::Shape::Text(t) if t.galley.text() == want => {
+                            *out = Some(t.galley.rect.translate(t.pos.to_vec2()));
+                        }
+                        egui::epaint::Shape::Vec(v) => v.iter().for_each(|c| find_text(c, want, out)),
+                        _ => {}
+                    }
+                }
+                let mut found = None;
+                for c in &out.shapes {
+                    find_text(&c.shape, "Setup", &mut found);
+                }
+                setup_rect = found.expect("Setup label");
+            }
+        }
+        assert!(clicked_tab);
+        assert!(!disabled_clicked);
+        assert_eq!(nav, 1);
     }
 }

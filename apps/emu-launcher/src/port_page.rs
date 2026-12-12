@@ -631,7 +631,13 @@ impl PortPage {
         save
     }
 
-    /// Draws the port page (`Launch | Settings` sub-tabs) inside `ui`.
+    fn update_available(&self) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|latest| matches!(decide(self.installed.as_ref(), latest), PortAction::Update))
+    }
+
+    /// Draws the port page (`Launch | Setup | Settings` sub-tabs) inside `ui`.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -661,6 +667,8 @@ impl PortPage {
         }
 
         let meta = self.meta();
+        let update_available = self.update_available();
+        let sub_tabs = PortSubTab::tabs(update_available);
         egui::Panel::top((meta.log_folder, "sub-tabs"))
             .frame(
                 egui::Frame::new()
@@ -678,7 +686,7 @@ impl PortPage {
                     ui,
                     format!("{}-sub-nav", meta.log_folder),
                     &mut self.sub,
-                    &PortSubTab::ALL,
+                    &sub_tabs,
                     None,
                 );
             });
@@ -699,7 +707,7 @@ impl PortPage {
                     )
                     .show_separator_line(false)
                     .show(ui, |ui| {
-                        save |= self.bottom_panel(ui, settings, &available);
+                        save |= self.bottom_panel(ui, settings, &available, update_available);
                     });
                 egui::CentralPanel::default()
                     .frame(page_frame())
@@ -707,7 +715,26 @@ impl PortPage {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                save |= self.launch_content(ui, settings, adapters, &available, vendor);
+                                save |= self.launch_content(
+                                    ui,
+                                    settings,
+                                    adapters,
+                                    scanned,
+                                    &available,
+                                    vendor,
+                                    update_available,
+                                );
+                            });
+                    });
+            }
+            PortSubTab::Setup => {
+                egui::CentralPanel::default()
+                    .frame(page_frame())
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                self.setup_content(ui, settings, &available, vendor);
                             });
                     });
             }
@@ -737,15 +764,173 @@ impl PortPage {
         save
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_content(
         &mut self,
         ui: &mut egui::Ui,
         settings: &mut Settings,
         adapters: &[AdapterInfo],
+        scanned: bool,
         available: &Availability,
         vendor: Option<GpuVendor>,
+        update_available: bool,
     ) -> bool {
         let mut save = false;
+        let meta = self.meta();
+        let home = settings.port_home_dir(self.port);
+        let exe_there = home.join(meta.exe_rel_path).is_file();
+        let runtimes_ready = ports::runtimes_ready(self.port, &home);
+        let port_data = home.join("data");
+        let port_running = !cfg!(test) && (self.runner.is_running() || self.port_running);
+        let nvidia = larp_ui::effective_nvidia(adapters, scanned);
+
+        style::card_untitled(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(style::hero_title(ui, meta.display_name)).selectable(false));
+                if let Some(installed) = &self.installed {
+                    style::chip(ui, &installed.tag, Tone::Muted);
+                }
+            });
+            let (tone, text, open_setup) = if let Err(why) = available {
+                (Tone::Warn, why.clone(), false)
+            } else if !exe_there {
+                (
+                    Tone::Warn,
+                    "Not installed — open Setup to install.".to_string(),
+                    true,
+                )
+            } else if !runtimes_ready {
+                (
+                    Tone::Warn,
+                    "Direct3D 12 runtime missing — open Setup to download it.".to_string(),
+                    true,
+                )
+            } else if update_available {
+                let latest = self
+                    .latest
+                    .as_ref()
+                    .map(|r| r.tag.as_str())
+                    .unwrap_or("latest");
+                (
+                    Tone::Accent,
+                    format!("Ready · update to {latest} available"),
+                    true,
+                )
+            } else {
+                (Tone::Good, "Ready".to_string(), false)
+            };
+            ui.horizontal(|ui| {
+                style::status_row(ui, tone, &text, None);
+                if open_setup && style::small_button(ui, "Open Setup").clicked() {
+                    self.sub = PortSubTab::Setup;
+                }
+            });
+            if available.is_ok()
+                && let Some(note) = ports::vendor_note(self.port, vendor)
+            {
+                style::note(ui, note, Tone::Muted);
+            }
+        });
+
+        let issues = settings.validate(adapters);
+        style::card(ui, "Game", |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            if let Some(action) = game_path_rows(ui, settings, false) {
+                save |= self.path_action(action, settings);
+            }
+            style::divider(ui);
+            game_status(ui, settings, &issues);
+            style::divider(ui);
+            let shared = settings::shared_saves_dir();
+            let running_any = !cfg!(test)
+                && (self.runner.is_running() || self.port_running || self.other_running);
+            save |= port_saves_controls(
+                ui,
+                &mut self.saves_ui,
+                settings,
+                &port_data,
+                shared.as_deref(),
+                &settings::backups_dir(),
+                running_any,
+            );
+        });
+
+        let gfx_heading = larp_ui::graphics_card_title(settings, if scanned { adapters } else { &[] });
+        style::card(ui, &gfx_heading, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            save |= larp_ui::port_graphics_options(
+                ui,
+                settings,
+                &mut self.ini,
+                self.port.id(),
+                meta.display_name,
+                &port_data,
+                port_running,
+                vendor,
+                nvidia,
+                larp_ui::Part::Graphics,
+            );
+        });
+
+        style::card(ui, "Memory", |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            save |= larp_ui::port_graphics_options(
+                ui,
+                settings,
+                &mut self.ini,
+                self.port.id(),
+                meta.display_name,
+                &port_data,
+                port_running,
+                vendor,
+                nvidia,
+                larp_ui::Part::Memory,
+            );
+        });
+
+        let log_meta = format!("{} lines", self.log_view.len());
+        style::collapsing_card(
+            ui,
+            (meta.log_folder, "log"),
+            "Log",
+            Some((log_meta.as_str(), style::MUTED)),
+            false,
+            None,
+            |ui| {
+                ui.checkbox(&mut self.autoscroll, "autoscroll");
+                egui::ScrollArea::vertical()
+                    .id_salt((meta.log_folder, "log-lines"))
+                    .max_height(220.0)
+                    .auto_shrink([false, true])
+                    .stick_to_bottom(self.autoscroll)
+                    .show(ui, |ui| {
+                        let skip = self.log_view.len().saturating_sub(200);
+                        for line in &self.log_view[skip..] {
+                            let lower = line.to_lowercase();
+                            let color = if lower.contains("error") || lower.contains("failed") {
+                                style::WARN
+                            } else {
+                                style::TEXT
+                            };
+                            ui.add(egui::Label::new(style::mono(line, color)).wrap());
+                        }
+                        if self.log_view.is_empty() {
+                            style::note(ui, "Nothing launched yet.", Tone::Muted);
+                        }
+                    });
+            },
+        );
+        save
+    }
+
+    fn setup_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &Settings,
+        available: &Availability,
+        vendor: Option<GpuVendor>,
+    ) {
         let meta = self.meta();
         let home = settings.port_home_dir(self.port);
         let exe_there = home.join(meta.exe_rel_path).is_file();
@@ -785,69 +970,6 @@ impl PortPage {
             ui.spacing_mut().item_spacing.y = 6.0;
             self.runtimes_card(ui, &home, exe_there, vendor);
         });
-
-        style::card(ui, "Launch options", |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            save |= larp_ui::port_launch_options(ui, settings, meta.log_folder);
-        });
-
-        let issues = settings.validate(adapters);
-        style::card(ui, "Game", |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            if let Some(action) = game_path_rows(ui, settings, false) {
-                save |= self.path_action(action, settings);
-            }
-            style::divider(ui);
-            game_status(ui, settings, &issues);
-            style::divider(ui);
-            let port_data = home.join("data");
-            let shared = settings::shared_saves_dir();
-            let running_any = !cfg!(test)
-                && (self.runner.is_running() || self.port_running || self.other_running);
-            save |= port_saves_controls(
-                ui,
-                &mut self.saves_ui,
-                settings,
-                &port_data,
-                shared.as_deref(),
-                &settings::backups_dir(),
-                running_any,
-            );
-        });
-
-        let log_meta = format!("{} lines", self.log_view.len());
-        style::collapsing_card(
-            ui,
-            (meta.log_folder, "log"),
-            "Log",
-            Some((log_meta.as_str(), style::MUTED)),
-            false,
-            None,
-            |ui| {
-                ui.checkbox(&mut self.autoscroll, "autoscroll");
-                egui::ScrollArea::vertical()
-                    .id_salt((meta.log_folder, "log-lines"))
-                    .max_height(220.0)
-                    .auto_shrink([false, true])
-                    .stick_to_bottom(self.autoscroll)
-                    .show(ui, |ui| {
-                        let skip = self.log_view.len().saturating_sub(200);
-                        for line in &self.log_view[skip..] {
-                            let lower = line.to_lowercase();
-                            let color = if lower.contains("error") || lower.contains("failed") {
-                                style::WARN
-                            } else {
-                                style::TEXT
-                            };
-                            ui.add(egui::Label::new(style::mono(line, color)).wrap());
-                        }
-                        if self.log_view.is_empty() {
-                            style::note(ui, "Nothing launched yet.", Tone::Muted);
-                        }
-                    });
-            },
-        );
-        save
     }
 
     fn install_card(
@@ -1116,6 +1238,7 @@ impl PortPage {
         ui: &mut egui::Ui,
         settings: &mut Settings,
         available: &Availability,
+        update_available: bool,
     ) -> bool {
         let mut save = false;
         let running = self.runner.is_running();
@@ -1170,6 +1293,14 @@ impl PortPage {
                         ui.add(
                             egui::Label::new(style::small_text(reason.clone(), Tone::Warn))
                                 .truncate(),
+                        );
+                    } else if update_available {
+                        ui.add(
+                            egui::Label::new(style::small_text(
+                                "Update available — see Setup",
+                                Tone::Accent,
+                            ))
+                            .truncate(),
                         );
                     }
                     if ui
@@ -1324,9 +1455,18 @@ mod tests {
                 launch_text.contains(ports::spec(port).display_name),
                 "{launch_text}"
             );
-            assert!(launch_text.contains("LAUNCH OPTIONS"), "{launch_text}");
+            assert!(launch_text.contains("GRAPHICS"), "{launch_text}");
+            assert!(launch_text.contains("MEMORY"), "{launch_text}");
+            assert!(launch_text.contains("Display"), "{launch_text}");
+            assert!(launch_text.contains("FPS cap"), "{launch_text}");
+            assert!(launch_text.contains("Upscaler"), "{launch_text}");
             assert!(launch_text.contains("Live saves"), "{launch_text}");
-            assert!(launch_text.contains("RUNTIMES & SETUP"), "{launch_text}");
+
+            page.sub = PortSubTab::Setup;
+            let setup_text = drawn(&mut page, &mut settings, adapters);
+            assert!(setup_text.contains(ports::spec(port).about), "{setup_text}");
+            assert!(setup_text.contains("INSTALL"), "{setup_text}");
+            assert!(setup_text.contains("RUNTIMES & SETUP"), "{setup_text}");
 
             page.sub = PortSubTab::Settings;
             let settings_text = drawn(&mut page, &mut settings, adapters);
@@ -1336,6 +1476,74 @@ mod tests {
             );
             assert!(settings_text.contains("Reset to defaults"));
         }
+    }
+
+    #[test]
+    fn open_setup_button_switches_sub_tab_and_bottom_bar_shows_update_hint() {
+        let (_dir, mut settings) = fixture();
+        let nv = [card("NVIDIA GeForce RTX 4080", 0x10DE)];
+        let mut page = PortPage::new(PortId::Darner);
+        install_port(&settings, PortId::Darner, "v1.0.0", false);
+        page.read_home(&settings.port_home_dir(PortId::Darner));
+        page.latest = Some(PortRelease {
+            tag: "v1.1.0".into(),
+            published: "2026-12-12T00:00:00Z".into(),
+            asset_name: "darner.exe".into(),
+            download_url: "https://example.invalid/darner.exe".into(),
+            download_size: 100,
+            sha256: "a".repeat(64),
+            source_label: "GTA HUB",
+            source_is_github: false,
+        });
+
+        let ctx = egui::Context::default();
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                page.show(ui, &mut settings, &nv, true);
+            });
+            out.textures_delta.clear();
+        }
+        let mut open_rect = None;
+        fn find_rect(
+            shape: &egui::epaint::Shape,
+            needle: &str,
+            out: &mut Option<egui::Rect>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                    *out = Some(t.galley.rect.translate(t.pos.to_vec2()));
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| find_rect(s, needle, out)),
+                _ => {}
+            }
+        }
+        for c in &out.shapes {
+            find_rect(&c.shape, "Open Setup", &mut open_rect);
+        }
+        let pos = open_rect.expect("Open Setup button").center();
+        let click = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(click, |ui| {
+            page.show(ui, &mut settings, &nv, true);
+        });
+        assert_eq!(page.sub, PortSubTab::Setup);
     }
 
     #[test]

@@ -15,16 +15,18 @@ Download `emu-launcher.exe` from the [Releases page](https://github.com/luigicar
 
 ## Play
 
-1. **Game folder**: pick the folder with your game files (`game_scarlett_master.exe` and `MicrosoftGame.Config`) — shared across every tab.
-2. **Game exe**: detected automatically inside the game folder, or pick it manually.
-3. **Install / Setup**: install the emulator you want on its tab in one click. Every download is verified strictly against SHA-256 before unpacking or swapping (`digest`, `.sha256` sidecar, `SHA256SUMS.txt`, or release-note checksum).
-4. **Runtimes & Launch**: run any required runtime setup (`get-runtimes.ps1`, `get-d3d12`, `get-dlss`, `get-fsr`, or administrator `nv-profile`), pick **Launch options** (display mode, Series X/S console profile, quiet logs) and press **LAUNCH**.
+1. **Game folder**: pick the folder with your game files (`MicrosoftGame.Config` / `game_scarlett_master.exe`) — shared across every tab.
+2. **Game exe**: detected automatically inside the game folder (root, `Files\`, or nested `MicrosoftGame.Config`), or pick it manually; each port keeps its own folder in `Documents\emu-launcher` and receives `*_GAME_DIR` + the exact executable path dynamically, so you never have to copy port binaries into the game folder.
+3. **Standardized `Launch | Setup | Settings` tabs**: all five emulator panes (`larp`, `VODKA`, `Darner`, `larp-amd`, `MiniXS`) share the exact same 3-sub-tab layout:
+   - **Launch**: hero readiness status (with one-click **Open Setup** when install/runtimes/update is needed), **Game & Saves** controls, full GPU-aware **Graphics** card (Display mode, FPS cap including per-port `120` / `240` caps, Upscaler, Upscaler quality, Frame generation, and Reflex on NVIDIA), **Memory** card (Series X/S console profile, Textures, Quiet logs), and pinned **LAUNCH** bar.
+   - **Setup** (shown as **Setup (update)** when a newer build is waiting): About & repository link, SHA-256 verified Install/Update (`digest`, `.sha256` sidecar, `SHA256SUMS.txt`, or release-note checksum), and **Runtimes & setup** (`get-runtimes.ps1`, `get-d3d12`, `get-dlss`, `get-fsr`, or administrator `nv-profile`).
+   - **Settings**: full searchable editor for that port's own isolated `settings.ini`, synced live with the Graphics & Memory controls on Launch.
 
 ## Unified Shared Saves & Per-Port Settings
 
 - **One live save folder (`AppData\Local\larp\data\<TITLEID>\saves`)**: every port shares the exact same live saves seamlessly via Windows NTFS directory junctions (`saves` and `storage` linked from `<port_home>\data\<TITLEID>\` to `AppData\Local\larp\data\<TITLEID>\`, with automatic fallback if junctions are unavailable).
 - **Isolated per-port `settings.ini`**: each port keeps its own `<port_home>\data\<TITLEID>\settings.ini` and `controls.ini` so differing settings never collide or overwrite another port's configuration.
-- **In-pane Launch options + Settings editor**: every port pane (`VODKA`, `Darner`, `larp-amd`, `MiniXS`) exposes both its **Launch** controls and a dedicated **Settings** sub-tab with search, changed-option counts, and Reset to defaults for that port's own `settings.ini`.
+- **In-pane Graphics & Settings sync**: every port pane (`larp`, `VODKA`, `Darner`, `larp-amd`, `MiniXS`) exposes both GPU-aware **Graphics / Memory** controls on **Launch** and a full **Settings** sub-tab with search, changed-option counts, and Reset to defaults for that port's own `settings.ini`.
 - **Automatic backups & standalone save import**: switching runners backs up your shared saves to `Documents\emu-launcher\backups` (newest ten kept). **Back up now** and **Open backups** live on every Launch tab, and if newer saves exist in a standalone port folder (`Darner`, `jaxe`, `ReVIctory`, `GimzzyLarp`, `vodka-rdna`), an **Import newest save** banner appears automatically.
 - **Updates & self-update**: releases are fetched directly from upstream GitHub and `git.larpcity.xyz` / `git.gtahub.st` mirrors with SHA-256 verification before atomic installation.
 

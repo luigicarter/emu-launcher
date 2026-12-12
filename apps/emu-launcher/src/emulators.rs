@@ -230,7 +230,7 @@ pub fn gpu_label(adapters: &[AdapterInfo], scanning: bool) -> String {
     }
 }
 
-fn draw_pills(ui: &mut egui::Ui, active: &mut Emulator, availability: &[(Emulator, Availability)]) {
+fn draw_tabs(ui: &mut egui::Ui, active: &mut Emulator, availability: &[(Emulator, Availability)]) {
     for emulator in Emulator::ALL {
         let unavailable = availability
             .iter()
@@ -238,10 +238,10 @@ fn draw_pills(ui: &mut egui::Ui, active: &mut Emulator, availability: &[(Emulato
             .and_then(|(_, result)| result.as_ref().err());
         match unavailable {
             Some(reason) => {
-                style::pill_disabled(ui, emulator.label(), reason);
+                style::tab_disabled(ui, emulator.label(), reason);
             }
             None => {
-                if style::pill(ui, emulator.label(), *active == emulator).clicked() {
+                if style::tab(ui, emulator.label(), *active == emulator).clicked() {
                     *active = emulator;
                 }
             }
@@ -249,9 +249,9 @@ fn draw_pills(ui: &mut egui::Ui, active: &mut Emulator, availability: &[(Emulato
     }
 }
 
-/// The top bar: "emu launcher" and one pill per emulator (collapsing into a
-/// clean two-row layout when the window is narrower than 880 px), plus the
-/// active GPU chip and launcher update controls.
+/// The top bar: a clean two-row desktop header with `"emu launcher"`, active
+/// GPU chip and updater controls in Row 1, followed by flush desktop port tabs
+/// resting on a full-width 1px border hairline in Row 2.
 pub fn top_bar(
     ui: &mut egui::Ui,
     active: &mut Emulator,
@@ -260,41 +260,53 @@ pub fn top_bar(
     availability: &[(Emulator, Availability)],
 ) {
     settle_active(active, availability);
-    let compact = ui.available_width() < 880.0;
-    let draw_title_and_right = |ui: &mut egui::Ui| {
-        ui.set_min_height(32.0);
+    ui.horizontal(|ui| {
+        ui.set_min_height(30.0);
         ui.add(
             egui::Label::new(style::semibold(ui, "emu launcher", 16.0).color(style::TEXT))
                 .selectable(false),
         );
-        if !compact {
-            ui.add_space(8.0);
-            draw_pills(ui, active, availability);
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // Right to left: the update button sits furthest right, then the
             // version, then the GPU.
             self_update::top_bar_controls(ui, updater);
             style::chip_with(ui, Some(style::glyph::DISPLAY), gpu, style::Tone::Muted);
         });
-    };
-    ui.horizontal(draw_title_and_right);
-    if compact {
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.set_min_height(28.0);
-            draw_pills(ui, active, availability);
-        });
-    }
+    });
     self_update::note_line(ui, updater);
+    ui.add_space(6.0);
+
+    let prev_spacing = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let strip_top = ui.cursor().top();
+    let strip_bottom = strip_top + 34.0;
+    let hairline_left = ui.max_rect().left() - style::WINDOW_MARGIN as f32;
+    let hairline_right = ui.max_rect().right() + style::WINDOW_MARGIN as f32;
+    ui.painter().hline(
+        hairline_left..=hairline_right,
+        strip_bottom - 0.5,
+        egui::Stroke::new(1.0, style::BORDER),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.set_min_height(34.0);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        draw_tabs(ui, active, availability);
+    });
+    ui.spacing_mut().item_spacing.y = prev_spacing;
 }
 
-/// The frame of the top bar: its own fill, a little taller than its content,
-/// no separator line under it.
+/// The frame of the top bar: `BAR` fill with bottom margin 0 so the port tabs
+/// sit flush on the dividing border above the page background.
 pub fn panel_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(style::BAR)
-        .inner_margin(egui::Margin::symmetric(style::WINDOW_MARGIN, 10))
+        .inner_margin(egui::Margin {
+            left: style::WINDOW_MARGIN,
+            right: style::WINDOW_MARGIN,
+            top: 10,
+            bottom: 0,
+        })
 }
 
 #[cfg(test)]
@@ -742,11 +754,7 @@ mod tests {
                 .find(|(t, _)| t == "MiniXS")
                 .map(|(_, p)| p.y)
                 .expect("MiniXS tab");
-            if width < 880.0 {
-                assert!(tab_y > title_y, "expected 2-row bar at {width}px");
-            } else {
-                assert!((tab_y - title_y).abs() < 12.0, "expected 1-row bar at {width}px");
-            }
+            assert!(tab_y > title_y, "expected 2-row header tab strip at {width}px");
         }
     }
 

@@ -449,6 +449,31 @@ pub struct Edits {
 /// cap set the row shows it; a pick of 120 or 240 is returned in
 /// [`Edits::frame_rate_high`] and writes nothing to the file; a pick of one
 /// of larp's own caps clears it and is written to the file as before.
+const PORT_DISPLAY_HINT: &str =
+    "No exclusive fullscreen: Borderless covers the whole screen. It applies when the game starts.";
+
+struct OptionsChrome<'a> {
+    id_prefix: &'a str,
+    show_dlss_preset: bool,
+    display_hint: &'a str,
+    options_note: &'a str,
+    no_file_note: &'a str,
+    running_note: &'a str,
+    show_nvidia_profile_hint: bool,
+}
+
+impl OptionsChrome<'_> {
+    const LARP: Self = OptionsChrome {
+        id_prefix: "larp",
+        show_dlss_preset: true,
+        display_hint: DISPLAY_HINT,
+        options_note: OPTIONS_NOTE,
+        no_file_note: NO_FILE_NOTE,
+        running_note: RUNNING_NOTE,
+        show_nvidia_profile_hint: true,
+    };
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn options(
     ui: &mut egui::Ui,
@@ -461,6 +486,33 @@ pub fn options(
     preset: &FlagState,
     frame_rate_high: Option<u32>,
 ) -> Edits {
+    options_with_chrome(
+        ui,
+        options,
+        file,
+        vendor,
+        nvidia,
+        compact,
+        part,
+        preset,
+        frame_rate_high,
+        &OptionsChrome::LARP,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn options_with_chrome(
+    ui: &mut egui::Ui,
+    options: &mut LarpOptions,
+    file: IniView<'_>,
+    vendor: Option<GpuVendor>,
+    nvidia: Option<bool>,
+    compact: bool,
+    part: Part,
+    preset: &FlagState,
+    frame_rate_high: Option<u32>,
+    chrome: &OptionsChrome<'_>,
+) -> Edits {
     let mut changed = false;
     let mut dlss_edit = None;
     let mut high_edit = None;
@@ -470,6 +522,7 @@ pub fn options(
     let nvidia_ok = nvidia_choices_apply(vendor, nvidia);
     // The orange notes wait until the scan is done.
     let note = nvidia.is_some() && !nvidia_ok;
+    let id = |suffix: &str| format!("{}-{suffix}", chrome.id_prefix);
     {
         let ui = &mut *ui;
         if part == Part::Graphics {
@@ -479,7 +532,7 @@ pub fn options(
                     let mut shown = options.display.normalized();
                     if choice(
                         ui,
-                        "larp-display",
+                        &id("display"),
                         compact,
                         &mut shown,
                         &LarpDisplay::ALL,
@@ -488,7 +541,7 @@ pub fn options(
                         options.display = shown;
                         changed = true;
                     }
-                    hint(ui, DISPLAY_HINT);
+                    hint(ui, chrome.display_hint);
                 });
             });
             style::divider(ui);
@@ -500,7 +553,7 @@ pub fn options(
                     ui.add_enabled_ui(editable, |ui| {
                         choice(
                             ui,
-                            "larp-fps",
+                            &id("fps"),
                             compact,
                             &mut picked,
                             &FpsChoice::ALL,
@@ -532,7 +585,7 @@ pub fn options(
                     ui.add_enabled_ui(editable, |ui| {
                         choice(
                             ui,
-                            "larp-upscaler",
+                            &id("upscaler"),
                             true,
                             &mut view.upscaler,
                             &shown,
@@ -551,7 +604,7 @@ pub fn options(
                     ui.add_enabled_ui(editable, |ui| {
                         choice(
                             ui,
-                            "larp-quality",
+                            &id("quality"),
                             true,
                             &mut view.upscaler_quality,
                             &LarpUpscalerQuality::ALL,
@@ -570,7 +623,7 @@ pub fn options(
                     ui.add_enabled_ui(editable, |ui| {
                         choice(
                             ui,
-                            "larp-framegen",
+                            &id("framegen"),
                             compact,
                             &mut view.frame_generation,
                             &shown,
@@ -592,7 +645,7 @@ pub fn options(
                         ui.add_enabled_ui(editable, |ui| {
                             choice(
                                 ui,
-                                "larp-reflex",
+                                &id("reflex"),
                                 compact,
                                 &mut view.reflex,
                                 &LarpReflex::ALL,
@@ -606,40 +659,42 @@ pub fn options(
                 });
             }
 
-            // The DLSS preset (env-only in larp): on an NVIDIA card while
-            // DLSS can run, and on any other while a choice is stored (with
-            // the note). It is the user's flag, so it is not tied to larp's
-            // settings file.
-            let stored = DlssPreset::of(preset);
-            let dlss_runs = vendor == Some(GpuVendor::Nvidia)
-                && !matches!(view.upscaler, LarpUpscaler::Off | LarpUpscaler::Fsr);
-            if dlss_runs || stored != DlssPreset::Default {
-                style::divider(ui);
-                style::row(ui, "DLSS preset", |ui| {
-                    ui.vertical(|ui| {
-                        let extra = DlssPreset::extra_label(preset);
-                        let mut shown = DlssPreset::PICKS.to_vec();
-                        if stored == DlssPreset::Extra {
-                            shown.push(DlssPreset::Extra);
-                        }
-                        let mut picked = stored;
-                        choice(
-                            ui,
-                            "larp-dlss-preset",
-                            compact,
-                            &mut picked,
-                            &shown,
-                            |pick| pick.label(&extra),
-                        );
-                        if picked != stored {
-                            dlss_edit = Some(picked.state());
-                        }
-                        if note && stored != DlssPreset::Default {
-                            nvidia_note(ui, "DLSS preset", nvidia);
-                        }
-                        hint(ui, DLSS_PRESET_HINT);
+            if chrome.show_dlss_preset {
+                // The DLSS preset (env-only in larp): on an NVIDIA card while
+                // DLSS can run, and on any other while a choice is stored (with
+                // the note). It is the user's flag, so it is not tied to larp's
+                // settings file.
+                let stored = DlssPreset::of(preset);
+                let dlss_runs = vendor == Some(GpuVendor::Nvidia)
+                    && !matches!(view.upscaler, LarpUpscaler::Off | LarpUpscaler::Fsr);
+                if dlss_runs || stored != DlssPreset::Default {
+                    style::divider(ui);
+                    style::row(ui, "DLSS preset", |ui| {
+                        ui.vertical(|ui| {
+                            let extra = DlssPreset::extra_label(preset);
+                            let mut shown = DlssPreset::PICKS.to_vec();
+                            if stored == DlssPreset::Extra {
+                                shown.push(DlssPreset::Extra);
+                            }
+                            let mut picked = stored;
+                            choice(
+                                ui,
+                                &id("dlss-preset"),
+                                compact,
+                                &mut picked,
+                                &shown,
+                                |pick| pick.label(&extra),
+                            );
+                            if picked != stored {
+                                dlss_edit = Some(picked.state());
+                            }
+                            if note && stored != DlssPreset::Default {
+                                nvidia_note(ui, "DLSS preset", nvidia);
+                            }
+                            hint(ui, DLSS_PRESET_HINT);
+                        });
                     });
-                });
+                }
             }
         }
         // The Memory group: larp's profile, the textures preset, then
@@ -648,7 +703,7 @@ pub fn options(
             style::row(ui, "Profile", |ui| {
                 changed |= choice(
                     ui,
-                    "larp-profile",
+                    &id("profile"),
                     true,
                     &mut options.profile,
                     &LarpProfile::ALL,
@@ -662,7 +717,7 @@ pub fn options(
                     ui.add_enabled_ui(editable, |ui| {
                         choice(
                             ui,
-                            "larp-textures",
+                            &id("textures"),
                             true,
                             &mut view.textures,
                             &LarpTextures::ALL,
@@ -683,13 +738,13 @@ pub fn options(
         }
     }
     if part == Part::Graphics {
-        hint(ui, OPTIONS_NOTE);
+        hint(ui, chrome.options_note);
         if file.ini.is_none() {
-            hint(ui, NO_FILE_NOTE);
+            hint(ui, chrome.no_file_note);
         } else if file.larp_running {
-            hint(ui, RUNNING_NOTE);
+            hint(ui, chrome.running_note);
         }
-        if vendor == Some(GpuVendor::Nvidia) {
+        if chrome.show_nvidia_profile_hint && vendor == Some(GpuVendor::Nvidia) {
             hint(ui, NVIDIA_PROFILE_NOTE);
         }
     }
@@ -870,64 +925,134 @@ pub const TEXTURES_HINT: &str =
 /// What the Quiet logs row says.
 pub const QUIET_LOGS_HINT: &str = "Only warnings and errors in the launch log.";
 
-/// Sub-tabs shown at the top of VODKA and each community port pane.
+/// Sub-tabs shown at the top of every emulator pane (`Launch | Setup | Settings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PortSubTab {
     #[default]
     Launch,
+    Setup,
     Settings,
 }
 
 impl PortSubTab {
-    pub const ALL: [(PortSubTab, &str); 2] =
-        [(PortSubTab::Launch, "Launch"), (PortSubTab::Settings, "Settings")];
+    pub fn tabs(update_available: bool) -> [(PortSubTab, &'static str); 3] {
+        [
+            (PortSubTab::Launch, "Launch"),
+            (
+                PortSubTab::Setup,
+                if update_available {
+                    "Setup (update)"
+                } else {
+                    "Setup"
+                },
+            ),
+            (PortSubTab::Settings, "Settings"),
+        ]
+    }
 }
 
-/// Draws the exposed launch options for VODKA and community ports:
-/// Display mode (`LarpDisplay::ALL`), Console profile (`LarpProfile::ALL`), and
-/// Quiet logs (`settings.larp.quiet_logs`), plus a pointer to the Settings
-/// sub-tab for per-port `settings.ini` options.
-pub fn port_launch_options(ui: &mut egui::Ui, settings: &mut Settings, id_prefix: &str) -> bool {
-    let mut save = false;
-    style::row(ui, "Display", |ui| {
-        let mut display = settings.larp.display.normalized();
-        if choice(
-            ui,
-            &format!("{id_prefix}-display"),
-            false,
-            &mut display,
-            &LarpDisplay::ALL,
-            |choice| choice.label(),
-        ) {
-            settings.larp.display = display;
-            save = true;
+/// Graphics card heading (`"Graphics — <active GPU>"`, or `"Graphics"` while
+/// scanning / no adapter is chosen).
+pub fn graphics_card_title(
+    settings: &Settings,
+    adapters: &[crate::settings::AdapterInfo],
+) -> String {
+    let adapter = if let Some(demo_v) = crate::emulators::demo_vendor() {
+        Some(match demo_v {
+            GpuVendor::Nvidia => "NVIDIA GeForce RTX",
+            GpuVendor::Amd => "AMD Radeon",
+            GpuVendor::Intel => "Intel Arc",
+            GpuVendor::Other => "GPU",
         }
-    });
-    style::row(ui, "Console", |ui| {
-        if choice(
-            ui,
-            &format!("{id_prefix}-profile"),
-            false,
-            &mut settings.larp.profile,
-            &LarpProfile::ALL,
-            |choice| choice.label(),
-        ) {
-            save = true;
-        }
-    });
-    style::row(ui, "Logging", |ui| {
-        if ui
-            .checkbox(&mut settings.larp.quiet_logs, "Quiet launch logs (warn/error only)")
-            .changed()
-        {
-            save = true;
-        }
-    });
-    style::divider(ui);
-    hint(
-        ui,
-        "Per-port graphics and F10 options live on this pane's Settings sub-tab.",
+        .to_string())
+    } else {
+        crate::settings::active_adapter(settings, adapters).map(|card| card.name.clone())
+    };
+    match adapter {
+        Some(name) => format!("Graphics \u{2014} {name}"),
+        None => "Graphics".to_string(),
+    }
+}
+
+/// Draws the GPU-aware Graphics or Memory card options for VODKA and every
+/// community port, synced live with that port's own `settings.ini` inside
+/// `data_dir` plus per-port `port_frame_rate_high[port_id]`.
+#[allow(clippy::too_many_arguments)]
+pub fn port_graphics_options(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    session: &mut IniSession,
+    port_id: &str,
+    port_name: &str,
+    data_dir: &Path,
+    port_running: bool,
+    vendor: Option<GpuVendor>,
+    nvidia: Option<bool>,
+    part: Part,
+) -> bool {
+    let game_exe = settings.resolved_game_exe();
+    session.tick_port(
+        std::time::Instant::now(),
+        game_exe.as_deref(),
+        data_dir,
+        port_running,
     );
+    ui.ctx().request_repaint_after(POLL_EVERY);
+
+    let file = IniView {
+        ini: session.ini(),
+        larp_running: session.busy(),
+    };
+    let options_note = format!(
+        "These are {port_name}'s own in-game settings. Changing them writes settings.ini right away."
+    );
+    let no_file_note = format!(
+        "Launch once so {port_name} creates settings.ini — Display, Profile, 120/240 cap and Quiet logs already apply on first launch."
+    );
+    let running_note = format!("Close {port_name} to change its settings.");
+    let chrome = OptionsChrome {
+        id_prefix: port_id,
+        show_dlss_preset: false,
+        display_hint: PORT_DISPLAY_HINT,
+        options_note: &options_note,
+        no_file_note: &no_file_note,
+        running_note: &running_note,
+        show_nvidia_profile_hint: false,
+    };
+    let high = settings.port_frame_rate_high(port_id);
+    let edits = options_with_chrome(
+        ui,
+        &mut settings.larp,
+        file,
+        vendor,
+        nvidia,
+        false,
+        part,
+        &FlagState::Default,
+        high,
+        &chrome,
+    );
+
+    let mut save = edits.launcher;
+    if let Some(cap) = edits.frame_rate_high
+        && settings.port_frame_rate_high(port_id) != cap
+    {
+        settings.set_port_frame_rate_high(port_id, cap);
+        save = true;
+    }
+    if !edits.ini.is_empty() {
+        let writes: Vec<(&str, String)> = edits
+            .ini
+            .iter()
+            .map(|(key, value)| (*key, value.clone()))
+            .collect();
+        if let Err(error) = session.set_many(&writes) {
+            session.error = Some(error.to_string());
+        }
+    }
+    if let Some(error) = &session.error {
+        style::note(ui, format!("settings.ini: {error}"), Tone::Bad);
+    }
     save
 }
 
@@ -1028,6 +1153,16 @@ pub fn standalone_import_banner(
     save
 }
 
+/// Whether an NVIDIA card is available for DLSS / Reflex controls: `None`
+/// while adapters are still scanning, honoring debug demo vendor overrides.
+pub fn effective_nvidia(adapters: &[crate::settings::AdapterInfo], scanned: bool) -> Option<bool> {
+    scanned.then(|| match crate::emulators::demo_vendor() {
+        Some(GpuVendor::Nvidia) => true,
+        Some(_) => false,
+        None => crate::settings::has_nvidia_adapter(adapters),
+    })
+}
+
 /// Draws the Shared saves & backups controls plus standalone-save import banner
 /// for VODKA and community ports.
 #[allow(clippy::too_many_arguments)]
@@ -1072,6 +1207,10 @@ pub fn port_saves_controls(
                     if style::small_button(ui, "Open backups").clicked() {
                         let _ = std::fs::create_dir_all(backups);
                         let _ = std::process::Command::new("explorer").arg(backups).spawn();
+                    }
+                    if style::small_button(ui, "Open").clicked() {
+                        let _ = std::fs::create_dir_all(dir);
+                        let _ = std::process::Command::new("explorer").arg(dir).spawn();
                     }
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -2501,5 +2640,83 @@ mod tests {
         );
         assert!(settings.last_backup.is_some());
         assert!(backups.read_dir().expect("backups").next().is_some());
+    }
+
+    #[test]
+    fn port_sub_tabs_and_port_graphics_options_work_without_ini_file() {
+        assert_eq!(PortSubTab::tabs(false)[1].1, "Setup");
+        assert_eq!(PortSubTab::tabs(true)[1].1, "Setup (update)");
+
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let mut session = IniSession::default();
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let title = graphics_card_title(
+            &settings,
+            &[crate::gpu::AdapterInfo {
+                name: "NVIDIA GeForce RTX 4090".into(),
+                vendor_id: 0x10DE,
+                device_id: 0x2684,
+                dedicated_vram_bytes: 24 * 1024 * 1024 * 1024,
+                luid: 1,
+                is_hardware: true,
+                sm66: true,
+                mesh_shaders: true,
+                note: String::new(),
+            }],
+        );
+        assert_eq!(title, "Graphics \u{2014} NVIDIA GeForce RTX 4090");
+
+        let mut texts = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            port_graphics_options(
+                ui,
+                &mut settings,
+                &mut session,
+                "darner",
+                "Darner",
+                tmp.path(),
+                false,
+                Some(GpuVendor::Nvidia),
+                Some(true),
+                Part::Graphics,
+            );
+            port_graphics_options(
+                ui,
+                &mut settings,
+                &mut session,
+                "darner",
+                "Darner",
+                tmp.path(),
+                false,
+                Some(GpuVendor::Nvidia),
+                Some(true),
+                Part::Memory,
+            );
+        });
+        output.textures_delta.clear();
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(v) => {
+                    for x in v {
+                        walk(x, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in output.shapes {
+            walk(&c.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "Display"));
+        assert!(texts.iter().any(|t| t == "FPS cap"));
+        assert!(texts.iter().any(|t| t == "Upscaler"));
+        assert!(texts.iter().any(|t| t == "Profile"));
+        assert!(texts.iter().any(|t| t == "Textures"));
+        assert!(texts.iter().any(|t| t == "Quiet logs"));
+        assert!(texts
+            .iter()
+            .any(|t| t.contains("Launch once so Darner creates settings.ini")));
     }
 }

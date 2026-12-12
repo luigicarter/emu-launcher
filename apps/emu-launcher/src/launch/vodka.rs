@@ -25,10 +25,12 @@ pub const RUNTIMES_MISSING: &str = "VODKA's runtimes are missing: download them 
 pub struct Inherited<'a> {
     pub data_dir: Option<&'a OsStr>,
     pub cache_dir: Option<&'a OsStr>,
+    pub game_dir: Option<&'a OsStr>,
     pub dlss_path: Option<&'a OsStr>,
     pub streamline_dir: Option<&'a OsStr>,
     pub mfg_unlocker: Option<&'a OsStr>,
     pub fsr_path: Option<&'a OsStr>,
+    pub frame_rate: Option<&'a OsStr>,
 }
 
 /// Whether the user's own value counts: set and not blank.
@@ -40,13 +42,24 @@ fn user_set(value: Option<&OsStr>) -> bool {
 /// folder and the launcher's own environment.
 pub fn spec(settings: &Settings) -> anyhow::Result<LaunchSpec> {
     let var = |name: &str| std::env::var_os(name);
-    let (data_dir, cache_dir, dlss_path, streamline_dir, mfg_unlocker, fsr_path) = (
+    let (
+        data_dir,
+        cache_dir,
+        game_dir,
+        dlss_path,
+        streamline_dir,
+        mfg_unlocker,
+        fsr_path,
+        frame_rate,
+    ) = (
         var("LARP_DATA_DIR"),
         var("LARP_CACHE_DIR"),
+        var("LARP_GAME_DIR"),
         var("LARP_DLSS_PATH"),
         var("LARP_STREAMLINE_DIR"),
         var("LARP_MFG_UNLOCKER"),
         var("LARP_FSR_PATH"),
+        var("LARP_FRAME_RATE"),
     );
     spec_with_shared(
         settings,
@@ -57,10 +70,12 @@ pub fn spec(settings: &Settings) -> anyhow::Result<LaunchSpec> {
         &Inherited {
             data_dir: data_dir.as_deref(),
             cache_dir: cache_dir.as_deref(),
+            game_dir: game_dir.as_deref(),
             dlss_path: dlss_path.as_deref(),
             streamline_dir: streamline_dir.as_deref(),
             mfg_unlocker: mfg_unlocker.as_deref(),
             fsr_path: fsr_path.as_deref(),
+            frame_rate: frame_rate.as_deref(),
         },
     )
 }
@@ -153,6 +168,17 @@ pub fn spec_in(
         ));
     }
     env.extend(settings.larp.to_env());
+    if !user_set(inherited.game_dir)
+        && let Some(game_root) =
+            crate::settings::resolve_game_root(&game, settings.game_dir.as_deref())
+    {
+        env.push(("LARP_GAME_DIR".to_string(), game_root.display().to_string()));
+    }
+    if !user_set(inherited.frame_rate)
+        && let Some(rate) = settings.port_frame_rate_high("vodka")
+    {
+        env.push(("LARP_FRAME_RATE".to_string(), rate.to_string()));
+    }
     // The runtimes the script put beside vodka.exe: a folder each, and the
     // one file of the frame generation unlocker.
     let runtimes: [(&str, Option<&OsStr>, PathBuf, bool); 4] = [
@@ -309,6 +335,7 @@ mod tests {
         }
         let made = spec_of(&settings, &home).expect("a spec");
         let at = |name: &str| home.join(name).display().to_string();
+        let game_dir = settings.game_dir.as_ref().expect("game dir");
         assert_eq!(
             made.env,
             env(&[
@@ -316,6 +343,7 @@ mod tests {
                 ("LARP_CACHE_DIR", at("cache")),
                 ("LARP_DISPLAY_MODE", "windowed".to_string()),
                 ("LARP_LOG", "warn".to_string()),
+                ("LARP_GAME_DIR", game_dir.display().to_string()),
                 ("LARP_DLSS_PATH", at("dlss")),
                 ("LARP_STREAMLINE_DIR", at("streamline")),
                 (
@@ -336,12 +364,17 @@ mod tests {
     fn a_runtime_that_is_not_there_is_not_passed() {
         let (_dir, mut settings, home) = fixture();
         settings.larp = LarpOptions::default();
-        // None of the optional runtimes: only saves, cache and display.
+        // None of the optional runtimes: only saves, cache, display and game dir.
         let made = spec_of(&settings, &home).expect("a spec");
         let names: Vec<&str> = made.env.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(
             names,
-            ["LARP_DATA_DIR", "LARP_CACHE_DIR", "LARP_DISPLAY_MODE"]
+            [
+                "LARP_DATA_DIR",
+                "LARP_CACHE_DIR",
+                "LARP_DISPLAY_MODE",
+                "LARP_GAME_DIR"
+            ]
         );
         // Each one alone shows up alone, and only for what it is: a folder
         // for three, the DLL for the unlocker (its folder alone is not it).
@@ -349,7 +382,7 @@ mod tests {
             let (_dir, settings, home) = fixture();
             setup(&home);
             let made = spec_of(&settings, &home).expect("a spec");
-            let extra: Vec<&str> = made.env[3..].iter().map(|(key, _)| key.as_str()).collect();
+            let extra: Vec<&str> = made.env[4..].iter().map(|(key, _)| key.as_str()).collect();
             assert_eq!(extra, expected);
         };
         one(
@@ -397,15 +430,17 @@ mod tests {
             &Inherited {
                 data_dir: Some(mine),
                 cache_dir: Some(mine),
+                game_dir: Some(mine),
                 dlss_path: Some(mine),
                 streamline_dir: Some(mine),
                 mfg_unlocker: Some(mine),
                 fsr_path: Some(mine),
+                frame_rate: Some(mine),
             },
         )
         .expect("a spec");
         let names: Vec<&str> = made.env.iter().map(|(key, _)| key.as_str()).collect();
-        assert_eq!(names, ["LARP_DISPLAY_MODE"], "all six are the user's");
+        assert_eq!(names, ["LARP_DISPLAY_MODE"], "all are the user's");
         // A blank value is no choice: the launcher's own is passed.
         let blank = OsStr::new("  ");
         let empty = OsStr::new("");
@@ -416,6 +451,7 @@ mod tests {
             &Inherited {
                 data_dir: Some(blank),
                 cache_dir: Some(empty),
+                game_dir: Some(blank),
                 dlss_path: Some(blank),
                 ..Default::default()
             },
@@ -428,6 +464,7 @@ mod tests {
                 "LARP_DATA_DIR",
                 "LARP_CACHE_DIR",
                 "LARP_DISPLAY_MODE",
+                "LARP_GAME_DIR",
                 "LARP_DLSS_PATH",
                 "LARP_STREAMLINE_DIR",
                 "LARP_MFG_UNLOCKER",
@@ -490,13 +527,21 @@ mod tests {
         }
     }
 
-    /// The 120 and 240 caps are larp's: the VODKA launch does not pass them.
+    /// The 120 and 240 caps are larp's: the VODKA launch does not pass `larp_frame_rate_high`,
+    /// but passes its own per-port `port_frame_rate_high["vodka"]` when set.
     #[test]
     fn the_larp_frame_rate_cap_is_not_passed_to_vodka() {
         let (_dir, mut settings, home) = fixture();
         settings.larp_frame_rate_high = Some(120);
         let made = spec_of(&settings, &home).expect("a spec");
         assert!(made.env.iter().all(|(key, _)| key != "LARP_FRAME_RATE"));
+
+        settings.set_port_frame_rate_high("vodka", Some(240));
+        let made = spec_of(&settings, &home).expect("a spec");
+        assert!(made
+            .env
+            .iter()
+            .any(|(key, val)| key == "LARP_FRAME_RATE" && val == "240"));
     }
 
     #[test]

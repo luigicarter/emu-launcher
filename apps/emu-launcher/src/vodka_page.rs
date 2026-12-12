@@ -816,6 +816,12 @@ impl VodkaPage {
     /// window, the status line and LAUNCH. `adapters` are the detected GPUs
     /// and `scanned` whether the scan is done. Returns whether the settings
     /// have to be saved.
+    fn update_available(&self) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|latest| matches!(vodka::decide(self.installed.as_ref(), latest), VodkaAction::Update))
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -840,6 +846,8 @@ impl VodkaPage {
         {
             self.start_check(false);
         }
+        let update_available = self.update_available();
+        let sub_tabs = PortSubTab::tabs(update_available);
         egui::Panel::top("vodka-sub-tabs")
             .frame(
                 egui::Frame::new()
@@ -853,7 +861,7 @@ impl VodkaPage {
             )
             .show_separator_line(false)
             .show(ui, |ui| {
-                style::segmented_nav(ui, "vodka-sub-nav", &mut self.sub, &PortSubTab::ALL, None);
+                style::segmented_nav(ui, "vodka-sub-nav", &mut self.sub, &sub_tabs, None);
             });
         let page_frame = || {
             egui::Frame::new()
@@ -870,7 +878,7 @@ impl VodkaPage {
                     )
                     .show_separator_line(false)
                     .show(ui, |ui| {
-                        save |= self.bottom_panel(ui, settings, &available, vendor);
+                        save |= self.bottom_panel(ui, settings, &available, vendor, update_available);
                     });
                 egui::CentralPanel::default()
                     .frame(page_frame())
@@ -878,7 +886,26 @@ impl VodkaPage {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                save |= self.content(ui, settings, adapters, &available, vendor);
+                                save |= self.launch_content(
+                                    ui,
+                                    settings,
+                                    adapters,
+                                    scanned,
+                                    &available,
+                                    vendor,
+                                    update_available,
+                                );
+                            });
+                    });
+            }
+            PortSubTab::Setup => {
+                egui::CentralPanel::default()
+                    .frame(page_frame())
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                self.setup_content(ui, settings, &available, vendor);
                             });
                     });
             }
@@ -908,21 +935,197 @@ impl VodkaPage {
         save
     }
 
-    /// The scrolling cards: About, Install, Runtimes, Game, VODKA settings and
-    /// the Log.
-    fn content(
+    #[allow(clippy::too_many_arguments)]
+    fn launch_content(
         &mut self,
         ui: &mut egui::Ui,
         settings: &mut Settings,
         adapters: &[AdapterInfo],
+        scanned: bool,
         available: &Availability,
         vendor: Option<GpuVendor>,
+        update_available: bool,
     ) -> bool {
         let mut save = false;
         let home = settings.vodka_home_dir();
         let exe_there = home.join(vodka::EXE_NAME).is_file();
+        let runtimes_ready = vodka::runtimes_ready(&home);
+        let amd_pre_070 = vendor == Some(GpuVendor::Amd)
+            && self
+                .installed
+                .as_ref()
+                .is_some_and(|inst| !vodka::supports_amd_version(&inst.tag));
+        let port_data = home.join("data");
+        let port_running = !cfg!(test) && (self.runner.is_running() || self.vodka_running);
+        let nvidia = larp_ui::effective_nvidia(adapters, scanned);
 
-        // About: the name, the installed tag, what it is.
+        // Hero status card matching larp's layout.
+        style::card_untitled(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(style::hero_title(ui, "VODKA")).selectable(false));
+                if let Some(installed) = &self.installed {
+                    style::chip(ui, &installed.tag, Tone::Muted);
+                }
+            });
+            let (tone, text, open_setup) = if let Err(why) = available {
+                (Tone::Warn, why.clone(), false)
+            } else if !exe_there {
+                (
+                    Tone::Warn,
+                    "Not installed — open Setup to install.".to_string(),
+                    true,
+                )
+            } else if !runtimes_ready {
+                (
+                    Tone::Warn,
+                    "Runtimes missing — open Setup to download them.".to_string(),
+                    true,
+                )
+            } else if amd_pre_070 {
+                let tag = self
+                    .installed
+                    .as_ref()
+                    .map(|i| i.tag.as_str())
+                    .unwrap_or("this version");
+                (
+                    Tone::Warn,
+                    format!("VODKA {tag} crashes on AMD cards — open Setup to update to v0.7.0+."),
+                    true,
+                )
+            } else if update_available {
+                let latest = self
+                    .latest
+                    .as_ref()
+                    .map(|r| r.tag.as_str())
+                    .unwrap_or("latest");
+                (
+                    Tone::Accent,
+                    format!("Ready · update to {latest} available"),
+                    true,
+                )
+            } else {
+                (Tone::Good, "Ready".to_string(), false)
+            };
+            ui.horizontal(|ui| {
+                style::status_row(ui, tone, &text, None);
+                if open_setup && style::small_button(ui, "Open Setup").clicked() {
+                    self.sub = PortSubTab::Setup;
+                }
+            });
+            if available.is_ok() && vendor == Some(GpuVendor::Amd) {
+                style::note(
+                    ui,
+                    "AMD Radeon (RDNA 2+) support is experimental in v0.7.0+ (uses FSR; frame generation and NVIDIA features stay off).",
+                    Tone::Warn,
+                );
+            }
+        });
+
+        let issues = settings.validate(adapters);
+        style::card(ui, "Game", |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            if let Some(action) = larp_ui::game_path_rows(ui, settings, false) {
+                save |= self.path_action(action, settings);
+            }
+            style::divider(ui);
+            game_status(ui, settings, &issues);
+            style::divider(ui);
+            let shared = settings::shared_saves_dir();
+            let running_any = !cfg!(test)
+                && (self.runner.is_running()
+                    || self.vodka_running
+                    || self.larp_running
+                    || self.other_running);
+            save |= larp_ui::port_saves_controls(
+                ui,
+                &mut self.saves_ui,
+                settings,
+                &port_data,
+                shared.as_deref(),
+                &settings::backups_dir(),
+                running_any,
+            );
+        });
+
+        let gfx_heading = larp_ui::graphics_card_title(settings, if scanned { adapters } else { &[] });
+        style::card(ui, &gfx_heading, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            save |= larp_ui::port_graphics_options(
+                ui,
+                settings,
+                &mut self.ini,
+                "vodka",
+                "VODKA",
+                &port_data,
+                port_running,
+                vendor,
+                nvidia,
+                larp_ui::Part::Graphics,
+            );
+        });
+
+        style::card(ui, "Memory", |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            save |= larp_ui::port_graphics_options(
+                ui,
+                settings,
+                &mut self.ini,
+                "vodka",
+                "VODKA",
+                &port_data,
+                port_running,
+                vendor,
+                nvidia,
+                larp_ui::Part::Memory,
+            );
+        });
+
+        let meta = format!("{} lines", self.log_view.len());
+        style::collapsing_card(
+            ui,
+            "vodka-log",
+            "Log",
+            Some((meta.as_str(), style::MUTED)),
+            false,
+            None,
+            |ui| {
+                ui.checkbox(&mut self.autoscroll, "autoscroll");
+                egui::ScrollArea::vertical()
+                    .id_salt("vodka-log-lines")
+                    .max_height(220.0)
+                    .auto_shrink([false, true])
+                    .stick_to_bottom(self.autoscroll)
+                    .show(ui, |ui| {
+                        let skip = self.log_view.len().saturating_sub(200);
+                        for line in &self.log_view[skip..] {
+                            let lower = line.to_lowercase();
+                            let color = if lower.contains("error") || lower.contains("failed") {
+                                style::WARN
+                            } else {
+                                style::TEXT
+                            };
+                            ui.add(egui::Label::new(style::mono(line, color)).wrap());
+                        }
+                        if self.log_view.is_empty() {
+                            style::note(ui, "Nothing launched yet.", Tone::Muted);
+                        }
+                    });
+            },
+        );
+        save
+    }
+
+    fn setup_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &Settings,
+        available: &Availability,
+        vendor: Option<GpuVendor>,
+    ) {
+        let home = settings.vodka_home_dir();
+        let exe_there = home.join(vodka::EXE_NAME).is_file();
+
         style::card_untitled(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal(|ui| {
@@ -963,38 +1166,6 @@ impl VodkaPage {
             self.runtimes_card(ui, &home, exe_there);
         });
 
-        style::card(ui, "Launch options", |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            save |= larp_ui::port_launch_options(ui, settings, "vodka");
-        });
-
-        let issues = settings.validate(adapters);
-        style::card(ui, "Game", |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            if let Some(action) = larp_ui::game_path_rows(ui, settings, false) {
-                save |= self.path_action(action, settings);
-            }
-            style::divider(ui);
-            game_status(ui, settings, &issues);
-            style::divider(ui);
-            let port_data = home.join("data");
-            let shared = settings::shared_saves_dir();
-            let running_any = !cfg!(test)
-                && (self.runner.is_running()
-                    || self.vodka_running
-                    || self.larp_running
-                    || self.other_running);
-            save |= larp_ui::port_saves_controls(
-                ui,
-                &mut self.saves_ui,
-                settings,
-                &port_data,
-                shared.as_deref(),
-                &settings::backups_dir(),
-                running_any,
-            );
-        });
-
         style::card(ui, "VODKA settings", |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             style::note(
@@ -1017,40 +1188,6 @@ impl VodkaPage {
                 style::note(ui, note.clone(), Tone::Bad);
             }
         });
-
-        let meta = format!("{} lines", self.log_view.len());
-        style::collapsing_card(
-            ui,
-            "vodka-log",
-            "Log",
-            Some((meta.as_str(), style::MUTED)),
-            false,
-            None,
-            |ui| {
-                ui.checkbox(&mut self.autoscroll, "autoscroll");
-                egui::ScrollArea::vertical()
-                    .id_salt("vodka-log-lines")
-                    .max_height(220.0)
-                    .auto_shrink([false, true])
-                    .stick_to_bottom(self.autoscroll)
-                    .show(ui, |ui| {
-                        let skip = self.log_view.len().saturating_sub(200);
-                        for line in &self.log_view[skip..] {
-                            let lower = line.to_lowercase();
-                            let color = if lower.contains("error") || lower.contains("failed") {
-                                style::WARN
-                            } else {
-                                style::TEXT
-                            };
-                            ui.add(egui::Label::new(style::mono(line, color)).wrap());
-                        }
-                        if self.log_view.is_empty() {
-                            style::note(ui, "Nothing launched yet.", Tone::Muted);
-                        }
-                    });
-            },
-        );
-        save
     }
 
     /// The Install card: what is installed, the newest release, the one
@@ -1293,6 +1430,7 @@ impl VodkaPage {
         settings: &mut Settings,
         available: &Availability,
         vendor: Option<GpuVendor>,
+        update_available: bool,
     ) -> bool {
         let mut save = false;
         let running = self.runner.is_running();
@@ -1347,6 +1485,14 @@ impl VodkaPage {
                         ui.add(
                             egui::Label::new(style::small_text(reason.clone(), Tone::Warn))
                                 .truncate(),
+                        );
+                    } else if update_available {
+                        ui.add(
+                            egui::Label::new(style::small_text(
+                                "Update available — see Setup",
+                                Tone::Accent,
+                            ))
+                            .truncate(),
                         );
                     }
                     if ui
@@ -1520,45 +1666,57 @@ mod tests {
         let (_dir, mut settings, _home) = fixture();
         let mut page = page_for(&settings);
         page.latest = Some(release("v0.5.5"));
-        let text = drawn(&mut page, &mut settings, &nvidia());
-        assert!(text.lines().any(|l| l == "VODKA"), "the hero: {text}");
-        assert!(text.contains(ABOUT), "{text}");
-        assert!(text.contains("github.com/skuza-oss/vodka"), "{text}");
-        assert!(text.lines().any(|l| l == "Not installed"), "{text}");
-        assert!(text.contains("Install VODKA v0.5.5"), "{text}");
-        assert!(text.contains("v0.5.5"), "the latest: {text}");
-        assert!(text.contains("Check for updates"), "{text}");
-        assert!(text.contains("Open folder"), "{text}");
+        let launch_text = drawn(&mut page, &mut settings, &nvidia());
+        assert!(launch_text.lines().any(|l| l == "VODKA"), "the hero: {launch_text}");
+        assert!(
+            launch_text.contains("Not installed — open Setup to install."),
+            "{launch_text}"
+        );
+        assert!(launch_text.lines().any(|l| l == "Open Setup"), "{launch_text}");
         // LAUNCH is there, held back, and says why in the bar.
-        assert!(text.lines().any(|l| l == "LAUNCH"), "{text}");
-        assert!(text.contains("VODKA is not installed."), "{text}");
+        assert!(launch_text.lines().any(|l| l == "LAUNCH"), "{launch_text}");
+        assert!(launch_text.contains("VODKA is not installed."), "{launch_text}");
         assert_eq!(
             page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Nvidia))
                 .as_deref(),
             Some("VODKA is not installed.")
         );
-        // The settings app cannot be opened either.
-        assert!(text.contains("Open VODKA's settings"), "{text}");
         // The Game card is the shared one, without larp.exe.
-        assert!(text.lines().any(|l| l == "GAME"), "{text}");
+        assert!(launch_text.lines().any(|l| l == "GAME"), "{launch_text}");
         assert!(
-            text.contains("Game folder") && text.contains("Game exe"),
-            "{text}"
+            launch_text.contains("Game folder") && launch_text.contains("Game exe"),
+            "{launch_text}"
         );
-        assert!(!text.contains("larp.exe"), "{text}");
-        assert!(text.contains("Live saves"), "the saves row: {text}");
+        assert!(!launch_text.contains("larp.exe"), "{launch_text}");
+        assert!(launch_text.contains("Live saves"), "the saves row: {launch_text}");
         assert!(
-            text.contains("Saves link directly to AppData\\Local\\larp\\data"),
-            "{text}"
+            launch_text.contains("Saves link directly to AppData\\Local\\larp\\data"),
+            "{launch_text}"
         );
-        assert!(text.contains("Back up now") && text.contains("Open backups"), "{text}");
-        assert!(text.contains("Close launcher on launch"), "{text}");
+        assert!(
+            launch_text.contains("Back up now") && launch_text.contains("Open backups"),
+            "{launch_text}"
+        );
+        assert!(launch_text.contains("Close launcher on launch"), "{launch_text}");
+
+        // Setup sub-tab holds About, Install, Runtimes and Open VODKA's settings.
+        page.sub = PortSubTab::Setup;
+        let setup_text = drawn(&mut page, &mut settings, &nvidia());
+        assert!(setup_text.contains(ABOUT), "{setup_text}");
+        assert!(setup_text.contains("github.com/skuza-oss/vodka"), "{setup_text}");
+        assert!(setup_text.lines().any(|l| l == "Not installed"), "{setup_text}");
+        assert!(setup_text.contains("Install VODKA v0.5.5"), "{setup_text}");
+        assert!(setup_text.contains("v0.5.5"), "the latest: {setup_text}");
+        assert!(setup_text.contains("Check for updates"), "{setup_text}");
+        assert!(setup_text.contains("Open folder"), "{setup_text}");
+        assert!(setup_text.contains("Open VODKA's settings"), "{setup_text}");
     }
 
     #[test]
     fn without_the_newest_release_the_install_button_waits() {
         let (_dir, mut settings, _home) = fixture();
         let mut page = page_for(&settings);
+        page.sub = PortSubTab::Setup;
         let text = drawn(&mut page, &mut settings, &nvidia());
         assert!(text.contains("not checked yet"), "{text}");
         assert!(text.lines().any(|l| l == "Install VODKA"), "{text}");
@@ -1574,6 +1732,13 @@ mod tests {
         install_into(&home, "v0.5.5");
         let mut page = page_for(&settings);
         page.latest = Some(release("v0.5.5"));
+        let launch_text = drawn(&mut page, &mut settings, &nvidia());
+        assert!(launch_text.contains("Runtimes missing"), "{launch_text}");
+        assert!(
+            launch_text.contains("VODKA's runtimes are missing: download them first."),
+            "the reason in the bar: {launch_text}"
+        );
+        page.sub = PortSubTab::Setup;
         let text = drawn(&mut page, &mut settings, &nvidia());
         assert!(text.lines().any(|l| l == "v0.5.5"), "the tag: {text}");
         assert!(text.contains("Up to date"), "{text}");
@@ -1581,10 +1746,6 @@ mod tests {
         assert!(
             text.contains("Missing (Direct3D 12 and the upscalers)"),
             "{text}"
-        );
-        assert!(
-            text.contains("VODKA's runtimes are missing: download them first."),
-            "the reason in the bar: {text}"
         );
         assert_eq!(
             page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Nvidia))
@@ -1662,6 +1823,10 @@ mod tests {
         with_runtimes(&home);
         let mut page = page_for(&settings);
         page.latest = Some(release("v0.5.5"));
+        let launch_text = drawn(&mut page, &mut settings, &nvidia());
+        assert!(launch_text.contains("Setup (update)"), "{launch_text}");
+        assert!(launch_text.contains("Update available — see Setup"), "{launch_text}");
+        page.sub = PortSubTab::Setup;
         let text = drawn(&mut page, &mut settings, &nvidia());
         assert!(text.contains("Update to v0.5.5"), "{text}");
         assert!(text.lines().any(|l| l == "v0.5.4"), "{text}");
@@ -1690,6 +1855,7 @@ mod tests {
             rx,
             tag: "v0.5.5".into(),
         });
+        page.sub = PortSubTab::Setup;
         let text = drawn(&mut page, &mut settings, &nvidia());
         assert!(text.contains("Downloading 5 / 17 MB"), "{text}");
         assert!(text.lines().any(|l| l == "Cancel"), "{text}");
@@ -1714,6 +1880,7 @@ mod tests {
             rx,
             began: Instant::now(),
         });
+        page.sub = PortSubTab::Setup;
         let text = drawn(&mut page, &mut settings, &nvidia());
         assert!(text.contains("Downloading runtimes…"), "{text}");
         assert_eq!(
@@ -1914,6 +2081,7 @@ mod tests {
         assert!(!page.runtimes_pending);
         // The page now offers neither install nor update.
         page.latest = Some(self::release("v0.5.5"));
+        page.sub = PortSubTab::Setup;
         let text = drawn(&mut page, &mut settings, &nvidia());
         assert!(text.contains("Up to date"), "{text}");
         assert!(text.contains("Runtimes downloaded and verified."), "{text}");
@@ -1949,6 +2117,7 @@ mod tests {
             ))
         );
         assert!(!page.runtimes_pending);
+        page.sub = PortSubTab::Setup;
         let text = drawn(&mut page, &mut settings, &nvidia());
         assert!(text.contains("then try again."), "{text}");
     }
@@ -2231,9 +2400,19 @@ mod tests {
         let mut page = page_for(&settings);
         let nv = nvidia();
         let launch_text = drawn(&mut page, &mut settings, &nv);
-        assert!(launch_text.contains("LAUNCH OPTIONS"), "{launch_text}");
+        assert!(launch_text.contains("GRAPHICS"), "{launch_text}");
+        assert!(launch_text.contains("MEMORY"), "{launch_text}");
+        assert!(launch_text.contains("Display"), "{launch_text}");
+        assert!(launch_text.contains("FPS cap"), "{launch_text}");
+        assert!(launch_text.contains("Upscaler"), "{launch_text}");
         assert!(launch_text.contains("Borderless fullscreen"), "{launch_text}");
         assert!(launch_text.contains("Live saves"), "{launch_text}");
+
+        page.sub = PortSubTab::Setup;
+        let setup_text = drawn(&mut page, &mut settings, &nv);
+        assert!(setup_text.contains(ABOUT), "{setup_text}");
+        assert!(setup_text.contains("INSTALL"), "{setup_text}");
+        assert!(setup_text.contains("RUNTIMES"), "{setup_text}");
 
         page.sub = PortSubTab::Settings;
         let settings_text = drawn(&mut page, &mut settings, &nv);

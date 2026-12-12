@@ -16,11 +16,13 @@ use crate::settings::Settings;
 pub struct Inherited<'a> {
     pub data_dir: Option<&'a OsStr>,
     pub cache_dir: Option<&'a OsStr>,
+    pub game_dir: Option<&'a OsStr>,
     pub dlss_path: Option<&'a OsStr>,
     pub streamline_dir: Option<&'a OsStr>,
     pub mfg_unlocker: Option<&'a OsStr>,
     pub fsr_path: Option<&'a OsStr>,
     pub shader_replace: Option<&'a OsStr>,
+    pub frame_rate: Option<&'a OsStr>,
 }
 
 fn user_set(value: Option<&OsStr>) -> bool {
@@ -46,14 +48,26 @@ fn find_file(roots: &[PathBuf], segments: &[&str]) -> Option<PathBuf> {
 pub fn spec(port: PortId, settings: &Settings) -> anyhow::Result<LaunchSpec> {
     let meta = ports::spec(port);
     let var = |name: &str| std::env::var_os(name);
-    let (data_dir, cache_dir, dlss_path, streamline_dir, mfg_unlocker, fsr_path, shader_replace) = (
+    let (
+        data_dir,
+        cache_dir,
+        game_dir,
+        dlss_path,
+        streamline_dir,
+        mfg_unlocker,
+        fsr_path,
+        shader_replace,
+        frame_rate,
+    ) = (
         var(meta.data_dir_env),
         var(meta.cache_dir_env),
+        var(meta.game_dir_env),
         var(meta.dlss_path_env),
         var(meta.streamline_dir_env),
         var(meta.mfg_unlocker_env),
         var(meta.fsr_path_env),
         var(meta.shader_replace_env),
+        var(meta.frame_rate_env),
     );
     spec_with_shared(
         port,
@@ -65,11 +79,13 @@ pub fn spec(port: PortId, settings: &Settings) -> anyhow::Result<LaunchSpec> {
         &Inherited {
             data_dir: data_dir.as_deref(),
             cache_dir: cache_dir.as_deref(),
+            game_dir: game_dir.as_deref(),
             dlss_path: dlss_path.as_deref(),
             streamline_dir: streamline_dir.as_deref(),
             mfg_unlocker: mfg_unlocker.as_deref(),
             fsr_path: fsr_path.as_deref(),
             shader_replace: shader_replace.as_deref(),
+            frame_rate: frame_rate.as_deref(),
         },
     )
 }
@@ -161,6 +177,20 @@ pub fn spec_in(
     ));
     if settings.larp.quiet_logs {
         env.push((meta.log_level_env.to_string(), "warn".to_string()));
+    }
+    if !user_set(inherited.game_dir)
+        && let Some(game_root) =
+            crate::settings::resolve_game_root(&game, settings.game_dir.as_deref())
+    {
+        env.push((
+            meta.game_dir_env.to_string(),
+            game_root.display().to_string(),
+        ));
+    }
+    if !user_set(inherited.frame_rate)
+        && let Some(rate) = settings.port_frame_rate_high(port.id())
+    {
+        env.push((meta.frame_rate_env.to_string(), rate.to_string()));
     }
 
     let exe_dir = ports::exe_dir(port, home);
@@ -320,6 +350,10 @@ mod tests {
             find_env(&d, "DARNER_CACHE_DIR"),
             Some(darner_home.join("cache").to_string_lossy().as_ref())
         );
+        assert_eq!(
+            find_env(&d, "DARNER_GAME_DIR"),
+            Some(settings.game_dir.as_ref().unwrap().to_string_lossy().as_ref())
+        );
         assert_eq!(find_env(&d, "DARNER_DISPLAY_MODE"), Some("windowed"));
         assert_eq!(find_env(&d, "DARNER_LOG"), Some("warn"));
         assert_eq!(
@@ -352,6 +386,33 @@ mod tests {
             .expect("minixs spec");
         assert_eq!(mx.program, minixs_home.join("MiniXS.exe"));
         assert_eq!(find_env(&mx, "LARP_DATA_DIR"), Some(shared.to_string_lossy().as_ref()));
+        assert_eq!(
+            find_env(&mx, "LARP_GAME_DIR"),
+            Some(settings.game_dir.as_ref().unwrap().to_string_lossy().as_ref())
+        );
+        // Port 120/240 FPS caps pass per-port env vars and leave other ports alone.
+        settings.set_port_frame_rate_high("darner", Some(120));
+        settings.set_port_frame_rate_high("minixs", Some(240));
+        let d_fps = spec_in(PortId::Darner, &settings, &darner_home, Some(&shared), &Inherited::default())
+            .expect("darner 120");
+        assert_eq!(find_env(&d_fps, "DARNER_FRAME_RATE"), Some("120"));
+        let la_fps = spec_in(PortId::LarpAmd, &settings, &larp_amd_home, Some(&shared), &Inherited::default())
+            .expect("larp-amd no cap");
+        assert_eq!(find_env(&la_fps, "LARP_FRAME_RATE"), None);
+        let mx_fps = spec_in(PortId::MiniXs, &settings, &minixs_home, Some(&shared), &Inherited::default())
+            .expect("minixs 240");
+        assert_eq!(find_env(&mx_fps, "LARP_FRAME_RATE"), Some("240"));
+        // User-set GAME_DIR and FRAME_RATE in environment are never overwritten.
+        let mine = std::ffi::OsStr::new("custom");
+        let inherited = Inherited {
+            game_dir: Some(mine),
+            frame_rate: Some(mine),
+            ..Default::default()
+        };
+        let d_user = spec_in(PortId::Darner, &settings, &darner_home, Some(&shared), &inherited)
+            .expect("darner inherited");
+        assert_eq!(find_env(&d_user, "DARNER_GAME_DIR"), None);
+        assert_eq!(find_env(&d_user, "DARNER_FRAME_RATE"), None);
         assert_eq!(
             find_env(&mx, "LARP_MFG_UNLOCKER"),
             Some(

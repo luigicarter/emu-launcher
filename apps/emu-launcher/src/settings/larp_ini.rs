@@ -424,19 +424,23 @@ pub fn title_id_from_config(text: &str) -> Option<String> {
     Some(format!("{id:08X}"))
 }
 
-/// The `MicrosoftGame.config` beside the game exe (any case of the name).
+/// The `MicrosoftGame.config` beside the game exe (or in its parent folder,
+/// e.g. when the exe sits inside `Files\`), matching any case.
 pub fn game_config_beside(game_exe: &Path) -> Option<PathBuf> {
+    let find_in = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("MicrosoftGame.config")
+            })
+            .map(|entry| entry.path())
+    };
     let dir = game_exe.parent()?;
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .find(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case("MicrosoftGame.config")
-        })
-        .map(|entry| entry.path())
+    find_in(dir).or_else(|| dir.parent().and_then(find_in))
 }
 
 /// Where larp keeps this title's settings file: `<data dir>\<TITLEID>\settings.ini`
