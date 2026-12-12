@@ -121,16 +121,17 @@ pub fn apply_writes(state: &mut TabState, session: &mut IniSession, writes: &[(S
 }
 
 /// Reset to defaults: every option of settings.ini (through the session's
-/// write path, so with the backup) and the launcher's own larp options. No
-/// other launcher field is touched. When the file cannot be written (larp is
-/// running, no file) nothing is reset. Returns how many settings.ini options
-/// changed.
+/// write path, so with the backup), the launcher's own larp options and its
+/// 120 or 240 frame rate cap. No other launcher field is touched. When the
+/// file cannot be written (larp is running, no file) nothing is reset.
+/// Returns how many settings.ini options changed.
 pub fn reset_to_defaults(
     settings: &mut Settings,
     session: &mut IniSession,
 ) -> Result<usize, IniError> {
     let changed = session.reset_all()?;
     settings.larp = LarpOptions::default();
+    settings.larp_frame_rate_high = None;
     Ok(changed)
 }
 
@@ -578,6 +579,7 @@ mod tests {
         Settings {
             close_on_launch: !base.close_on_launch,
             larp_last_check: Some(42),
+            larp_frame_rate_high: Some(120),
             larp: LarpOptions {
                 display: LarpDisplay::Windowed,
                 fps_cap: LarpFpsCap::Fps30,
@@ -617,7 +619,16 @@ mod tests {
             .ini
             .with_file_name(super::super::larp_ini::BACKUP_NAME);
         assert_eq!(std::fs::read_to_string(backup).expect("a backup"), text);
-        // The launcher's larp options are all at their defaults.
+        // The launcher's larp options are all at their defaults, and so is its
+        // 120/240 cap (which was never in the file: no 120 or 240 there).
+        assert_eq!(world.settings.larp_frame_rate_high, None);
+        assert!(
+            reread
+                .get("frame_rate")
+                .is_some_and(|value| value == "default"),
+            "{:?}",
+            reread.get("frame_rate")
+        );
         assert_eq!(world.settings.larp, LarpOptions::default());
         assert_eq!(world.settings.larp.display, LarpDisplay::Borderless);
         assert_eq!(world.settings.larp.profile, LarpProfile::SeriesX);
@@ -626,6 +637,7 @@ mod tests {
         // Nothing else of the launcher moved.
         let mut expected = before;
         expected.larp = LarpOptions::default();
+        expected.larp_frame_rate_high = None;
         assert_eq!(world.settings, expected);
         assert!(world.settings.close_on_launch != Settings::default().close_on_launch);
         assert_eq!(world.settings.larp_last_check, Some(42));

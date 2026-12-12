@@ -326,7 +326,8 @@ fn spec_full(settings: &Settings, inherited: &Inherited<'_>) -> anyhow::Result<L
 /// cache folder, the shared save folder (always, unless the user's own
 /// environment sets `LARP_DATA_DIR`), the AMD build's face fix unless the
 /// package is the standard build or the user chose a wave size, then the
-/// launcher's own options (display mode, quiet logs).
+/// launcher's own options (display mode, quiet logs) and the 120 or 240 frame
+/// rate cap when one is chosen.
 /// The folders beside larp.exe need `program` (larp.exe); without one there
 /// are none.
 fn auto_env(
@@ -372,6 +373,13 @@ fn auto_env(
         inherited.build,
     ));
     env.extend(settings.larp.to_env());
+    // A 120 or 240 cap is not a settings.ini value: it is passed here, after
+    // the launcher's own options and before the user's flags are applied.
+    // (`LARP_FRAME_RATE` is the FPS cap row's, so a stored flag of that name
+    // is never applied and cannot replace it: see `owner_of`.)
+    if let Some(rate) = settings.frame_rate_high() {
+        env.push(("LARP_FRAME_RATE".to_string(), rate.to_string()));
+    }
     env
 }
 
@@ -965,6 +973,85 @@ mod tests {
         }
     }
 
+    /// A 120 or 240 frame rate cap is not a settings.ini value (the file lists
+    /// default, 30, 40 and 60): it is passed as `LARP_FRAME_RATE`, after the
+    /// launcher's own options. Unset, or a stored value that is neither,
+    /// passes nothing.
+    #[test]
+    fn a_120_or_240_cap_is_passed_as_larp_frame_rate_after_the_launchers_options() {
+        let (_dir, mut settings) = larp_fixture();
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let made = spec_with(&settings, None, None, None, None).expect("a larp spec");
+        assert_eq!(made.env, default_larp_env(), "unset: today's environment");
+        settings.larp.quiet_logs = true;
+        for rate in [120u32, 240] {
+            settings.larp_frame_rate_high = Some(rate);
+            let made = spec_with(&settings, None, None, None, None).expect("a larp spec");
+            let mut expected = default_larp_env();
+            expected.push(pair("LARP_LOG", "warn"));
+            expected.push(pair("LARP_FRAME_RATE", &rate.to_string()));
+            assert_eq!(made.env, expected, "{rate}");
+            // The Flags page's "what the launcher passes by itself" has it too.
+            assert!(
+                automatic_env(&settings).contains(&pair("LARP_FRAME_RATE", &rate.to_string())),
+                "{rate}"
+            );
+        }
+        // A value that is neither 120 nor 240 (a hand-edited file) is not passed.
+        for odd in [0u32, 77, 1000] {
+            settings.larp_frame_rate_high = Some(odd);
+            let made = spec_with(&settings, None, None, None, None).expect("a larp spec");
+            assert!(
+                made.env.iter().all(|(key, _)| key != "LARP_FRAME_RATE"),
+                "{odd}"
+            );
+        }
+        // One of larp's own caps in the launcher's (migration-source) field
+        // passes nothing either: that one goes to settings.ini.
+        settings.larp_frame_rate_high = None;
+        settings.larp.fps_cap = LarpFpsCap::Fps60;
+        let made = spec_with(&settings, None, None, None, None).expect("a larp spec");
+        assert!(made.env.iter().all(|(key, _)| key != "LARP_FRAME_RATE"));
+    }
+
+    /// The cap sits before the user's flags, which are applied after it. A
+    /// stored flag named `LARP_FRAME_RATE` is the FPS cap row's variable (see
+    /// `larp_flags::owner_of`): it is never applied, so it neither replaces nor
+    /// strips the launcher's own value.
+    #[test]
+    fn the_frame_rate_cap_comes_before_the_users_flags_and_a_flag_of_that_name_changes_nothing() {
+        let (_dir, mut settings, _root) = flag_settings();
+        settings.larp_frame_rate_high = Some(120);
+        settings
+            .larp_flags
+            .insert("LARP_FRAME_RATE".into(), "30".into());
+        settings
+            .larp_flags
+            .insert("LARP_CONTROLS".into(), "pad".into());
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        let rates: Vec<&str> = made
+            .env
+            .iter()
+            .filter(|(key, _)| key == "LARP_FRAME_RATE")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(rates, ["120"], "the launcher's cap, once, not the flag's");
+        let at = |name: &str| made.env.iter().position(|(key, _)| key == name);
+        assert!(
+            at("LARP_FRAME_RATE") < at("LARP_CONTROLS"),
+            "the flag is applied after the cap: {:?}",
+            made.env
+        );
+        assert_eq!(value_of(&made, "LARP_CONTROLS").as_deref(), Some("pad"));
+        assert_eq!(made.log_header, ["flags you set: LARP_CONTROLS=pad"]);
+        // "Off" for that name does not strip the cap either.
+        settings.larp_flags.remove("LARP_FRAME_RATE");
+        settings.larp_flags_off.insert("LARP_FRAME_RATE".into());
+        let made = spec_full(&settings, &Inherited::default()).expect("a spec");
+        assert_eq!(value_of(&made, "LARP_FRAME_RATE").as_deref(), Some("120"));
+        assert!(made.env_remove.is_empty(), "{:?}", made.env_remove);
+    }
+
     /// The AMD face fix (larp #39) is passed (here: the build is not known),
     /// after the shader and FSR pairs and before the options — unless the
     /// user's own environment sets `LARP_HOST_MAX_WAVE` or `LARP_HOST_WAVE`
@@ -1366,12 +1453,14 @@ mod tests {
         };
         let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
         let made = spec_with(&settings, None, None, None, None).expect("a larp spec");
+        // (The options above name the old Fullscreen: larp has no exclusive
+        // fullscreen, so it is passed as borderless.)
         assert_eq!(
             made.env,
             [
                 pair("LARP_SHADER_REPLACE", &build.display().to_string()),
                 pair("LARP_HOST_MAX_WAVE", "32"),
-                pair("LARP_DISPLAY_MODE", "fullscreen"),
+                pair("LARP_DISPLAY_MODE", "borderless"),
             ]
         );
         assert_eq!(made.args.len(), 3, "the options are not arguments");
@@ -1381,7 +1470,7 @@ mod tests {
         assert_eq!(
             made.env[2..],
             [
-                pair("LARP_DISPLAY_MODE", "fullscreen"),
+                pair("LARP_DISPLAY_MODE", "borderless"),
                 pair("LARP_LOG", "warn")
             ]
         );
@@ -1394,7 +1483,7 @@ mod tests {
             made.env,
             [
                 pair("LARP_HOST_MAX_WAVE", "32"),
-                pair("LARP_DISPLAY_MODE", "fullscreen"),
+                pair("LARP_DISPLAY_MODE", "borderless"),
             ]
         );
         // The command carries them all, and `spec` agrees with `spec`.

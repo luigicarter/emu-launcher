@@ -256,7 +256,7 @@ mod tests {
     #[test]
     fn the_environment_is_the_saves_the_cache_the_display_and_the_runtimes_in_order() {
         let (_dir, mut settings, home) = fixture();
-        settings.larp.display = LarpDisplay::Fullscreen;
+        settings.larp.display = LarpDisplay::Windowed;
         settings.larp.quiet_logs = true;
         for (path, content) in [
             ("dlss/nvngx_dlss.dll", "dlss"),
@@ -273,7 +273,7 @@ mod tests {
             env(&[
                 ("LARP_DATA_DIR", shared().display().to_string()),
                 ("LARP_CACHE_DIR", at("cache")),
-                ("LARP_DISPLAY_MODE", "fullscreen".to_string()),
+                ("LARP_DISPLAY_MODE", "windowed".to_string()),
                 ("LARP_LOG", "warn".to_string()),
                 ("LARP_DLSS_PATH", at("dlss")),
                 ("LARP_STREAMLINE_DIR", at("streamline")),
@@ -426,6 +426,36 @@ mod tests {
                 .all(|(key, _)| key != "LARP_HOST_MAX_WAVE" && key != "LARP_SHADER_REPLACE")
         );
         assert!(made.env_remove.is_empty(), "no variable is taken away");
+    }
+
+    /// VODKA follows larp's display options: windowed or borderless, and the
+    /// old stored "Fullscreen" (larp has no exclusive fullscreen) is borderless.
+    #[test]
+    fn the_display_mode_follows_the_larp_options() {
+        let (_dir, mut settings, home) = fixture();
+        for (display, expected) in [
+            (LarpDisplay::Borderless, "borderless"),
+            (LarpDisplay::Fullscreen, "borderless"),
+            (LarpDisplay::Windowed, "windowed"),
+        ] {
+            settings.larp.display = display;
+            let made = spec_of(&settings, &home).expect("a spec");
+            let mode = made
+                .env
+                .iter()
+                .find(|(key, _)| key == "LARP_DISPLAY_MODE")
+                .map(|(_, value)| value.as_str());
+            assert_eq!(mode, Some(expected), "{display:?}");
+        }
+    }
+
+    /// The 120 and 240 caps are larp's: the VODKA launch does not pass them.
+    #[test]
+    fn the_larp_frame_rate_cap_is_not_passed_to_vodka() {
+        let (_dir, mut settings, home) = fixture();
+        settings.larp_frame_rate_high = Some(120);
+        let made = spec_of(&settings, &home).expect("a spec");
+        assert!(made.env.iter().all(|(key, _)| key != "LARP_FRAME_RATE"));
     }
 
     #[test]

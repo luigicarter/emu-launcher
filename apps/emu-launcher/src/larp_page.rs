@@ -122,6 +122,14 @@ fn nv_modal(ctx: &egui::Context, gate: &LaunchGate, mb: u32) -> Option<Button> {
     pressed
 }
 
+/// The note on the Launch tab for a keyboard without arrow keys, which cannot
+/// move through larp's in-game menu.
+pub const NO_ARROW_KEYS_NOTE: &str =
+    "No arrow keys for the in-game menu (F10)? Every option it has is in Settings → Game settings.";
+
+/// The button under that note.
+pub const OPEN_GAME_SETTINGS: &str = "Open Game settings";
+
 /// The line while a source build's runtime is being copied.
 pub const RUNTIME_COPYING: &str = "Copying D3D12, FSR and DLSS from the installed larp…";
 
@@ -684,6 +692,7 @@ impl LarpPage {
             save |= self.saves_row(ui, settings);
         });
 
+        let mut open_game_settings = false;
         style::card(ui, &larp_ui::graphics_heading(card), |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             save |= larp_ui::graphics_options(
@@ -695,7 +704,18 @@ impl LarpPage {
                 nvidia,
                 larp_ui::Part::Graphics,
             );
+            // Every option of the in-game menu is on the Settings tab too, for
+            // a keyboard that cannot move through the menu.
+            style::divider(ui);
+            style::note(ui, NO_ARROW_KEYS_NOTE, Tone::Muted);
+            if style::small_button(ui, OPEN_GAME_SETTINGS).clicked() {
+                open_game_settings = true;
+            }
         });
+        if open_game_settings {
+            self.sub = SubTab::Settings;
+            self.settings_tab = SettingsTab::Game;
+        }
 
         style::card(ui, "Memory", |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -1389,6 +1409,89 @@ mod tests {
             !text.contains("Reset to defaults") && !text.contains("Updates"),
             "{text}"
         );
+    }
+
+    /// The Launch tab tells a keyboard without arrow keys that every option of
+    /// the in-game menu is in Settings → Game settings, and its button goes
+    /// there.
+    #[test]
+    fn the_launch_tab_points_a_keyboard_without_arrow_keys_at_game_settings() {
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Pos2, egui::Vec2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => {
+                    out.push((text.galley.text().to_string(), text.pos, text.galley.size()))
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| collect(shape, out))
+                }
+                _ => {}
+            }
+        }
+        let (_dir, mut settings) = fixture();
+        let adapters = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        let mut page = LarpPage::new();
+        let text = drawn(&mut page, &mut settings, &adapters);
+        assert!(text.contains(NO_ARROW_KEYS_NOTE), "{text}");
+        assert!(text.lines().any(|l| l == "Open Game settings"), "{text}");
+        // The FPS row beside it offers 120 and 240.
+        assert!(text.lines().any(|l| l == "FPS cap"), "{text}");
+        for label in ["120", "240"] {
+            assert!(text.lines().any(|l| l == label), "{label}: {text}");
+        }
+        assert_eq!(
+            NO_ARROW_KEYS_NOTE,
+            "No arrow keys for the in-game menu (F10)? Every option it has is in Settings → Game settings."
+        );
+        // A click on the button: Settings, with the Game settings tab (not the
+        // Flags one the page was left on).
+        page.settings_tab = SettingsTab::Flags;
+        let ctx = egui::Context::default();
+        let mut pass = |page: &mut LarpPage, events: Vec<egui::Event>| {
+            page.setup.nv.pretend_reading(settings.resolved_larp_exe());
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    page.show(ui, &mut settings, &adapters, true);
+                },
+            );
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+        pass(&mut page, Vec::new());
+        let texts = pass(&mut page, Vec::new());
+        let (_, at, size) = texts
+            .iter()
+            .find(|(text, _, _)| text == "Open Game settings")
+            .expect("the button");
+        let pos = *at + *size / 2.0;
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        assert_eq!(page.sub, SubTab::Launch);
+        pass(
+            &mut page,
+            vec![egui::Event::PointerMoved(pos), press(true), press(false)],
+        );
+        assert_eq!(page.sub, SubTab::Settings);
+        assert_eq!(page.settings_tab, SettingsTab::Game);
+        // And the page now draws Game settings, not the Launch tab.
+        let text = pass(&mut page, Vec::new())
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.lines().any(|l| l == "Game settings"), "{text}");
+        assert!(!text.contains(NO_ARROW_KEYS_NOTE), "{text}");
     }
 
     #[test]

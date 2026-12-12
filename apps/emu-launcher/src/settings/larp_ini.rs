@@ -1481,6 +1481,47 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&world.ini).expect("read"), new);
     }
 
+    /// 120 and 240 are the launcher's own caps (passed as `LARP_FRAME_RATE`),
+    /// not settings.ini values: the migration moves larp's own four caps into
+    /// the file and never these, and the file would refuse them anyway.
+    #[test]
+    fn the_migration_never_writes_a_120_or_240_cap_into_the_file() {
+        // Nothing the launcher can migrate is 120 or 240.
+        for cap in LarpFpsCap::ALL {
+            let options = LarpOptions {
+                fps_cap: cap,
+                ..Default::default()
+            };
+            for (key, value) in launcher_values_to_migrate(&options) {
+                assert!(value != "120" && value != "240", "{key} = {value}");
+            }
+        }
+        // A tick with a high cap set migrates the 60 of the launcher's own
+        // field and leaves the high cap where it is, out of the file.
+        let text = fixture("\n");
+        let mut world = world(Some(&text));
+        world.settings.larp = user_values();
+        world.settings.larp_frame_rate_high = Some(240);
+        let mut session = session_for(&world);
+        let none = || Vec::new();
+        assert!(session.tick(Instant::now(), &mut world.settings, false, &none));
+        assert_eq!(world.settings.larp_frame_rate_high, Some(240));
+        let new = std::fs::read_to_string(&world.ini).expect("read");
+        assert_eq!(LarpIni::parse(&new).get("frame_rate"), Some("60"));
+        assert!(
+            !new.lines()
+                .any(|line| line.trim_start().starts_with("frame_rate")
+                    && (line.contains("120") || line.contains("240"))),
+            "{new}"
+        );
+        // The file refuses them when asked.
+        let mut ini = LarpIni::parse(&text);
+        for value in ["120", "240"] {
+            assert!(ini.set("frame_rate", value).is_err(), "{value}");
+        }
+        assert_eq!(ini.get("frame_rate"), Some("default"));
+    }
+
     #[test]
     fn migration_waits_for_the_file_and_for_larp_to_stop() {
         // No settings.ini yet: the launcher values stay, and no file appears.

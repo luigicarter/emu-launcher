@@ -457,7 +457,7 @@ pub const MANAGED: [Managed; 8] = [
     Managed {
         name: "LARP_DISPLAY_MODE",
         summary: "From Display on the Launch tab.",
-        hint: "windowed, borderless or fullscreen",
+        hint: "windowed or borderless (larp has no exclusive fullscreen)",
     },
     Managed {
         name: "LARP_LOG",

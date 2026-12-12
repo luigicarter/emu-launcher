@@ -28,34 +28,57 @@ pub enum Adapter {
     Luid(u64),
 }
 
-/// How larp's window starts (`LARP_DISPLAY_MODE`). Always passed.
+/// How larp's window starts (`LARP_DISPLAY_MODE`). Always passed. larp has two
+/// modes: `windowed` and `borderless` (which covers the whole screen). It
+/// accepts `fullscreen` and `exclusive` too but treats them as borderless, so
+/// there is no exclusive fullscreen to offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LarpDisplay {
     #[default]
     Borderless,
-    /// Exclusive fullscreen; larp falls back to borderless where it cannot.
+    /// What earlier launchers stored for their "Fullscreen" choice. Kept only
+    /// so an old settings.toml still loads: it is shown and passed as
+    /// borderless ([`LarpDisplay::normalized`]).
     Fullscreen,
     Windowed,
 }
 
 impl LarpDisplay {
-    pub const ALL: [LarpDisplay; 3] = [
-        LarpDisplay::Borderless,
-        LarpDisplay::Fullscreen,
-        LarpDisplay::Windowed,
-    ];
+    /// The choices the Display row offers.
+    pub const ALL: [LarpDisplay; 2] = [LarpDisplay::Borderless, LarpDisplay::Windowed];
+
+    /// The mode this really is: the old Fullscreen is Borderless.
+    pub fn normalized(self) -> LarpDisplay {
+        match self {
+            LarpDisplay::Fullscreen => LarpDisplay::Borderless,
+            other => other,
+        }
+    }
 
     pub fn label(self) -> &'static str {
-        match self {
-            LarpDisplay::Borderless => "Borderless",
-            LarpDisplay::Fullscreen => "Fullscreen",
+        match self.normalized() {
             LarpDisplay::Windowed => "Windowed",
+            _ => "Borderless fullscreen",
+        }
+    }
+
+    /// The value of `LARP_DISPLAY_MODE`.
+    pub fn env_value(self) -> &'static str {
+        match self.normalized() {
+            LarpDisplay::Windowed => "windowed",
+            _ => "borderless",
         }
     }
 }
 
+/// The caps above 60 the launcher offers on its own ([`Settings::larp_frame_rate_high`]).
+/// larp's settings.ini lists only `default`, 30, 40 and 60 for `frame_rate`,
+/// so these never go there: the launch passes `LARP_FRAME_RATE` instead.
+pub const HIGH_FPS_CAPS: [u32; 2] = [120, 240];
+
 /// larp's frame-rate cap (`LARP_FRAME_RATE`); the game's own offers 30, 40
-/// and 60.
+/// and 60 (and settings.ini's `frame_rate` takes only those, see
+/// [`HIGH_FPS_CAPS`] for the rest).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LarpFpsCap {
     /// Nothing is passed: larp's own menu (F10) decides.
@@ -433,14 +456,7 @@ impl LarpOptions {
     pub fn to_env(&self) -> Vec<(String, String)> {
         let mut env: Vec<(String, String)> = Vec::new();
         let mut set = |key: &str, value: &str| env.push((key.to_string(), value.to_string()));
-        set(
-            "LARP_DISPLAY_MODE",
-            match self.display {
-                LarpDisplay::Borderless => "borderless",
-                LarpDisplay::Fullscreen => "fullscreen",
-                LarpDisplay::Windowed => "windowed",
-            },
-        );
+        set("LARP_DISPLAY_MODE", self.display.env_value());
         if self.quiet_logs {
             set("LARP_LOG", "warn");
         }
@@ -643,6 +659,13 @@ pub struct Settings {
     pub saves_merge_backup: Option<String>,
     /// The one-time note about the merge was dismissed.
     pub saves_note_seen: bool,
+    /// A frame-rate cap of 120 or 240 for larp ([`HIGH_FPS_CAPS`]). settings.ini
+    /// cannot hold these, so a launch with one set passes it as
+    /// `LARP_FRAME_RATE`, which wins over the file's cap (and the in-game one).
+    /// `None`: the cap is the settings.ini's. Read through
+    /// [`Settings::frame_rate_high`].
+    #[serde(default)]
+    pub larp_frame_rate_high: Option<u32>,
     /// Flags the user chose not to pass at all (`LARP_*` names), even when the
     /// launcher or its own environment would (Settings -> Flags). An array, so
     /// it comes before the tables below in settings.toml.
@@ -685,6 +708,7 @@ impl Default for Settings {
             saves_merged_from: None,
             saves_merge_backup: None,
             saves_note_seen: false,
+            larp_frame_rate_high: None,
             larp_flags_off: BTreeSet::new(),
             larp_flags: BTreeMap::new(),
             larp: LarpOptions::default(),
@@ -905,6 +929,13 @@ impl Settings {
     /// larp's home: the chosen install folder, else [`larp_home`].
     pub fn larp_home_dir(&self) -> PathBuf {
         self.larp_home.clone().unwrap_or_else(larp_home)
+    }
+
+    /// The 120 or 240 cap to pass as `LARP_FRAME_RATE`, when one is set: a
+    /// stored value that is neither (a hand-edited file) counts as none.
+    pub fn frame_rate_high(&self) -> Option<u32> {
+        self.larp_frame_rate_high
+            .filter(|rate| HIGH_FPS_CAPS.contains(rate))
     }
 
     /// VODKA's home: the chosen install folder, else [`vodka_home`].
@@ -1407,6 +1438,7 @@ mod tests {
             saves_merged_from: Some(r"D:\Tools\larp\data".to_string()),
             saves_merge_backup: Some(r"D:\Backups\saves-x.zip".to_string()),
             saves_note_seen: true,
+            larp_frame_rate_high: Some(120),
             larp_flags_off: ["LARP_HOST_MAX_WAVE".to_string()].into(),
             larp_flags: [
                 ("LARP_PIPELINE_WAIT_MS".to_string(), "8".to_string()),
@@ -2006,6 +2038,97 @@ larp_auto_check = false
         assert!(!vodka_home().exists(), "the test home is never made");
     }
 
+    /// larp has two display modes, windowed and borderless: the row offers just
+    /// those, and the "Fullscreen" an earlier launcher stored (there is no
+    /// exclusive fullscreen) still loads, and is shown and passed as borderless.
+    #[test]
+    fn the_display_row_has_two_modes_and_an_old_fullscreen_is_borderless() {
+        assert_eq!(
+            LarpDisplay::ALL,
+            [LarpDisplay::Borderless, LarpDisplay::Windowed]
+        );
+        let labels: Vec<&str> = LarpDisplay::ALL.iter().map(|d| d.label()).collect();
+        assert_eq!(labels, ["Borderless fullscreen", "Windowed"]);
+        let env = |display: &str| -> Vec<(String, String)> {
+            toml::from_str::<Settings>(&format!(
+                "[larp]\ndisplay = '{display}'\nquiet_logs = true\n"
+            ))
+            .expect("an old settings file loads")
+            .larp
+            .to_env()
+        };
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        // The old file's value loads as it was stored, and means borderless.
+        let old: Settings =
+            toml::from_str("[larp]\ndisplay = 'Fullscreen'\n").expect("an old settings file loads");
+        assert_eq!(old.larp.display, LarpDisplay::Fullscreen);
+        assert_eq!(old.larp.display.normalized(), LarpDisplay::Borderless);
+        assert_eq!(old.larp.display.label(), "Borderless fullscreen");
+        assert_eq!(
+            env("Fullscreen"),
+            [
+                pair("LARP_DISPLAY_MODE", "borderless"),
+                pair("LARP_LOG", "warn")
+            ]
+        );
+        assert_eq!(
+            env("Borderless"),
+            [
+                pair("LARP_DISPLAY_MODE", "borderless"),
+                pair("LARP_LOG", "warn")
+            ]
+        );
+        assert_eq!(
+            env("Windowed"),
+            [
+                pair("LARP_DISPLAY_MODE", "windowed"),
+                pair("LARP_LOG", "warn")
+            ]
+        );
+        // Nothing passes "fullscreen" any more.
+        for display in [
+            LarpDisplay::Borderless,
+            LarpDisplay::Fullscreen,
+            LarpDisplay::Windowed,
+        ] {
+            assert!(matches!(display.env_value(), "borderless" | "windowed"));
+        }
+    }
+
+    /// The 120/240 frame rate cap is optional in settings.toml (a file from
+    /// before it loads with none), survives TOML, and only 120 and 240 count.
+    #[test]
+    fn the_high_frame_rate_cap_is_optional_in_settings_toml() {
+        let old: Settings =
+            toml::from_str("larp_last_check = 1796502981\n\n[larp]\nquiet_logs = true\n")
+                .expect("parses");
+        assert_eq!(old.larp_frame_rate_high, None);
+        assert_eq!(old.frame_rate_high(), None);
+        assert!(old.larp.quiet_logs);
+        let empty: Settings = toml::from_str("").expect("parses");
+        assert_eq!(empty.larp_frame_rate_high, None);
+        // Unset, it is not written.
+        let text = toml::to_string(&Settings::default()).expect("serializes");
+        assert!(!text.contains("larp_frame_rate_high"), "{text}");
+        // Only 120 and 240 are caps; any other stored number reads as none.
+        for (value, cap) in [(120, Some(120)), (240, Some(240)), (77, None), (0, None)] {
+            let loaded: Settings =
+                toml::from_str(&format!("larp_frame_rate_high = {value}\n")).expect("parses");
+            assert_eq!(loaded.larp_frame_rate_high, Some(value));
+            assert_eq!(loaded.frame_rate_high(), cap, "{value}");
+        }
+        // Set, it survives TOML beside the tables that follow it.
+        let set = Settings {
+            larp_frame_rate_high: Some(240),
+            larp_flags: [("LARP_CONTROLS".to_string(), "pad".to_string())].into(),
+            ..Default::default()
+        };
+        let text = toml::to_string(&set).expect("serializes");
+        assert!(text.contains("larp_frame_rate_high = 240"), "{text}");
+        assert_eq!(toml::from_str::<Settings>(&text).expect("parses"), set);
+        assert_eq!(HIGH_FPS_CAPS, [120, 240]);
+    }
+
     /// The clone is the chosen folder, else the one above larp.exe, else
     /// larp's home when that is a clone (a temp home, never a real folder).
     #[test]
@@ -2062,10 +2185,11 @@ larp_auto_check = false
             LarpOptions::default().to_env(),
             of(&[("LARP_DISPLAY_MODE", "borderless")])
         );
-        // Every value of the display mode.
+        // Every value of the display mode (the old Fullscreen is borderless:
+        // larp has no exclusive fullscreen).
         for (display, text) in [
             (LarpDisplay::Borderless, "borderless"),
-            (LarpDisplay::Fullscreen, "fullscreen"),
+            (LarpDisplay::Fullscreen, "borderless"),
             (LarpDisplay::Windowed, "windowed"),
         ] {
             let options = LarpOptions {
@@ -2097,7 +2221,7 @@ larp_auto_check = false
         };
         assert_eq!(
             all.to_env(),
-            of(&[("LARP_DISPLAY_MODE", "fullscreen"), ("LARP_LOG", "warn")])
+            of(&[("LARP_DISPLAY_MODE", "borderless"), ("LARP_LOG", "warn")])
         );
         // The face fix is not an option: the launch adds it (launch.rs).
         assert!(all.to_env().iter().all(|(key, _)| !matches!(

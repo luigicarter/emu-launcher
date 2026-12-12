@@ -337,6 +337,63 @@ pub fn ini_edits(before: &LarpOptions, after: &LarpOptions) -> Vec<(&'static str
     edits
 }
 
+/// A choice of the FPS cap row: larp's own caps (written to settings.ini) and
+/// the two the launcher adds, which settings.ini cannot hold and the launch
+/// passes as `LARP_FRAME_RATE` ([`Settings::larp_frame_rate_high`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpsChoice {
+    Cap(LarpFpsCap),
+    Fps120,
+    Fps240,
+}
+
+impl FpsChoice {
+    /// The choices in the row, in order.
+    pub const ALL: [FpsChoice; 6] = [
+        FpsChoice::Cap(LarpFpsCap::GameDefault),
+        FpsChoice::Cap(LarpFpsCap::Fps30),
+        FpsChoice::Cap(LarpFpsCap::Fps40),
+        FpsChoice::Cap(LarpFpsCap::Fps60),
+        FpsChoice::Fps120,
+        FpsChoice::Fps240,
+    ];
+
+    /// What the row shows: the launcher's 120 or 240 whenever one is set,
+    /// whatever settings.ini holds, else the file's cap.
+    pub fn of(cap: LarpFpsCap, high: Option<u32>) -> FpsChoice {
+        match high {
+            Some(120) => FpsChoice::Fps120,
+            Some(240) => FpsChoice::Fps240,
+            _ => FpsChoice::Cap(cap),
+        }
+    }
+
+    /// The 120 or 240 this choice stores in the launcher's settings (`None`
+    /// for a cap of larp's own, which clears it).
+    pub fn high(self) -> Option<u32> {
+        match self {
+            FpsChoice::Cap(_) => None,
+            FpsChoice::Fps120 => Some(120),
+            FpsChoice::Fps240 => Some(240),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FpsChoice::Cap(cap) => cap.label(),
+            FpsChoice::Fps120 => "120",
+            FpsChoice::Fps240 => "240",
+        }
+    }
+}
+
+/// What the Display row says under it.
+pub const DISPLAY_HINT: &str = "larp has no exclusive fullscreen: Borderless covers the whole screen. It applies when the game starts.";
+
+/// What the FPS cap row says while 120 or 240 is chosen.
+pub const FPS_HIGH_HINT: &str =
+    "120 and 240 are set when the game starts and win over the in-game cap (F10).";
+
 /// Which group of rows [`options`] draws: the Graphics rows (display, frame
 /// rate, upscaler, frame generation, Reflex) or the Memory rows (profile,
 /// textures, quiet logs).
@@ -357,6 +414,11 @@ pub struct Edits {
     /// The DLSS preset row was clicked: the new state of the user's
     /// `LARP_DLSS_PRESET` flag (see [`DLSS_PRESET_FLAG`]).
     pub dlss_preset: Option<FlagState>,
+    /// The FPS cap row was changed: the new value of
+    /// [`Settings::larp_frame_rate_high`] (`Some(Some(120))` for 120,
+    /// `Some(None)` for one of larp's own caps). Nothing of 120 or 240 is ever
+    /// in [`Edits::ini`].
+    pub frame_rate_high: Option<Option<u32>>,
 }
 
 /// Draws larp's options. Display, the profile and quiet logs are the
@@ -379,6 +441,12 @@ pub struct Edits {
 /// `LARP_DLSS_PRESET` flag (not a setting of its own): `preset` is the flag's
 /// state now, and a click is returned in [`Edits::dlss_preset`] for the caller
 /// to store (see [`graphics_options`]).
+///
+/// The FPS cap row is a view over `frame_rate_high` (the launcher's 120 or 240,
+/// [`Settings::frame_rate_high`]) and settings.ini's `frame_rate`: with a high
+/// cap set the row shows it; a pick of 120 or 240 is returned in
+/// [`Edits::frame_rate_high`] and writes nothing to the file; a pick of one
+/// of larp's own caps clears it and is written to the file as before.
 #[allow(clippy::too_many_arguments)]
 pub fn options(
     ui: &mut egui::Ui,
@@ -389,9 +457,11 @@ pub fn options(
     compact: bool,
     part: Part,
     preset: &FlagState,
+    frame_rate_high: Option<u32>,
 ) -> Edits {
     let mut changed = false;
     let mut dlss_edit = None;
+    let mut high_edit = None;
     let before = effective(options, file.ini);
     let mut view = before;
     let editable = file.editable();
@@ -402,27 +472,51 @@ pub fn options(
         let ui = &mut *ui;
         if part == Part::Graphics {
             style::row(ui, "Display", |ui| {
-                changed |= choice(
-                    ui,
-                    "larp-display",
-                    compact,
-                    &mut options.display,
-                    &LarpDisplay::ALL,
-                    LarpDisplay::label,
-                );
+                ui.vertical(|ui| {
+                    // An old settings.toml's "Fullscreen" shows as Borderless.
+                    let mut shown = options.display.normalized();
+                    if choice(
+                        ui,
+                        "larp-display",
+                        compact,
+                        &mut shown,
+                        &LarpDisplay::ALL,
+                        LarpDisplay::label,
+                    ) {
+                        options.display = shown;
+                        changed = true;
+                    }
+                    hint(ui, DISPLAY_HINT);
+                });
             });
             style::divider(ui);
 
             style::row(ui, "FPS cap", |ui| {
-                ui.add_enabled_ui(editable, |ui| {
-                    choice(
-                        ui,
-                        "larp-fps",
-                        compact,
-                        &mut view.fps_cap,
-                        &LarpFpsCap::ALL,
-                        LarpFpsCap::label,
-                    )
+                ui.vertical(|ui| {
+                    let shown = FpsChoice::of(view.fps_cap, frame_rate_high);
+                    let mut picked = shown;
+                    ui.add_enabled_ui(editable, |ui| {
+                        choice(
+                            ui,
+                            "larp-fps",
+                            compact,
+                            &mut picked,
+                            &FpsChoice::ALL,
+                            FpsChoice::label,
+                        )
+                    });
+                    if picked != shown {
+                        high_edit = Some(picked.high());
+                        // One of larp's own caps goes to settings.ini (when it
+                        // differs from what the file holds); 120 and 240 do
+                        // not touch the file.
+                        if let FpsChoice::Cap(cap) = picked {
+                            view.fps_cap = cap;
+                        }
+                    }
+                    if picked.high().is_some() {
+                        hint(ui, FPS_HIGH_HINT);
+                    }
                 });
             });
             style::divider(ui);
@@ -605,6 +699,7 @@ pub fn options(
             Vec::new()
         },
         dlss_preset: dlss_edit,
+        frame_rate_high: high_edit,
     }
 }
 
@@ -724,6 +819,7 @@ pub fn graphics_options(
         larp_running: session.busy(),
     };
     let preset = flags::state_of(settings, DLSS_PRESET_FLAG);
+    let high = settings.frame_rate_high();
     let edits = options(
         ui,
         &mut settings.larp,
@@ -733,8 +829,15 @@ pub fn graphics_options(
         false,
         part,
         &preset,
+        high,
     );
     save |= edits.launcher;
+    if let Some(high) = edits.frame_rate_high
+        && settings.larp_frame_rate_high != high
+    {
+        settings.larp_frame_rate_high = high;
+        save = true;
+    }
     if let Some(state) = edits.dlss_preset {
         save |= flags::set_state(settings, DLSS_PRESET_FLAG, state);
     }
@@ -983,6 +1086,7 @@ mod tests {
                     compact,
                     Part::Graphics,
                     &preset,
+                    None,
                 );
                 changed = edits.launcher || !edits.ini.is_empty() || edits.dlss_preset.is_some();
             });
@@ -1044,6 +1148,7 @@ mod tests {
                 false,
                 Part::Graphics,
                 preset,
+                None,
             );
             options(
                 ui,
@@ -1054,6 +1159,7 @@ mod tests {
                 false,
                 Part::Memory,
                 preset,
+                None,
             );
         });
         output.textures_delta.clear();
@@ -1466,6 +1572,7 @@ mod tests {
                         false,
                         Part::Graphics,
                         preset,
+                        None,
                     );
                 },
             );
@@ -1692,6 +1799,376 @@ mod tests {
         assert!(
             text.contains("DLSS needs an NVIDIA card; the card in use is not one."),
             "{text}"
+        );
+    }
+
+    // -- the 120 and 240 caps ---------------------------------------------------
+
+    /// One pass of the FPS row (the Graphics part) over `ini`, with the
+    /// launcher's `high` cap and the pointer's `events`; its edits and every
+    /// text drawn, with where it is.
+    fn fps_pass(
+        ctx: &egui::Context,
+        ini: &LarpIni,
+        high: Option<u32>,
+        events: Vec<egui::Event>,
+    ) -> (Edits, Vec<(String, egui::Pos2, egui::Vec2)>) {
+        row_pass(ctx, &mut LarpOptions::default(), ini, high, events)
+    }
+
+    /// [`fps_pass`] over the launcher's own `saved` options.
+    fn row_pass(
+        ctx: &egui::Context,
+        saved: &mut LarpOptions,
+        ini: &LarpIni,
+        high: Option<u32>,
+        events: Vec<egui::Event>,
+    ) -> (Edits, Vec<(String, egui::Pos2, egui::Vec2)>) {
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Pos2, egui::Vec2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => {
+                    out.push((text.galley.text().to_string(), text.pos, text.galley.size()))
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| collect(shape, out))
+                }
+                _ => {}
+            }
+        }
+        let file = IniView {
+            ini: Some(ini),
+            larp_running: false,
+        };
+        let mut edits = Edits::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                edits = options(
+                    ui,
+                    saved,
+                    file,
+                    Some(GpuVendor::Nvidia),
+                    Some(true),
+                    false,
+                    Part::Graphics,
+                    &FlagState::Default,
+                    high,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        (edits, texts)
+    }
+
+    /// The Display row offers Borderless fullscreen and Windowed and nothing
+    /// else, says what larp does (there is no exclusive fullscreen), shows an
+    /// old settings.toml's "Fullscreen" as Borderless, and a pick is the
+    /// launcher's own setting (no settings.ini edit).
+    #[test]
+    fn the_display_row_has_two_choices_and_a_hint_and_picks_are_the_launchers() {
+        let ini = LarpIni::parse(&ini_text("default", "default", "default", "default"));
+        let ctx = egui::Context::default();
+        let mut saved = LarpOptions {
+            display: LarpDisplay::Fullscreen,
+            ..Default::default()
+        };
+        row_pass(&ctx, &mut saved, &ini, None, Vec::new());
+        let (_, texts) = row_pass(&ctx, &mut saved, &ini, None, Vec::new());
+        let row_y = texts
+            .iter()
+            .find(|(text, _, _)| text == "Display")
+            .expect("the row")
+            .1
+            .y;
+        let on_row: Vec<&str> = texts
+            .iter()
+            .filter(|(_, pos, _)| (pos.y - row_y).abs() < 3.0)
+            .map(|(text, _, _)| text.as_str())
+            .collect();
+        assert_eq!(on_row, ["Display", "Borderless fullscreen", "Windowed"]);
+        assert!(!texts.iter().any(|(text, _, _)| text == "Fullscreen"));
+        assert!(texts.iter().any(|(text, _, _)| text == DISPLAY_HINT));
+        assert_eq!(
+            DISPLAY_HINT,
+            "larp has no exclusive fullscreen: Borderless covers the whole screen. It applies when the game starts."
+        );
+        // The old Fullscreen already shows as Borderless: clicking Borderless
+        // changes nothing.
+        let events = click_in_row(&texts, "Borderless fullscreen", "Display");
+        let (edits, _) = row_pass(&ctx, &mut saved, &ini, None, events);
+        assert!(!edits.launcher, "it was already the selected one");
+        assert_eq!(saved.display, LarpDisplay::Fullscreen, "left as stored");
+        // Windowed: the launcher's setting changes, nothing goes to the file.
+        row_pass(&ctx, &mut saved, &ini, None, Vec::new());
+        let (_, texts) = row_pass(&ctx, &mut saved, &ini, None, Vec::new());
+        let events = click_in_row(&texts, "Windowed", "Display");
+        let (edits, _) = row_pass(&ctx, &mut saved, &ini, None, events);
+        assert!(edits.launcher, "settings.toml has to be saved");
+        assert!(edits.ini.is_empty() && edits.frame_rate_high.is_none());
+        assert_eq!(saved.display, LarpDisplay::Windowed);
+        assert_eq!(saved.to_env()[0].1, "windowed");
+        // Back to Borderless.
+        row_pass(&ctx, &mut saved, &ini, None, Vec::new());
+        let (_, texts) = row_pass(&ctx, &mut saved, &ini, None, Vec::new());
+        let events = click_in_row(&texts, "Borderless fullscreen", "Display");
+        let (edits, _) = row_pass(&ctx, &mut saved, &ini, None, events);
+        assert!(edits.launcher);
+        assert_eq!(saved.display, LarpDisplay::Borderless);
+        assert_eq!(saved.to_env()[0].1, "borderless");
+    }
+
+    /// The pointer pressed and released on the middle of the `label` that sits
+    /// on the same line as the FPS row's `anchor` text.
+    fn click_in_row(
+        texts: &[(String, egui::Pos2, egui::Vec2)],
+        label: &str,
+        anchor: &str,
+    ) -> Vec<egui::Event> {
+        let row_y = texts
+            .iter()
+            .find(|(text, _, _)| text == anchor)
+            .unwrap_or_else(|| panic!("{anchor} in {texts:?}"))
+            .1
+            .y;
+        let (_, at, size) = texts
+            .iter()
+            .find(|(text, pos, _)| text == label && (pos.y - row_y).abs() < 3.0)
+            .unwrap_or_else(|| panic!("{label} in the row of {anchor}: {texts:?}"));
+        let pos = *at + *size / 2.0;
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        vec![egui::Event::PointerMoved(pos), press(true), press(false)]
+    }
+
+    /// The row's choices are larp's four and 120 and 240; only larp's four are
+    /// settings.ini values.
+    #[test]
+    fn the_fps_row_offers_120_and_240_and_the_file_never_gets_them() {
+        let labels: Vec<&str> = FpsChoice::ALL.iter().map(|c| c.label()).collect();
+        assert_eq!(labels, ["Game default", "30", "40", "60", "120", "240"]);
+        let ini = LarpIni::parse(&ini_text("default", "default", "default", "default"));
+        let ctx = egui::Context::default();
+        let (_, texts) = fps_pass(&ctx, &ini, None, Vec::new());
+        for label in &labels {
+            assert!(texts.iter().any(|(text, _, _)| text == label), "{label}");
+        }
+        assert!(
+            !texts.iter().any(|(text, _, _)| text == FPS_HIGH_HINT),
+            "no hint without a high cap"
+        );
+        // The six choices sit on one line, left to right in order, and fit the
+        // row of the standard 980 px window (its value column is about 780 px).
+        let row_y = texts
+            .iter()
+            .find(|(text, _, _)| text == "FPS cap")
+            .expect("the row")
+            .1
+            .y;
+        let spots: Vec<(f32, f32)> = labels
+            .iter()
+            .map(|label| {
+                let (_, at, size) = texts
+                    .iter()
+                    .find(|(text, pos, _)| text == label && (pos.y - row_y).abs() < 3.0)
+                    .unwrap_or_else(|| panic!("{label} on the FPS row: {texts:?}"));
+                (at.x, at.x + size.x)
+            })
+            .collect();
+        assert!(
+            spots.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+            "in order, not overlapping: {spots:?}"
+        );
+        let span = spots[5].1 - spots[0].0;
+        assert!(span < 560.0, "the six choices span {span} px: {spots:?}");
+        // What the row shows: the high cap whenever one is set, whatever the
+        // file holds; a stored value that is neither is not one.
+        assert_eq!(
+            FpsChoice::of(LarpFpsCap::Fps60, Some(120)),
+            FpsChoice::Fps120
+        );
+        assert_eq!(
+            FpsChoice::of(LarpFpsCap::GameDefault, Some(240)),
+            FpsChoice::Fps240
+        );
+        assert_eq!(
+            FpsChoice::of(LarpFpsCap::Fps60, None),
+            FpsChoice::Cap(LarpFpsCap::Fps60)
+        );
+        assert_eq!(
+            FpsChoice::of(LarpFpsCap::Fps60, Some(77)),
+            FpsChoice::Cap(LarpFpsCap::Fps60)
+        );
+        // Only larp's own caps have a settings.ini value.
+        let ini_values: Vec<&str> = LarpFpsCap::ALL.iter().map(|c| c.ini_value()).collect();
+        assert_eq!(ini_values, ["default", "30", "40", "60"]);
+        assert_eq!(
+            FpsChoice::ALL.map(FpsChoice::high),
+            [None, None, None, None, Some(120), Some(240)]
+        );
+        // The file itself refuses them.
+        let mut file = LarpIni::parse(&ini_text("default", "default", "default", "default"));
+        for value in ["120", "240"] {
+            assert!(file.set("frame_rate", value).is_err(), "{value}");
+        }
+        assert_eq!(file.get("frame_rate"), Some("default"));
+    }
+
+    /// Picking 120 stores it in the launcher and edits no file; the hint shows;
+    /// picking 60 afterwards clears it and writes the file as it always did.
+    #[test]
+    fn picking_120_sets_the_high_cap_and_no_ini_edit_and_picking_60_undoes_it() {
+        let ini = LarpIni::parse(&ini_text("default", "default", "default", "default"));
+        let ctx = egui::Context::default();
+        // Lay the row out, then click 120.
+        fps_pass(&ctx, &ini, None, Vec::new());
+        let (_, texts) = fps_pass(&ctx, &ini, None, Vec::new());
+        let events = click_in_row(&texts, "120", "FPS cap");
+        let (edits, _) = fps_pass(&ctx, &ini, None, events);
+        assert_eq!(edits.frame_rate_high, Some(Some(120)));
+        assert!(
+            edits.ini.is_empty(),
+            "nothing for settings.ini: {:?}",
+            edits.ini
+        );
+        assert!(!edits.launcher && edits.dlss_preset.is_none());
+        // With it set the hint is drawn; clicking the current choice again
+        // changes nothing.
+        fps_pass(&ctx, &ini, Some(120), Vec::new());
+        let (_, texts) = fps_pass(&ctx, &ini, Some(120), Vec::new());
+        assert!(
+            texts.iter().any(|(text, _, _)| text == FPS_HIGH_HINT),
+            "{texts:?}"
+        );
+        let events = click_in_row(&texts, "120", "FPS cap");
+        let (again, _) = fps_pass(&ctx, &ini, Some(120), events);
+        assert_eq!(again.frame_rate_high, None);
+        assert!(again.ini.is_empty());
+        // 240 from 120: the other high cap, still no file edit.
+        let events = click_in_row(&texts, "240", "FPS cap");
+        let (edits, _) = fps_pass(&ctx, &ini, Some(120), events);
+        assert_eq!(edits.frame_rate_high, Some(Some(240)));
+        assert!(edits.ini.is_empty());
+        // 60 afterwards: the cap is cleared and the file is written as today.
+        let events = click_in_row(&texts, "60", "FPS cap");
+        let (edits, _) = fps_pass(&ctx, &ini, Some(120), events);
+        assert_eq!(edits.frame_rate_high, Some(None));
+        assert_eq!(edits.ini, [("frame_rate", "60".to_string())]);
+        // When the file already holds 60, only the cap is cleared.
+        let sixty = LarpIni::parse(&ini_text("60", "default", "default", "default"));
+        let ctx = egui::Context::default();
+        fps_pass(&ctx, &sixty, Some(240), Vec::new());
+        let (_, texts) = fps_pass(&ctx, &sixty, Some(240), Vec::new());
+        let events = click_in_row(&texts, "60", "FPS cap");
+        let (edits, _) = fps_pass(&ctx, &sixty, Some(240), events);
+        assert_eq!(edits.frame_rate_high, Some(None));
+        assert!(edits.ini.is_empty(), "{:?}", edits.ini);
+        // A stored value that is not 120 or 240 shows the file's cap, no hint.
+        let ctx = egui::Context::default();
+        fps_pass(&ctx, &sixty, Some(77), Vec::new());
+        let (_, texts) = fps_pass(&ctx, &sixty, Some(77), Vec::new());
+        assert!(!texts.iter().any(|(text, _, _)| text == FPS_HIGH_HINT));
+    }
+
+    /// Through `graphics_options` with a real settings.ini behind it: the
+    /// launcher keeps 120, the file stays as it was; 60 clears it and lands in
+    /// the file. Nothing of 120 or 240 is ever in the file.
+    #[test]
+    fn the_launch_tab_stores_120_in_the_launcher_and_writes_only_larps_own_caps() {
+        use super::super::larp_ini::tests as ini_tests;
+        let text = ini_tests::fixture("\n");
+        let mut world = ini_tests::world(Some(&text));
+        let mut session = ini_tests::session_for(&world);
+        let ctx = egui::Context::default();
+        let mut pass = |world: &mut ini_tests::World, events: Vec<egui::Event>| {
+            let mut saved = false;
+            let mut texts = Vec::new();
+            fn collect(
+                shape: &egui::epaint::Shape,
+                out: &mut Vec<(String, egui::Pos2, egui::Vec2)>,
+            ) {
+                match shape {
+                    egui::epaint::Shape::Text(text) => {
+                        out.push((text.galley.text().to_string(), text.pos, text.galley.size()))
+                    }
+                    egui::epaint::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|shape| collect(shape, out))
+                    }
+                    _ => {}
+                }
+            }
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    saved = graphics_options(
+                        ui,
+                        &mut world.settings,
+                        &mut session,
+                        false,
+                        Some(GpuVendor::Nvidia),
+                        Some(true),
+                        Part::Graphics,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+            (saved, texts)
+        };
+        pass(&mut world, Vec::new());
+        let (_, texts) = pass(&mut world, Vec::new());
+        assert_eq!(world.settings.larp_frame_rate_high, None);
+        // 120: the launcher's settings are to be saved, the file is untouched.
+        let events = click_in_row(&texts, "120", "FPS cap");
+        let (saved, _) = pass(&mut world, events);
+        assert!(saved, "settings.toml has to be saved");
+        assert_eq!(world.settings.larp_frame_rate_high, Some(120));
+        assert_eq!(std::fs::read_to_string(&world.ini).expect("read"), text);
+        assert!(
+            !world
+                .ini
+                .with_file_name(super::super::larp_ini::BACKUP_NAME)
+                .exists(),
+            "no write, so no backup either"
+        );
+        // 60: cleared in the launcher, written to the file.
+        pass(&mut world, Vec::new());
+        let (_, texts) = pass(&mut world, Vec::new());
+        let events = click_in_row(&texts, "60", "FPS cap");
+        let (saved, _) = pass(&mut world, events);
+        assert!(saved);
+        assert_eq!(world.settings.larp_frame_rate_high, None);
+        let after = LarpIni::parse(&std::fs::read_to_string(&world.ini).expect("read"));
+        assert_eq!(after.get("frame_rate"), Some("60"));
+        // 240 and back to the game's own: the file never held 120 or 240.
+        pass(&mut world, Vec::new());
+        let (_, texts) = pass(&mut world, Vec::new());
+        let events = click_in_row(&texts, "240", "FPS cap");
+        pass(&mut world, events);
+        assert_eq!(world.settings.larp_frame_rate_high, Some(240));
+        let now = LarpIni::parse(&std::fs::read_to_string(&world.ini).expect("read"));
+        assert_eq!(now.get("frame_rate"), Some("60"), "240 left the file alone");
+        assert!(
+            !std::fs::read_to_string(&world.ini)
+                .expect("read")
+                .lines()
+                .any(|line| line.starts_with("frame_rate")
+                    && (line.contains("120") || line.contains("240")))
         );
     }
 }
