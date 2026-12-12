@@ -62,7 +62,7 @@ const STAGING_DIR: &str = ".staging";
 const OLD_DIR: &str = ".old";
 
 /// Top-level names a package never writes: the user's own folders.
-const NEVER_TOUCHED: [&str; 3] = ["cache", "mods", "logs"];
+const NEVER_TOUCHED: [&str; 4] = ["cache", "data", "mods", "logs"];
 
 /// `CREATE_NO_WINDOW`: the runtimes script runs with no console window.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -399,23 +399,51 @@ pub fn calm_error(error: &ReleaseError) -> String {
 // ---------------------------------------------------------------------------
 // Graphics cards.
 
-/// Whether VODKA runs on the card of `vendor` (`None`: no card is known yet):
-/// NVIDIA GeForce RTX only. Otherwise the reason, short and in the user's
-/// words.
-pub fn supported(vendor: Option<GpuVendor>) -> Result<(), String> {
+/// The first VODKA release with experimental AMD Radeon support.
+pub const AMD_MIN_VERSION: &str = "v0.7.0";
+
+/// Whether VODKA `tag` supports AMD Radeon GPUs (experimental support
+/// landed in `v0.7.0`).
+pub fn supports_amd_version(tag: &str) -> bool {
+    compare_versions(tag, AMD_MIN_VERSION) != Ordering::Less
+}
+
+/// Whether VODKA runs on the card of `vendor` and hardware features (`sm66`,
+/// `mesh_shaders`).
+pub fn supported_adapter(
+    vendor: Option<GpuVendor>,
+    sm66: bool,
+    mesh_shaders: bool,
+) -> Result<(), String> {
     match vendor {
-        Some(GpuVendor::Nvidia) => Ok(()),
-        Some(GpuVendor::Amd) => Err("VODKA runs on NVIDIA GeForce RTX cards only: AMD Radeon \
-             cards crash in its shader compiler. Use larp's AMD build."
-            .to_string()),
+        Some(GpuVendor::Nvidia | GpuVendor::Amd) => {
+            if !sm66 || !mesh_shaders {
+                Err(
+                    "VODKA requires Shader Model 6.6 and mesh shaders (NVIDIA GeForce RTX or AMD Radeon RX 6000+); this GPU does not support them."
+                        .to_string(),
+                )
+            } else {
+                Ok(())
+            }
+        }
         Some(GpuVendor::Intel) => Err(
-            "VODKA runs on NVIDIA GeForce RTX cards only: Intel Arc cards are not supported. \
-             Use larp's Intel Arc build."
+            "VODKA runs on NVIDIA GeForce RTX and AMD Radeon (v0.7.0+, experimental) cards only: \
+             Intel Arc cards are not supported. Use larp's Intel Arc build."
                 .to_string(),
         ),
-        Some(GpuVendor::Other) => Err("VODKA runs on NVIDIA GeForce RTX cards only.".to_string()),
+        Some(GpuVendor::Other) => Err(
+            "VODKA runs on NVIDIA GeForce RTX and AMD Radeon (v0.7.0+, experimental) cards only."
+                .to_string(),
+        ),
         None => Err("No graphics card detected yet.".to_string()),
     }
+}
+
+/// Whether VODKA runs on the card of `vendor` (`None`: no card is known yet):
+/// NVIDIA GeForce RTX (primary) and AMD Radeon (`v0.7.0+`, experimental).
+/// Otherwise the reason, short and in the user's words.
+pub fn supported(vendor: Option<GpuVendor>) -> Result<(), String> {
+    supported_adapter(vendor, true, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -609,9 +637,9 @@ fn install_zip_with(
 /// - replaces only the top-level entries the zip contains, each wholesale (a
 ///   file or folder the new version dropped goes with its folder), and keeps
 ///   everything else of the home: the runtimes (`D3D12`, `dlss`, `dlss-int8`,
-///   `streamline`, `mfg`, `fsr`, `xess`, SDL3), `cache`, `mods`, `logs` and any
-///   file of the user. A `cache`, `mods` or `logs` the zip carried would not
-///   be written either;
+///   `streamline`, `mfg`, `fsr`, `xess`, SDL3), `cache`, `data`, `mods`, `logs`
+///   and any file of the user. A `cache`, `data`, `mods` or `logs` the zip
+///   carried would not be written either;
 /// - writes the marker.
 ///
 /// The staging folder is removed on success and on failure, and a failure
@@ -725,16 +753,16 @@ fn local_stamp() -> String {
     )
 }
 
-/// A new `runtimes-<local time>.log` in `dir` (made if it is not there);
+/// A new `<prefix>-<local time>.log` in `dir` (made if it is not there);
 /// `-2`, `-3`, ... when that name is taken.
-fn create_runtimes_log(dir: &Path) -> std::io::Result<(PathBuf, File)> {
+pub(crate) fn create_prefixed_log(dir: &Path, prefix: &str) -> std::io::Result<(PathBuf, File)> {
     std::fs::create_dir_all(dir)?;
     let stamp = local_stamp();
     for n in 1..=1000u32 {
         let name = if n == 1 {
-            format!("runtimes-{stamp}.log")
+            format!("{prefix}-{stamp}.log")
         } else {
-            format!("runtimes-{stamp}-{n}.log")
+            format!("{prefix}-{stamp}-{n}.log")
         };
         let path = dir.join(name);
         match std::fs::OpenOptions::new()
@@ -752,13 +780,13 @@ fn create_runtimes_log(dir: &Path) -> std::io::Result<(PathBuf, File)> {
 
 /// Runs `command` to its end with its stdout and stderr in one new log under
 /// `logs` (its first line is the command).
-fn run_to_log(mut command: Command, logs: &Path) -> RuntimesOutcome {
+fn run_to_log(mut command: Command, logs: &Path, prefix: &str) -> RuntimesOutcome {
     let failed = |log: Option<PathBuf>, error: String| RuntimesOutcome {
         log,
         exit_code: None,
         error: Some(error),
     };
-    let (path, mut file) = match create_runtimes_log(logs) {
+    let (path, mut file) = match create_prefixed_log(logs, prefix) {
         Ok(made) => made,
         Err(error) => return failed(None, format!("could not make the log: {error}")),
     };
@@ -779,13 +807,24 @@ fn run_to_log(mut command: Command, logs: &Path) -> RuntimesOutcome {
 }
 
 /// Runs `command` on a background thread with its output in a new log under
-/// `logs`; the outcome arrives on the channel when it ends.
-pub fn run_logged(command: Command, logs: PathBuf) -> Receiver<RuntimesOutcome> {
+/// `logs` named `<prefix>-<local time>.log`; the outcome arrives on the
+/// channel when it ends.
+pub(crate) fn run_logged_prefixed(
+    command: Command,
+    logs: PathBuf,
+    prefix: &'static str,
+) -> Receiver<RuntimesOutcome> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sender.send(run_to_log(command, &logs));
+        let _ = sender.send(run_to_log(command, &logs, prefix));
     });
     receiver
+}
+
+/// Runs `command` on a background thread with its output in a new log under
+/// `logs`; the outcome arrives on the channel when it ends.
+pub fn run_logged(command: Command, logs: PathBuf) -> Receiver<RuntimesOutcome> {
+    run_logged_prefixed(command, logs, "runtimes")
 }
 
 /// Fetches VODKA's runtimes ([`runtimes_command`]) on a background thread,
@@ -1149,27 +1188,38 @@ mod tests {
     // -- cards and runtimes ----------------------------------------------------
 
     #[test]
-    fn only_nvidia_cards_are_supported() {
+    fn nvidia_and_amd_cards_are_supported_while_intel_and_others_are_refused() {
         assert_eq!(supported(Some(GpuVendor::Nvidia)), Ok(()));
-        assert_eq!(
-            supported(Some(GpuVendor::Amd)),
-            Err(
-                "VODKA runs on NVIDIA GeForce RTX cards only: AMD Radeon cards crash in its \
-                 shader compiler. Use larp's AMD build."
-                    .to_string()
-            )
-        );
+        assert_eq!(supported(Some(GpuVendor::Amd)), Ok(()));
         let intel = supported(Some(GpuVendor::Intel)).expect_err("Intel is refused");
-        assert!(intel.starts_with("VODKA runs on NVIDIA GeForce RTX cards only"));
         assert!(intel.contains("Intel Arc"), "{intel}");
+        assert!(intel.contains("v0.7.0+"), "{intel}");
         assert_eq!(
             supported(Some(GpuVendor::Other)),
-            Err("VODKA runs on NVIDIA GeForce RTX cards only.".to_string())
+            Err(
+                "VODKA runs on NVIDIA GeForce RTX and AMD Radeon (v0.7.0+, experimental) cards only."
+                    .to_string()
+            )
         );
         assert_eq!(
             supported(None),
             Err("No graphics card detected yet.".to_string())
         );
+
+        assert!(!supports_amd_version("v0.5.5"));
+        assert!(!supports_amd_version("v0.6.3"));
+        assert!(!supports_amd_version("v0.6.99"));
+        assert!(supports_amd_version("v0.7.0"));
+        assert!(supports_amd_version("0.7.0"));
+        assert!(supports_amd_version("v0.7.1"));
+        assert!(supports_amd_version("v1.0.0"));
+
+        let pre_rdna2 = supported_adapter(Some(GpuVendor::Amd), true, false)
+            .expect_err("no mesh shaders");
+        assert!(pre_rdna2.contains("Shader Model 6.6 and mesh shaders"), "{pre_rdna2}");
+        let pascal = supported_adapter(Some(GpuVendor::Nvidia), false, false)
+            .expect_err("no sm66 or mesh shaders");
+        assert!(pascal.contains("Shader Model 6.6 and mesh shaders"), "{pascal}");
     }
 
     #[test]
@@ -1456,6 +1506,7 @@ mod tests {
             ("fsr/loader.dll", "fsr"),
             ("xess/xess.dll", "xess"),
             ("SDL3.dll", "sdl"),
+            ("data/7952987A/settings.ini", "vodka ini"),
             ("mods/my-mod/mod.ini", "mod"),
             ("logs/old.log", "log"),
             ("my-notes.txt", "mine"),
@@ -1486,6 +1537,7 @@ mod tests {
                 ("vodka-launcher.exe", "MZ launcher 2"),
                 ("scripts/get-runtimes.ps1", "script 2"),
                 ("cache/from-the-zip.bin", "not wanted"),
+                ("data/7952987A/settings.ini", "not wanted"),
             ],
         );
         let release = release_of(&second, "v0.5.5");
@@ -1515,6 +1567,10 @@ mod tests {
             assert_eq!(&read(&home.join(path)), content, "{path}");
         }
         assert!(!home.join("cache").join("from-the-zip.bin").exists());
+        assert_eq!(
+            read(&home.join("data").join("7952987A").join("settings.ini")),
+            "vodka ini"
+        );
         assert_eq!(read_installed(&home).expect("a marker").tag, "v0.5.5");
         assert!(!home.join(STAGING_DIR).exists() && !home.join(OLD_DIR).exists());
         assert!(runtimes_ready(&home));

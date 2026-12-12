@@ -97,6 +97,12 @@ pub enum ReleaseError {
     VodkaRunning,
     /// The VODKA zip has no `vodka.exe`.
     NoVodkaExe,
+    /// No release of a port had a matching package.
+    NoPortRelease(String),
+    /// A port's executable is currently running in its home.
+    PortRunning(String),
+    /// The unpacked package did not contain its expected executable.
+    MissingExe(String),
 }
 
 impl std::fmt::Display for ReleaseError {
@@ -141,6 +147,13 @@ impl std::fmt::Display for ReleaseError {
                 "VODKA is running; close the game and VODKA's launcher first"
             ),
             ReleaseError::NoVodkaExe => write!(f, "the package has no vodka.exe"),
+            ReleaseError::NoPortRelease(name) => {
+                write!(f, "{name} has no release with a matching package")
+            }
+            ReleaseError::PortRunning(name) => {
+                write!(f, "{name} is running; close the game first")
+            }
+            ReleaseError::MissingExe(exe) => write!(f, "the package has no {exe}"),
         }
     }
 }
@@ -270,7 +283,7 @@ pub(crate) struct RawRelease {
     html_url: String,
     /// The release notes.
     #[serde(default)]
-    body: Option<String>,
+    pub(crate) body: Option<String>,
     #[serde(default)]
     pub(crate) assets: Vec<RawAsset>,
 }

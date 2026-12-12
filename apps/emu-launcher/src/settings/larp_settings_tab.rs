@@ -4,6 +4,7 @@
 //! always show the same file.
 
 use std::ffi::OsString;
+use std::path::Path;
 use std::time::Instant;
 
 use eframe::egui;
@@ -157,15 +158,26 @@ fn small(ui: &mut egui::Ui, text: String, tone: Tone) {
 /// and its values in a drop-down on the right. `tag` is the section's name
 /// (shown in a search, where the sections are gone). Returns the value
 /// picked, if one was.
+struct RowMeta<'a> {
+    id_prefix: &'a str,
+    error: Option<&'a str>,
+    hit: Option<&'a Hit>,
+    tag: Option<&'a str>,
+}
+
 fn option_row(
     ui: &mut egui::Ui,
     option: &IniOption,
     editable: bool,
     lookup: &dyn Fn(&str) -> Option<OsString>,
-    error: Option<&str>,
-    hit: Option<&Hit>,
-    tag: Option<&str>,
+    meta: RowMeta<'_>,
 ) -> Option<String> {
+    let RowMeta {
+        id_prefix,
+        error,
+        hit,
+        tag,
+    } = meta;
     let changed = option.value != DEFAULT_VALUE;
     let mut picked = None;
     style::hover_row(ui, |ui| {
@@ -242,7 +254,7 @@ fn option_row(
             },
             |ui| {
                 ui.add_enabled_ui(editable, |ui| {
-                    egui::ComboBox::from_id_salt(("larp-ini-value", &option.key))
+                    egui::ComboBox::from_id_salt((id_prefix, "ini-value", &option.key))
                         .selected_text(&option.value)
                         .width(190.0)
                         .show_ui(ui, |ui| {
@@ -266,6 +278,7 @@ fn option_row(
 /// writes the user's picks ask for.
 fn sections(
     ui: &mut egui::Ui,
+    id_prefix: &str,
     state: &mut TabState,
     ini: &LarpIni,
     editable: bool,
@@ -299,8 +312,18 @@ fn sections(
                 let tag = tag
                     .as_deref()
                     .map(|title| title.split(" — ").next().unwrap_or(title));
-                if let Some(value) = option_row(ui, option, editable, lookup, error, Some(hit), tag)
-                {
+                if let Some(value) = option_row(
+                    ui,
+                    option,
+                    editable,
+                    lookup,
+                    RowMeta {
+                        id_prefix,
+                        error,
+                        hit: Some(hit),
+                        tag,
+                    },
+                ) {
                     writes.push((option.key.clone(), value));
                 }
             }
@@ -333,7 +356,7 @@ fn sections(
         let title = section_title(&section.name);
         style::collapsing_card(
             ui,
-            ("larp-ini-section", &section.name),
+            (id_prefix, "ini-section", &section.name),
             &title,
             Some((meta.as_str(), color)),
             section_default_open(&section.name),
@@ -352,8 +375,18 @@ fn sections(
                         .as_ref()
                         .filter(|(key, _)| *key == option.key)
                         .map(|(_, message)| message.as_str());
-                    if let Some(value) = option_row(ui, option, editable, lookup, error, None, None)
-                    {
+                    if let Some(value) = option_row(
+                        ui,
+                        option,
+                        editable,
+                        lookup,
+                        RowMeta {
+                            id_prefix,
+                            error,
+                            hit: None,
+                            tag: None,
+                        },
+                    ) {
                         writes.push((option.key.clone(), value));
                     }
                 }
@@ -363,27 +396,28 @@ fn sections(
     writes
 }
 
-/// Draws the Game settings tab: the search with the count of changed options
-/// and the Reset button; the file's path; the sections (or the ranked
-/// results of a search). Changes are written at once. `child_running` is
-/// whether the launcher's own larp child runs; `compact` is for the narrow
-/// window. Returns whether settings.toml has to be saved (a migration or a
-/// reset moved launcher fields).
-pub fn game_settings_tab(
+struct SettingsChrome<'a> {
+    id_prefix: &'a str,
+    missing_note: &'a str,
+    running_note: &'a str,
+    reset_text: &'a str,
+}
+
+fn draw_settings_body(
     ui: &mut egui::Ui,
+    chrome: SettingsChrome<'_>,
     state: &mut TabState,
-    settings: &mut Settings,
     session: &mut IniSession,
-    child_running: bool,
     compact: bool,
+    on_confirm_reset: impl FnOnce(&mut IniSession) -> Result<usize, IniError>,
 ) -> bool {
-    let mut save = session.tick(
-        Instant::now(),
-        settings,
-        child_running,
-        &running_larp_images,
-    );
-    ui.ctx().request_repaint_after(POLL_EVERY);
+    let SettingsChrome {
+        id_prefix,
+        missing_note,
+        running_note,
+        reset_text,
+    } = chrome;
+    let mut save = false;
     let editable = writes_allowed(session);
     let count = session.ini().map(LarpIni::changed_count);
     let path_text = match session.path() {
@@ -426,9 +460,9 @@ pub fn game_settings_tab(
         state.confirm_reset = true;
     }
     if session.ini().is_none() {
-        style::banner(ui, Tone::Muted, MISSING_NOTE, None);
+        style::banner(ui, Tone::Muted, missing_note, None);
     } else if session.busy() {
-        style::banner(ui, Tone::Warn, RUNNING_NOTE, None);
+        style::banner(ui, Tone::Warn, running_note, None);
     }
     if let Some((key, message)) = &state.error
         && key.is_empty()
@@ -439,28 +473,32 @@ pub fn game_settings_tab(
 
     let lookup = |name: &str| std::env::var_os(name);
     let writes = match session.ini().cloned() {
-        Some(ini) => sections(ui, state, &ini, editable, &lookup),
+        Some(ini) => sections(ui, id_prefix, state, &ini, editable, &lookup),
         None => Vec::new(),
     };
     apply_writes(state, session, &writes);
 
     if state.confirm_reset {
         let mut decision = None;
-        style::modal(ui.ctx(), egui::Id::unique("larp-settings-reset"), |ui| {
-            style::modal_title(ui, "Reset to defaults");
-            ui.add(egui::Label::new(RESET_TEXT).wrap());
-            style::modal_buttons(ui, |ui| {
-                if style::danger_button(ui, "Reset").clicked() {
-                    decision = Some(true);
-                }
-                if style::secondary_button(ui, "Cancel").clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
+        style::modal(
+            ui.ctx(),
+            egui::Id::unique((id_prefix, "settings-reset")),
+            |ui| {
+                style::modal_title(ui, "Reset to defaults");
+                ui.add(egui::Label::new(reset_text).wrap());
+                style::modal_buttons(ui, |ui| {
+                    if style::danger_button(ui, "Reset").clicked() {
+                        decision = Some(true);
+                    }
+                    if style::secondary_button(ui, "Cancel").clicked() {
+                        decision = Some(false);
+                    }
+                });
+            },
+        );
         match decision {
             Some(true) => {
-                match reset_to_defaults(settings, session) {
+                match on_confirm_reset(session) {
                     Ok(_) => {
                         state.error = None;
                         save = true;
@@ -474,6 +512,77 @@ pub fn game_settings_tab(
         }
     }
     save
+}
+
+/// Draws the Game settings tab: the search with the count of changed options
+/// and the Reset button; the file's path; the sections (or the ranked
+/// results of a search). Changes are written at once. `child_running` is
+/// whether the launcher's own larp child runs; `compact` is for the narrow
+/// window. Returns whether settings.toml has to be saved (a migration or a
+/// reset moved launcher fields).
+pub fn game_settings_tab(
+    ui: &mut egui::Ui,
+    state: &mut TabState,
+    settings: &mut Settings,
+    session: &mut IniSession,
+    child_running: bool,
+    compact: bool,
+) -> bool {
+    let mut save = session.tick(
+        Instant::now(),
+        settings,
+        child_running,
+        &running_larp_images,
+    );
+    ui.ctx().request_repaint_after(POLL_EVERY);
+    save |= draw_settings_body(
+        ui,
+        SettingsChrome {
+            id_prefix: "larp",
+            missing_note: MISSING_NOTE,
+            running_note: RUNNING_NOTE,
+            reset_text: RESET_TEXT,
+        },
+        state,
+        session,
+        compact,
+        |session| reset_to_defaults(settings, session),
+    );
+    save
+}
+
+/// Draws a community port's or VODKA's own `settings.ini` editor tab inside
+/// `<port_home>\data`, never mutating `settings.larp`.
+#[allow(clippy::too_many_arguments)]
+pub fn port_game_settings_tab(
+    ui: &mut egui::Ui,
+    state: &mut TabState,
+    session: &mut IniSession,
+    game_exe: Option<&Path>,
+    data_dir: &Path,
+    port_name: &str,
+    port_running: bool,
+    compact: bool,
+) {
+    session.tick_port(Instant::now(), game_exe, data_dir, port_running);
+    ui.ctx().request_repaint_after(POLL_EVERY);
+    let missing_note = format!("Launch the game once so {port_name} creates its settings file");
+    let reset_text = format!(
+        "Reset all of {port_name}'s game settings to their defaults? A backup of settings.ini is kept."
+    );
+    let _ = draw_settings_body(
+        ui,
+        SettingsChrome {
+            id_prefix: port_name,
+            missing_note: &missing_note,
+            running_note: RUNNING_NOTE,
+            reset_text: &reset_text,
+        },
+        state,
+        session,
+        compact,
+        |session| session.reset_all(),
+    );
 }
 
 #[cfg(test)]
@@ -909,5 +1018,64 @@ mod tests {
         assert!(page.contains(RUNNING_NOTE), "{page}");
         assert!(page.contains("Frame-rate cap"), "{page}");
         assert!(!page.contains(MISSING_NOTE), "{page}");
+    }
+
+    #[test]
+    fn port_game_settings_tab_renders_port_missing_and_loaded_and_running_states() {
+        let w = world(None);
+        let port_data = w._root.path().join("darner").join("data");
+        let title_dir = port_data.join("7952987A");
+        let game_exe = w.settings.resolved_game_exe();
+        let mut session = IniSession::new();
+        let mut state = TabState::default();
+
+        let render = |state: &mut TabState, session: &mut IniSession, running: bool| {
+            let ctx = egui::Context::default();
+            let mut out = egui::FullOutput::default();
+            for _ in 0..3 {
+                out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    port_game_settings_tab(
+                        ui,
+                        state,
+                        session,
+                        game_exe.as_deref(),
+                        &port_data,
+                        "Darner",
+                        running,
+                        false,
+                    );
+                });
+                out.textures_delta.clear();
+            }
+            let mut lines = Vec::new();
+            fn walk(shape: &egui::epaint::Shape, lines: &mut Vec<String>) {
+                match shape {
+                    egui::epaint::Shape::Text(t) => lines.push(t.galley.text().to_string()),
+                    egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, lines)),
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                walk(&c.shape, &mut lines);
+            }
+            lines.join("\n")
+        };
+
+        let missing = render(&mut state, &mut session, false);
+        assert!(
+            missing.contains("Launch the game once so Darner creates its settings file"),
+            "{missing}"
+        );
+
+        std::fs::create_dir_all(&title_dir).expect("title dir");
+        std::fs::write(title_dir.join("settings.ini"), fixture("\n")).expect("write ini");
+        let mut session = IniSession::new();
+        let loaded = render(&mut state, &mut session, false);
+        assert!(loaded.contains("Frame-rate cap"), "{loaded}");
+        assert!(!loaded.contains(RUNNING_NOTE), "{loaded}");
+
+        let running = render(&mut state, &mut session, true);
+        assert!(running.contains(RUNNING_NOTE), "{running}");
+        assert!(session.busy());
     }
 }

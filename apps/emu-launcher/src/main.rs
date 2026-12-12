@@ -21,6 +21,8 @@ use emu_launcher::gpu::{ScanState, ScanWatcher};
 use emu_launcher::larp_install;
 use emu_launcher::larp_page::LarpPage;
 use emu_launcher::larp_update;
+use emu_launcher::port_page::PortPage;
+use emu_launcher::ports::PortId;
 use emu_launcher::self_update::{self, SelfUpdater};
 use emu_launcher::settings::{self, Settings};
 use emu_launcher::style;
@@ -186,6 +188,9 @@ fn main() -> Result<(), eframe::Error> {
                 emulator: demo_tab(),
                 larp: LarpPage::new(),
                 vodka: VodkaPage::new(),
+                darner: PortPage::new(PortId::Darner),
+                larp_amd: PortPage::new(PortId::LarpAmd),
+                minixs: PortPage::new(PortId::MiniXs),
                 updater,
                 popup: PopupState::default(),
             }))
@@ -295,6 +300,9 @@ struct LauncherApp {
     emulator: Emulator,
     larp: LarpPage,
     vodka: VodkaPage,
+    darner: PortPage,
+    larp_amd: PortPage,
+    minixs: PortPage,
     /// The launcher's own update (check, button, download, restart).
     updater: SelfUpdater,
     /// The "update available" pop-up (the launcher's, then larp's).
@@ -318,6 +326,9 @@ impl eframe::App for LauncherApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.larp.on_exit();
         self.vodka.on_exit();
+        self.darner.on_exit();
+        self.larp_amd.on_exit();
+        self.minixs.on_exit();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -335,6 +346,9 @@ impl eframe::App for LauncherApp {
         // whichever tab shows.
         let mut save = self.larp.tick(ui.ctx(), &mut self.settings);
         save |= self.vodka.tick(ui.ctx(), &mut self.settings);
+        save |= self.darner.tick(ui.ctx(), &mut self.settings);
+        save |= self.larp_amd.tick(ui.ctx(), &mut self.settings);
+        save |= self.minixs.tick(ui.ctx(), &mut self.settings);
         if self.updater.tick() && self.updater.restart_into_new() {
             // The new exe is in place and started: this window is done.
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -368,12 +382,29 @@ impl eframe::App for LauncherApp {
                     .vodka
                     .show(ui, &mut self.settings, &adapters, !scanning);
             }
+            Emulator::Darner => {
+                save |= self
+                    .darner
+                    .show(ui, &mut self.settings, &adapters, !scanning);
+            }
+            Emulator::LarpAmd => {
+                save |= self
+                    .larp_amd
+                    .show(ui, &mut self.settings, &adapters, !scanning);
+            }
+            Emulator::MiniXs => {
+                save |= self
+                    .minixs
+                    .show(ui, &mut self.settings, &adapters, !scanning);
+            }
         }
         // The update pop-up, over everything: the launcher's first, then
         // larp's; never while a launch runs.
-        let larp_launching = self.larp.launch_active();
-        let vodka_launching = self.vodka.launch_active();
-        let launch_active = larp_launching || vodka_launching;
+        let launch_active = self.larp.launch_active()
+            || self.vodka.launch_active()
+            || self.darner.launch_active()
+            || self.larp_amd.launch_active()
+            || self.minixs.launch_active();
         #[cfg(debug_assertions)]
         demo_popup(
             &mut self.updater,
@@ -445,6 +476,9 @@ mod tests {
         assert_eq!(demo_tab_from(Some("larp")), Emulator::Larp);
         assert_eq!(demo_tab_from(Some("vodka")), Emulator::Vodka);
         assert_eq!(demo_tab_from(Some(" VODKA ")), Emulator::Vodka);
+        assert_eq!(demo_tab_from(Some("darner")), Emulator::Darner);
+        assert_eq!(demo_tab_from(Some("larp-amd")), Emulator::LarpAmd);
+        assert_eq!(demo_tab_from(Some("minixs")), Emulator::MiniXs);
         // Without the variable a start is on larp.
         if std::env::var_os("EMU_LAUNCHER_DEMO_TAB").is_none() {
             assert_eq!(demo_tab(), Emulator::Larp);

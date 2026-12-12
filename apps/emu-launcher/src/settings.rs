@@ -623,6 +623,27 @@ pub struct Settings {
     /// When the last VODKA update check ran (unix seconds).
     #[serde(default)]
     pub vodka_last_check: Option<u64>,
+    /// Where Darner is installed. `None`: `<Documents>\emu-launcher\darner`
+    /// ([`darner_home`]).
+    #[serde(default)]
+    pub darner_home: Option<PathBuf>,
+    /// When the last Darner update check ran (unix seconds).
+    #[serde(default)]
+    pub darner_last_check: Option<u64>,
+    /// Where larp-amd is installed. `None`: `<Documents>\emu-launcher\larp-amd`
+    /// ([`larp_amd_home`]).
+    #[serde(default)]
+    pub larp_amd_home: Option<PathBuf>,
+    /// When the last larp-amd update check ran (unix seconds).
+    #[serde(default)]
+    pub larp_amd_last_check: Option<u64>,
+    /// Where MiniXS is installed. `None`: `<Documents>\emu-launcher\minixs`
+    /// ([`minixs_home`]).
+    #[serde(default)]
+    pub minixs_home: Option<PathBuf>,
+    /// When the last MiniXS update check ran (unix seconds).
+    #[serde(default)]
+    pub minixs_last_check: Option<u64>,
     /// Look for larp updates by itself (every six hours).
     #[serde(default = "default_true")]
     pub larp_auto_check: bool,
@@ -696,6 +717,12 @@ impl Default for Settings {
             larp_last_check: None,
             vodka_home: None,
             vodka_last_check: None,
+            darner_home: None,
+            darner_last_check: None,
+            larp_amd_home: None,
+            larp_amd_last_check: None,
+            minixs_home: None,
+            minixs_last_check: None,
             larp_auto_check: true,
             larp_prereleases: false,
             larp_prereleases_every_build: true,
@@ -883,28 +910,41 @@ fn path_is_inside(path: &Path, dir: &Path) -> bool {
 /// The title's own executable name.
 const TITLE_EXE: &str = "game_scarlett_master.exe";
 
-/// larp's home: `<Documents>\emu-launcher\larp`. Where larp is installed or
-/// cloned unless a path is chosen.
-pub fn larp_home() -> PathBuf {
-    // The unit tests must never look at (or depend on) a real larp home.
+fn default_port_home(folder: &str) -> PathBuf {
+    // The unit tests must never look at (or depend on) a real home folder.
     if cfg!(test) {
         return std::env::temp_dir()
             .join("emu-launcher-test-home-that-is-never-created")
-            .join("larp");
+            .join(folder);
     }
-    base_dir().join("larp")
+    base_dir().join(folder)
+}
+
+/// larp's home: `<Documents>\emu-launcher\larp`. Where larp is installed or
+/// cloned unless a path is chosen.
+pub fn larp_home() -> PathBuf {
+    default_port_home("larp")
 }
 
 /// VODKA's home: `<Documents>\emu-launcher\vodka`. Where VODKA is installed
 /// unless a path is chosen.
 pub fn vodka_home() -> PathBuf {
-    // The unit tests must never look at (or depend on) a real VODKA home.
-    if cfg!(test) {
-        return std::env::temp_dir()
-            .join("emu-launcher-test-home-that-is-never-created")
-            .join("vodka");
-    }
-    base_dir().join("vodka")
+    default_port_home("vodka")
+}
+
+/// Darner's home: `<Documents>\emu-launcher\darner`.
+pub fn darner_home() -> PathBuf {
+    default_port_home("darner")
+}
+
+/// `larp-amd`'s home: `<Documents>\emu-launcher\larp-amd`.
+pub fn larp_amd_home() -> PathBuf {
+    default_port_home("larp-amd")
+}
+
+/// MiniXS's home: `<Documents>\emu-launcher\minixs`.
+pub fn minixs_home() -> PathBuf {
+    default_port_home("minixs")
 }
 
 /// The `larp.exe` inside a larp home: `bin\larp.exe` (the layout of larp's
@@ -941,6 +981,48 @@ impl Settings {
     /// VODKA's home: the chosen install folder, else [`vodka_home`].
     pub fn vodka_home_dir(&self) -> PathBuf {
         self.vodka_home.clone().unwrap_or_else(vodka_home)
+    }
+
+    /// Darner's home: the chosen install folder, else [`darner_home`].
+    pub fn darner_home_dir(&self) -> PathBuf {
+        self.darner_home.clone().unwrap_or_else(darner_home)
+    }
+
+    /// `larp-amd`'s home: the chosen install folder, else [`larp_amd_home`].
+    pub fn larp_amd_home_dir(&self) -> PathBuf {
+        self.larp_amd_home.clone().unwrap_or_else(larp_amd_home)
+    }
+
+    /// MiniXS's home: the chosen install folder, else [`minixs_home`].
+    pub fn minixs_home_dir(&self) -> PathBuf {
+        self.minixs_home.clone().unwrap_or_else(minixs_home)
+    }
+
+    /// Install home directory for `port`.
+    pub fn port_home_dir(&self, port: crate::ports::PortId) -> PathBuf {
+        match port {
+            crate::ports::PortId::Darner => self.darner_home_dir(),
+            crate::ports::PortId::LarpAmd => self.larp_amd_home_dir(),
+            crate::ports::PortId::MiniXs => self.minixs_home_dir(),
+        }
+    }
+
+    /// Timestamp of the last update check (unix seconds) for `port`.
+    pub fn port_last_check(&self, port: crate::ports::PortId) -> Option<u64> {
+        match port {
+            crate::ports::PortId::Darner => self.darner_last_check,
+            crate::ports::PortId::LarpAmd => self.larp_amd_last_check,
+            crate::ports::PortId::MiniXs => self.minixs_last_check,
+        }
+    }
+
+    /// Records the last update check timestamp (unix seconds) for `port`.
+    pub fn set_port_last_check(&mut self, port: crate::ports::PortId, at: u64) {
+        match port {
+            crate::ports::PortId::Darner => self.darner_last_check = Some(at),
+            crate::ports::PortId::LarpAmd => self.larp_amd_last_check = Some(at),
+            crate::ports::PortId::MiniXs => self.minixs_last_check = Some(at),
+        }
     }
 
     /// The folder larp's package is installed in, the one Setup updates:
@@ -1426,6 +1508,12 @@ mod tests {
             larp_last_check: Some(1_800_000_000),
             vodka_home: Some(PathBuf::from(r"D:\Tools\vodka")),
             vodka_last_check: Some(1_800_000_050),
+            darner_home: Some(PathBuf::from(r"D:\Tools\darner")),
+            darner_last_check: Some(1_800_000_060),
+            larp_amd_home: Some(PathBuf::from(r"D:\Tools\larp-amd")),
+            larp_amd_last_check: Some(1_800_000_070),
+            minixs_home: Some(PathBuf::from(r"D:\Tools\minixs")),
+            minixs_last_check: Some(1_800_000_080),
             larp_auto_check: false,
             larp_prereleases: true,
             larp_prereleases_every_build: true,
@@ -2567,5 +2655,49 @@ larp_auto_check = false
         assert!(short.ends_with(r"title.exe"));
         assert!(short.chars().count() <= 41);
         assert_eq!(truncate_middle("short.exe", 40), "short.exe");
+    }
+
+    #[test]
+    fn community_port_settings_round_trip_and_load_older_toml() {
+        use crate::ports::PortId;
+
+        let legacy: Settings =
+            toml::from_str("close_on_launch = false\n").expect("legacy settings.toml loads");
+        assert!(!legacy.close_on_launch);
+        assert_eq!(legacy.darner_home, None);
+        assert_eq!(legacy.larp_amd_home, None);
+        assert_eq!(legacy.minixs_home, None);
+        assert_eq!(legacy.port_home_dir(PortId::Darner), darner_home());
+        assert_eq!(legacy.port_home_dir(PortId::LarpAmd), larp_amd_home());
+        assert_eq!(legacy.port_home_dir(PortId::MiniXs), minixs_home());
+        assert_eq!(legacy.port_last_check(PortId::Darner), None);
+
+        let mut configured = Settings {
+            darner_home: Some(PathBuf::from(r"D:\Ports\Darner")),
+            larp_amd_home: Some(PathBuf::from(r"D:\Ports\larp-amd")),
+            minixs_home: Some(PathBuf::from(r"D:\Ports\MiniXS")),
+            ..Default::default()
+        };
+        configured.set_port_last_check(PortId::Darner, 100);
+        configured.set_port_last_check(PortId::LarpAmd, 200);
+        configured.set_port_last_check(PortId::MiniXs, 300);
+
+        let encoded = toml::to_string(&configured).expect("serialize settings");
+        let decoded: Settings = toml::from_str(&encoded).expect("deserialize settings");
+        assert_eq!(
+            decoded.port_home_dir(PortId::Darner),
+            PathBuf::from(r"D:\Ports\Darner")
+        );
+        assert_eq!(
+            decoded.port_home_dir(PortId::LarpAmd),
+            PathBuf::from(r"D:\Ports\larp-amd")
+        );
+        assert_eq!(
+            decoded.port_home_dir(PortId::MiniXs),
+            PathBuf::from(r"D:\Ports\MiniXS")
+        );
+        assert_eq!(decoded.port_last_check(PortId::Darner), Some(100));
+        assert_eq!(decoded.port_last_check(PortId::LarpAmd), Some(200));
+        assert_eq!(decoded.port_last_check(PortId::MiniXs), Some(300));
     }
 }

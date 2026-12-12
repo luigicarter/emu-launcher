@@ -48,10 +48,12 @@ pub fn spec(settings: &Settings) -> anyhow::Result<LaunchSpec> {
         var("LARP_MFG_UNLOCKER"),
         var("LARP_FSR_PATH"),
     );
-    spec_in(
+    spec_with_shared(
         settings,
         &settings.vodka_home_dir(),
         crate::settings::shared_saves_dir().as_deref(),
+        &crate::settings::backups_dir(),
+        &crate::saves::local_stamp(),
         &Inherited {
             data_dir: data_dir.as_deref(),
             cache_dir: cache_dir.as_deref(),
@@ -63,21 +65,60 @@ pub fn spec(settings: &Settings) -> anyhow::Result<LaunchSpec> {
     )
 }
 
-/// [`spec`] with VODKA's home, the shared save folder (`None`: there is none)
-/// and the user's own variables given.
+/// Prepares VODKA's isolated `<home>\data` directory (with live save junctions
+/// into `shared_saves`, falling back to `shared_saves` directly if needed) and
+/// builds the launch specification.
+pub fn spec_with_shared(
+    settings: &Settings,
+    home: &Path,
+    shared_saves: Option<&Path>,
+    backups: &Path,
+    stamp: &str,
+    inherited: &Inherited<'_>,
+) -> anyhow::Result<LaunchSpec> {
+    let mut built = spec_in(settings, home, None, inherited)?;
+    if !user_set(inherited.data_dir)
+        && let Some(shared) = shared_saves
+    {
+        let game = settings.resolved_game_exe();
+        let title_ids = crate::saves::title_ids_for_game(game.as_deref(), shared);
+        let port_data = crate::saves::prepare_port_data_dir(
+            &home.join("data"),
+            shared,
+            &title_ids,
+            backups,
+            stamp,
+        );
+        built.env.insert(
+            0,
+            (
+                "LARP_DATA_DIR".to_string(),
+                port_data.data_dir.display().to_string(),
+            ),
+        );
+        if let Some(note) = port_data.note {
+            built.log_header.push(note);
+        }
+    }
+    Ok(built)
+}
+
+/// [`spec`] with VODKA's home, the resolved data folder (`None`: there is none)
+/// and the user's own variables given (pure: performs no disk writes).
 ///
 /// - The program is `<home>\vodka.exe`, the working folder the home, the
 ///   arguments `run <game> --execute` and the Series S console argument
 ///   ([`crate::settings::LarpOptions::to_args`]).
-/// - The environment, in this order: `LARP_DATA_DIR` (the shared save folder,
-///   so switching between VODKA and larp keeps the same progress), then
-///   `LARP_CACHE_DIR` (`<home>\cache`: VODKA's shader translator is not larp's,
-///   so it never shares larp's cache), the display mode and `LARP_LOG=warn`
-///   with quiet logs ([`crate::settings::LarpOptions::to_env`]), then the
-///   runtimes beside `vodka.exe` that are there: `LARP_DLSS_PATH`
-///   (`<home>\dlss`), `LARP_STREAMLINE_DIR` (`<home>\streamline`),
-///   `LARP_MFG_UNLOCKER` (`<home>\mfg\MFGUnlocker.dll`) and `LARP_FSR_PATH`
-///   (`<home>\fsr`). A variable the user has set (not blank) is theirs and is
+/// - The environment, in this order: `LARP_DATA_DIR` (VODKA's isolated
+///   `<home>\data` with live junctions to the shared save folder, or the shared
+///   save folder on fallback), then `LARP_CACHE_DIR` (`<home>\cache`: VODKA's
+///   shader translator is not larp's, so it never shares larp's cache), the
+///   display mode and `LARP_LOG=warn` with quiet logs
+///   ([`crate::settings::LarpOptions::to_env`]), then the runtimes beside
+///   `vodka.exe` that are there: `LARP_DLSS_PATH` (`<home>\dlss`),
+///   `LARP_STREAMLINE_DIR` (`<home>\streamline`), `LARP_MFG_UNLOCKER`
+///   (`<home>\mfg\MFGUnlocker.dll`) and `LARP_FSR_PATH` (`<home>\fsr`). A
+///   variable the user has set (not blank) is theirs and is
 ///   not added.
 /// - No larp flag of the user's is applied.
 ///
@@ -86,7 +127,7 @@ pub fn spec(settings: &Settings) -> anyhow::Result<LaunchSpec> {
 pub fn spec_in(
     settings: &Settings,
     home: &Path,
-    shared_saves: Option<&Path>,
+    data_dir: Option<&Path>,
     inherited: &Inherited<'_>,
 ) -> anyhow::Result<LaunchSpec> {
     let program = home.join(EXE_NAME);
@@ -101,9 +142,9 @@ pub fn spec_in(
     }
     let mut env: Vec<(String, String)> = Vec::new();
     if !user_set(inherited.data_dir)
-        && let Some(shared) = shared_saves
+        && let Some(data) = data_dir
     {
-        env.push(("LARP_DATA_DIR".to_string(), shared.display().to_string()));
+        env.push(("LARP_DATA_DIR".to_string(), data.display().to_string()));
     }
     if !user_set(inherited.cache_dir) {
         env.push((
@@ -516,5 +557,61 @@ mod tests {
             made.log_header,
             [format!("VODKA v0.5.5 in {}", home.display())]
         );
+    }
+
+    #[test]
+    fn spec_with_shared_creates_junctioned_vodka_data_dir_and_passes_it() {
+        let (dir, settings, home) = fixture();
+        let game = dir.path().join("game");
+        std::fs::write(
+            game.join("MicrosoftGame.Config"),
+            "<Game><TitleId>7952987A</TitleId></Game>",
+        )
+        .expect("config");
+        let shared = dir.path().join("shared");
+        let backups = dir.path().join("backups");
+
+        let made = spec_with_shared(
+            &settings,
+            &home,
+            Some(&shared),
+            &backups,
+            "20261212-160000",
+            &Inherited::default(),
+        )
+        .expect("spec");
+
+        let expected_data = home.join("data");
+        assert_eq!(
+            made.env[0],
+            ("LARP_DATA_DIR".to_string(), expected_data.display().to_string())
+        );
+        // Writing a save inside <vodka_home>\data lands in shared saves.
+        let save_file = expected_data.join("7952987A").join("saves").join("slot0");
+        std::fs::write(&save_file, b"vodka-save").expect("write");
+        assert_eq!(
+            std::fs::read(shared.join("7952987A").join("saves").join("slot0"))
+                .expect("shared read"),
+            b"vodka-save"
+        );
+
+        // User-supplied LARP_DATA_DIR wins and skips preparing <vodka_home>\data.
+        let (dir2, settings2, home2) = fixture();
+        let shared2 = dir2.path().join("shared");
+        let mine = OsStr::new(r"D:\custom-vodka-data");
+        let made2 = spec_with_shared(
+            &settings2,
+            &home2,
+            Some(&shared2),
+            &backups,
+            "20261212-160001",
+            &Inherited {
+                data_dir: Some(mine),
+                ..Default::default()
+            },
+        )
+        .expect("spec2");
+        assert!(made2.env.iter().all(|(k, _)| k != "LARP_DATA_DIR"));
+        assert!(!home2.join("data").exists());
     }
 }

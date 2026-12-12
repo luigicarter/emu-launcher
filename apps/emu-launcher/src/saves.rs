@@ -11,9 +11,13 @@
 //! storage\…, crashes.log, temp\…}`, and `<data root>\00000000\` (the same
 //! shape, system). Only `saves\` decides which copy is newer.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -23,6 +27,12 @@ use crate::settings::{self, Settings};
 
 /// How many backups are kept in `<base>\backups`.
 pub const BACKUPS_KEEP: usize = 10;
+
+/// Windows file attribute marking a symlink or NTFS directory junction.
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// `CREATE_NO_WINDOW`: `cmd.exe /C mklink /J` runs with no console window.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // ---------------------------------------------------------------------------
 // Which copy is newer.
@@ -618,6 +628,400 @@ pub fn prepare_launch_in(
     backup_saves(saves, backups, identity, stamp)
         .map(Prep::BackedUp)
         .map_err(|why| format!("The saves could not be backed up before switching runner ({why})"))
+}
+
+// ---------------------------------------------------------------------------
+// Isolated per-port data directory with live NTFS save junctions.
+
+/// Where a non-`larp` port should keep its own `settings.ini` / `controls.ini`
+/// / `crashes.log` while sharing live saves with `larp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortDataDir {
+    /// The directory to pass as the port's `*_DATA_DIR`.
+    pub data_dir: PathBuf,
+    /// True when `data_dir` is the port's own isolated folder with live
+    /// junctions for `saves` (and `storage`); false when it fell back
+    /// to `shared_saves` directly.
+    pub isolated: bool,
+    /// Non-fatal explanation when falling back or when existing saves
+    /// were merged before linking.
+    pub note: Option<String>,
+}
+
+/// Whether `name` is an 8-hex-digit title folder name (such as `7952987A` or
+/// `00000000`).
+fn is_title_id_hex(name: &str) -> bool {
+    name.len() == 8 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn push_unique_id(out: &mut Vec<String>, id: &str) {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let canonical = if is_title_id_hex(trimmed) {
+        trimmed.to_ascii_uppercase()
+    } else {
+        trimmed.to_string()
+    };
+    if !out
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&canonical))
+    {
+        out.push(canonical);
+    }
+}
+
+/// Collects the title IDs to link for a launch: the title ID from the
+/// `MicrosoftGame.Config` beside `game_exe` (if any), followed by any existing
+/// 8-hex-digit title folders in `shared_saves`.
+pub fn title_ids_for_game(game_exe: Option<&Path>, shared_saves: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(exe) = game_exe
+        && let Some(config) = crate::settings::larp_ini::game_config_beside(exe)
+        && let Ok(text) = std::fs::read_to_string(config)
+        && let Some(id) = crate::settings::larp_ini::title_id_from_config(&text)
+    {
+        push_unique_id(&mut ids, &id);
+    }
+    if let Ok(entries) = std::fs::read_dir(shared_saves) {
+        let mut found: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                is_title_id_hex(&name).then_some(name)
+            })
+            .collect();
+        found.sort_by_key(|name| name.to_ascii_uppercase());
+        for name in found {
+            push_unique_id(&mut ids, &name);
+        }
+    }
+    ids
+}
+
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+fn same_canonical_target(link_path: &Path, target_path: &Path) -> bool {
+    match (
+        std::fs::canonicalize(link_path),
+        std::fs::canonicalize(target_path),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn create_junction(link_path: &Path, target_path: &Path) -> Result<(), String> {
+    let status = Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(link_path)
+        .arg(target_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| format!("failed to run mklink /J: {err}"))?;
+    if !status.success() {
+        return Err(format!("mklink /J exited with {status}"));
+    }
+    let meta = std::fs::symlink_metadata(link_path)
+        .map_err(|err| format!("created link missing ({err})"))?;
+    if !is_reparse_point(&meta) || !same_canonical_target(link_path, target_path) {
+        let _ = std::fs::remove_dir(link_path);
+        return Err("created directory is not a valid junction to target".to_string());
+    }
+    Ok(())
+}
+
+/// Prepares `port_data_dir` so the port keeps its own `settings.ini`,
+/// `controls.ini`, and `crashes.log` while `<port_data_dir>\<id>\saves` and
+/// `<port_data_dir>\<id>\storage` are live NTFS directory junctions into
+/// `shared_saves`. Falls back cleanly to `shared_saves` if no title IDs are
+/// known yet or if junction creation fails.
+pub fn prepare_port_data_dir(
+    port_data_dir: &Path,
+    shared_saves: &Path,
+    title_ids: &[String],
+    backups: &Path,
+    stamp: &str,
+) -> PortDataDir {
+    let fallback = |why: Option<String>| PortDataDir {
+        data_dir: shared_saves.to_path_buf(),
+        isolated: false,
+        note: why,
+    };
+
+    if let Err(err) = std::fs::create_dir_all(shared_saves) {
+        return fallback(Some(format!(
+            "Could not create shared saves dir {} ({err}); using it directly.",
+            shared_saves.display()
+        )));
+    }
+    if let Err(err) = std::fs::create_dir_all(port_data_dir) {
+        return fallback(Some(format!(
+            "Could not create port data dir {} ({err}); using {} directly.",
+            port_data_dir.display(),
+            shared_saves.display()
+        )));
+    }
+    if same_canonical_target(port_data_dir, shared_saves) {
+        return fallback(None);
+    }
+
+    let mut targets: Vec<String> = Vec::new();
+    let mut explicit_zero = false;
+    for id in title_ids {
+        let trimmed = id.trim();
+        if trimmed == "00000000" {
+            explicit_zero = true;
+        }
+        push_unique_id(&mut targets, trimmed);
+    }
+    if let Ok(entries) = std::fs::read_dir(shared_saves) {
+        let mut existing: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                is_title_id_hex(&name).then_some(name)
+            })
+            .collect();
+        existing.sort_by_key(|name| name.to_ascii_uppercase());
+        for name in existing {
+            push_unique_id(&mut targets, &name);
+        }
+    }
+
+    // For "00000000", only link saves and storage if it already exists in
+    // shared_saves or was explicitly requested in title_ids.
+    let zero_in_shared = shared_saves.join("00000000").is_dir();
+    targets.retain(|id| id != "00000000" || zero_in_shared || explicit_zero);
+
+    if targets.is_empty() {
+        return fallback(None);
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+    let mut backed_up_shared = false;
+    let mut backed_up_port = false;
+
+    for id in &targets {
+        let shared_title = shared_saves.join(id);
+        let port_title = port_data_dir.join(id);
+        if let Err(err) = std::fs::create_dir_all(&port_title) {
+            return fallback(Some(format!(
+                "Could not prepare {} ({err}); sharing {} directly.",
+                port_title.display(),
+                shared_saves.display()
+            )));
+        }
+
+        for sub in ["saves", "storage"] {
+            let target_path = shared_title.join(sub);
+            let link_path = port_title.join(sub);
+            if let Err(err) = std::fs::create_dir_all(&target_path) {
+                return fallback(Some(format!(
+                    "Could not create {} ({err}); sharing {} directly.",
+                    target_path.display(),
+                    shared_saves.display()
+                )));
+            }
+
+            match std::fs::symlink_metadata(&link_path) {
+                Ok(meta) if is_reparse_point(&meta) => {
+                    if same_canonical_target(&link_path, &target_path) {
+                        continue;
+                    }
+                    // Stale or broken junction/symlink: remove only the link entry.
+                    if let Err(err) = std::fs::remove_dir(&link_path) {
+                        return fallback(Some(format!(
+                            "Could not replace stale link {} ({err}); sharing {} directly.",
+                            link_path.display(),
+                            shared_saves.display()
+                        )));
+                    }
+                }
+                Ok(meta) if meta.is_dir() => {
+                    if let Some(local_newest) = newest_file_time(&link_path) {
+                        let shared_is_older = newest_file_time(&target_path)
+                            .is_none_or(|shared_newest| local_newest > shared_newest);
+                        if shared_is_older {
+                            if !backed_up_shared {
+                                if let Err(why) =
+                                    backup_saves(shared_saves, backups, "link-merge", stamp)
+                                {
+                                    return fallback(Some(format!(
+                                        "Could not back up shared saves before merging {} ({why}); sharing {} directly.",
+                                        link_path.display(),
+                                        shared_saves.display()
+                                    )));
+                                }
+                                backed_up_shared = true;
+                            }
+                            if let Err(err) = mirror(&link_path, &target_path) {
+                                return fallback(Some(format!(
+                                    "Could not merge {} into shared saves ({err}); sharing {} directly.",
+                                    link_path.display(),
+                                    shared_saves.display()
+                                )));
+                            }
+                            notes.push(format!(
+                                "Merged newer {id}\\{sub} from {} into shared saves before linking.",
+                                port_data_dir.display()
+                            ));
+                        } else if !backed_up_port {
+                            if let Err(why) =
+                                backup_saves(port_data_dir, backups, "port-local", stamp)
+                            {
+                                return fallback(Some(format!(
+                                    "Could not back up port saves in {} ({why}); sharing {} directly.",
+                                    port_data_dir.display(),
+                                    shared_saves.display()
+                                )));
+                            }
+                            backed_up_port = true;
+                        }
+                    }
+                    if let Err(err) = std::fs::remove_dir_all(&link_path) {
+                        return fallback(Some(format!(
+                            "Could not replace real folder {} ({err}); sharing {} directly.",
+                            link_path.display(),
+                            shared_saves.display()
+                        )));
+                    }
+                }
+                Ok(_) => {
+                    return fallback(Some(format!(
+                        "Unexpected file at {}; sharing {} directly.",
+                        link_path.display(),
+                        shared_saves.display()
+                    )));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return fallback(Some(format!(
+                        "Could not inspect {} ({err}); sharing {} directly.",
+                        link_path.display(),
+                        shared_saves.display()
+                    )));
+                }
+            }
+
+            if let Err(why) = create_junction(&link_path, &target_path) {
+                return fallback(Some(format!(
+                    "Could not create save junction {} -> {} ({why}); sharing {} directly.",
+                    link_path.display(),
+                    target_path.display(),
+                    shared_saves.display()
+                )));
+            }
+        }
+    }
+
+    PortDataDir {
+        data_dir: port_data_dir.to_path_buf(),
+        isolated: true,
+        note: (!notes.is_empty()).then(|| notes.join(" ")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone-port save discovery and import.
+
+/// A standalone port's data root that holds saves newer than `shared_saves`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandaloneSaves {
+    pub source_name: String,
+    pub data_dir: PathBuf,
+    pub newest: SystemTime,
+}
+
+fn non_empty_path(value: Option<&OsStr>) -> Option<PathBuf> {
+    let raw = value?;
+    (!raw.to_string_lossy().trim().is_empty()).then(|| PathBuf::from(raw))
+}
+
+/// Default data directories where standalone ports store saves when launched
+/// outside `emu-launcher`.
+pub fn known_standalone_roots(
+    local_app_data: Option<&OsStr>,
+    roaming_app_data: Option<&OsStr>,
+) -> Vec<(&'static str, PathBuf)> {
+    let mut roots = Vec::new();
+    if let Some(local) = non_empty_path(local_app_data) {
+        roots.push(("Darner", local.join("darner").join("data")));
+        roots.push(("jaxe", local.join("jaxe").join("data")));
+        roots.push(("ReVIctory", local.join("revictory").join("data")));
+    }
+    if let Some(roaming) = non_empty_path(roaming_app_data) {
+        roots.push(("GimzzyLarp", roaming.join("GimzzyLarp").join("data")));
+        roots.push((
+            "vodka-rdna",
+            roaming.join("app.vglalala.vodka-rdna").join("data"),
+        ));
+    }
+    roots
+}
+
+/// Returns every candidate whose newest save file is strictly newer than the
+/// newest save in `shared_saves` (or any candidate with saves when `shared_saves`
+/// has none), sorted newest first.
+pub fn discover_newer_standalone(
+    candidates: &[(&str, PathBuf)],
+    shared_saves: &Path,
+) -> Vec<StandaloneSaves> {
+    let shared_newest = newest_save_time(shared_saves);
+    let shared_canon = std::fs::canonicalize(shared_saves).ok();
+    let mut found = Vec::new();
+    for (name, dir) in candidates {
+        if dir == shared_saves {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (shared_canon.as_ref(), std::fs::canonicalize(dir).ok())
+            && a == &b
+        {
+            continue;
+        }
+        let Some(newest) = newest_save_time(dir) else {
+            continue;
+        };
+        if shared_newest.is_none_or(|shared| newest > shared) {
+            found.push(StandaloneSaves {
+                source_name: (*name).to_string(),
+                data_dir: dir.clone(),
+                newest,
+            });
+        }
+    }
+    found.sort_by(|a, b| {
+        b.newest
+            .cmp(&a.newest)
+            .then_with(|| a.source_name.cmp(&b.source_name))
+    });
+    found
+}
+
+/// Imports a discovered standalone port's saves into `shared_saves` after
+/// backing up `shared_saves` first.
+pub fn import_standalone(
+    source: &StandaloneSaves,
+    shared_saves: &Path,
+    backups: &Path,
+    stamp: &str,
+    any_runner_running: bool,
+) -> Result<Merge, String> {
+    merge_newest(
+        &source.data_dir,
+        shared_saves,
+        backups,
+        stamp,
+        any_runner_running,
+    )
 }
 
 #[cfg(test)]
@@ -1608,5 +2012,320 @@ mod tests {
         );
         assert_eq!(tree(&w.shared), before);
         assert!(!w.backups.exists(), "no backup either");
+    }
+
+    #[test]
+    fn title_ids_for_game_reads_config_and_existing_shared_hex_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let game = dir.path().join("game");
+        std::fs::create_dir_all(&game).expect("game dir");
+        let game_exe = game.join("game_scarlett_master.exe");
+        std::fs::write(&game_exe, b"MZ").expect("exe");
+        std::fs::write(
+            game.join("MicrosoftGame.Config"),
+            "<Game><TitleId>7952987a</TitleId></Game>",
+        )
+        .expect("config");
+
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(shared.join("00000000")).expect("00000000");
+        std::fs::create_dir_all(shared.join("abcdef01")).expect("hex");
+        std::fs::create_dir_all(shared.join("not-a-title")).expect("non-hex");
+        std::fs::write(shared.join("7952987A.txt"), b"file").expect("not a dir");
+
+        let ids = title_ids_for_game(Some(&game_exe), &shared);
+        assert_eq!(ids, ["7952987A", "00000000", "ABCDEF01"]);
+
+        // Without a game exe, still discovers existing 8-hex folders.
+        let ids_no_game = title_ids_for_game(None, &shared);
+        assert_eq!(ids_no_game, ["00000000", "ABCDEF01"]);
+    }
+
+    #[test]
+    fn prepare_port_data_dir_falls_back_when_no_title_ids_are_known() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let port = dir.path().join("vodka").join("data");
+        let shared = dir.path().join("shared");
+        let backups = dir.path().join("backups");
+
+        let res = prepare_port_data_dir(&port, &shared, &[], &backups, "20261212-160000");
+        assert_eq!(
+            res,
+            PortDataDir {
+                data_dir: shared.clone(),
+                isolated: false,
+                note: None,
+            }
+        );
+        assert!(shared.is_dir());
+    }
+
+    #[test]
+    fn prepare_port_data_dir_junctions_share_live_saves_and_isolate_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = dir.path().join("shared");
+        let backups = dir.path().join("backups");
+        let port_a = dir.path().join("vodka").join("data");
+        let port_b = dir.path().join("darner").join("data");
+
+        // Pre-seed 00000000 in shared so it is linked alongside 7952987A.
+        std::fs::create_dir_all(shared.join("00000000").join("saves")).expect("00000000");
+
+        let ids = vec!["7952987A".to_string()];
+        let res_a = prepare_port_data_dir(&port_a, &shared, &ids, &backups, "20261212-160001");
+        assert!(res_a.isolated, "{res_a:?}");
+        assert_eq!(res_a.data_dir, port_a);
+        assert_eq!(res_a.note, None);
+
+        let res_b = prepare_port_data_dir(&port_b, &shared, &ids, &backups, "20261212-160002");
+        assert!(res_b.isolated, "{res_b:?}");
+        assert_eq!(res_b.data_dir, port_b);
+
+        // Reparse points are created for 7952987A and 00000000.
+        for port in [&port_a, &port_b] {
+            for id in ["7952987A", "00000000"] {
+                for sub in ["saves", "storage"] {
+                    let link = port.join(id).join(sub);
+                    let meta = std::fs::symlink_metadata(&link).expect("link meta");
+                    assert!(is_reparse_point(&meta), "{}", link.display());
+                    assert!(same_canonical_target(&link, &shared.join(id).join(sub)));
+                }
+            }
+        }
+
+        // Writing a save via port_a is immediately visible in shared and port_b.
+        let save_rel = Path::new("7952987A/saves/0009000000000001/scid/SARC0000~1/v1/0");
+        std::fs::create_dir_all(port_a.join(save_rel).parent().expect("parent")).expect("mkdir");
+        std::fs::write(port_a.join(save_rel), b"save-bytes-v1").expect("write save");
+        assert_eq!(
+            std::fs::read(shared.join(save_rel)).expect("shared read"),
+            b"save-bytes-v1"
+        );
+        assert_eq!(
+            std::fs::read(port_b.join(save_rel)).expect("port_b read"),
+            b"save-bytes-v1"
+        );
+
+        // Each port keeps its own settings.ini isolated.
+        std::fs::write(port_a.join("7952987A").join("settings.ini"), b"upscaler = dlss\n")
+            .expect("ini a");
+        std::fs::write(port_b.join("7952987A").join("settings.ini"), b"upscaler = fsr\n")
+            .expect("ini b");
+        assert!(!shared.join("7952987A").join("settings.ini").exists());
+        assert_eq!(
+            std::fs::read(port_a.join("7952987A").join("settings.ini")).expect("read a"),
+            b"upscaler = dlss\n"
+        );
+        assert_eq!(
+            std::fs::read(port_b.join("7952987A").join("settings.ini")).expect("read b"),
+            b"upscaler = fsr\n"
+        );
+
+        // Idempotent on repeated calls: saves and settings.ini remain intact.
+        let again = prepare_port_data_dir(&port_a, &shared, &ids, &backups, "20261212-160003");
+        assert_eq!(again, res_a);
+        assert_eq!(
+            std::fs::read(port_a.join(save_rel)).expect("after repeat"),
+            b"save-bytes-v1"
+        );
+        assert_eq!(
+            std::fs::read(port_a.join("7952987A").join("settings.ini")).expect("ini after repeat"),
+            b"upscaler = dlss\n"
+        );
+    }
+
+    #[test]
+    fn prepare_port_data_dir_does_not_create_00000000_unless_present_or_requested() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = dir.path().join("shared");
+        let port = dir.path().join("vodka").join("data");
+        let backups = dir.path().join("backups");
+
+        let res = prepare_port_data_dir(
+            &port,
+            &shared,
+            &["7952987A".to_string()],
+            &backups,
+            "20261212-160004",
+        );
+        assert!(res.isolated);
+        assert!(port.join("7952987A").join("saves").is_dir());
+        assert!(!shared.join("00000000").exists());
+        assert!(!port.join("00000000").exists());
+    }
+
+    #[test]
+    fn prepare_port_data_dir_merges_newer_real_saves_and_backs_up_older_port_saves() {
+        // Case 1: port has newer real saves -> backs up shared ("link-merge"), mirrors to shared, junctions.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = dir.path().join("shared");
+        let port = dir.path().join("vodka").join("data");
+        let backups = dir.path().join("backups");
+
+        put(
+            &shared.join("7952987A").join("saves").join("v5").join("0"),
+            b"older shared",
+            9000,
+        );
+        put(
+            &port.join("7952987A").join("saves").join("v6").join("0"),
+            b"newer port",
+            60,
+        );
+        std::fs::write(port.join("7952987A").join("settings.ini"), b"keep me").expect("ini");
+
+        let res = prepare_port_data_dir(
+            &port,
+            &shared,
+            &["7952987A".to_string()],
+            &backups,
+            "20261212-160005",
+        );
+        assert!(res.isolated);
+        assert!(res.note.as_deref().is_some_and(|n| n.contains("Merged newer")));
+        assert!(backups.join(backup_name("20261212-160005", "link-merge")).is_file());
+        assert!(!shared.join("7952987A").join("saves").join("v5").exists());
+        assert_eq!(
+            std::fs::read(shared.join("7952987A").join("saves").join("v6").join("0"))
+                .expect("merged"),
+            b"newer port"
+        );
+        assert_eq!(
+            std::fs::read(port.join("7952987A").join("settings.ini")).expect("ini kept"),
+            b"keep me"
+        );
+        assert!(is_reparse_point(
+            &std::fs::symlink_metadata(port.join("7952987A").join("saves")).expect("junction")
+        ));
+
+        // Case 2: shared is newer than another port's real dir -> backs up port ("port-local"), keeps shared, junctions.
+        let port2 = dir.path().join("darner").join("data");
+        put(
+            &port2.join("7952987A").join("saves").join("v1").join("0"),
+            b"older port2",
+            20000,
+        );
+        let res2 = prepare_port_data_dir(
+            &port2,
+            &shared,
+            &["7952987A".to_string()],
+            &backups,
+            "20261212-160006",
+        );
+        assert!(res2.isolated);
+        assert!(backups.join(backup_name("20261212-160006", "port-local")).is_file());
+        assert_eq!(
+            std::fs::read(port2.join("7952987A").join("saves").join("v6").join("0"))
+                .expect("sees shared"),
+            b"newer port"
+        );
+        assert!(!port2.join("7952987A").join("saves").join("v1").exists());
+    }
+
+    #[test]
+    fn standalone_discovery_and_import_find_and_merge_newer_saves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("LocalAppData");
+        let roaming = dir.path().join("RoamingAppData");
+        let roots = known_standalone_roots(Some(local.as_os_str()), Some(roaming.as_os_str()));
+        assert_eq!(
+            roots
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>(),
+            ["Darner", "jaxe", "ReVIctory", "GimzzyLarp", "vodka-rdna"]
+        );
+        assert_eq!(roots[0].1, local.join("darner").join("data"));
+        assert_eq!(roots[3].1, roaming.join("GimzzyLarp").join("data"));
+        assert_eq!(roots[4].1, roaming.join("app.vglalala.vodka-rdna").join("data"));
+
+        let shared = local.join("larp").join("data");
+        let backups = dir.path().join("backups");
+        put(
+            &shared.join("7952987A").join("saves").join("s0"),
+            b"shared-old",
+            5000,
+        );
+        put(
+            &roots[0].1.join("7952987A").join("saves").join("s1"),
+            b"darner-newer",
+            100,
+        );
+        put(
+            &roots[1].1.join("7952987A").join("saves").join("s2"),
+            b"jaxe-newest",
+            20,
+        );
+        put(
+            &roots[3].1.join("7952987A").join("saves").join("s3"),
+            b"gimzzy-stale",
+            9000,
+        );
+
+        let found = discover_newer_standalone(&roots, &shared);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].source_name, "jaxe");
+        assert_eq!(found[1].source_name, "Darner");
+
+        let merged = import_standalone(&found[0], &shared, &backups, "20261212-160010", false)
+            .expect("import");
+        assert!(matches!(merged, Merge::Merged { files: 1, backup: Some(_) }));
+        assert_eq!(
+            std::fs::read(shared.join("7952987A").join("saves").join("s2")).expect("imported"),
+            b"jaxe-newest"
+        );
+        // After importing jaxe, neither Darner nor jaxe is newer than shared.
+        assert!(discover_newer_standalone(&roots, &shared).is_empty());
+    }
+
+    #[test]
+    fn prepare_port_data_dir_handles_spaces_in_paths_and_same_dir_guard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = dir.path().join("my shared saves");
+        let port = dir.path().join("my port data");
+        let backups = dir.path().join("my backups");
+
+        // Same directory guard: never removes or junctions shared_saves onto itself.
+        put(&shared.join("7952987A").join("saves").join("s0"), b"keep", 10);
+        let same = prepare_port_data_dir(
+            &shared,
+            &shared,
+            &["7952987A".to_string()],
+            &backups,
+            "20261212-161500",
+        );
+        assert_eq!(
+            same,
+            PortDataDir {
+                data_dir: shared.clone(),
+                isolated: false,
+                note: None,
+            }
+        );
+        assert!(!is_reparse_point(
+            &std::fs::symlink_metadata(shared.join("7952987A").join("saves")).expect("meta")
+        ));
+        assert_eq!(
+            std::fs::read(shared.join("7952987A").join("saves").join("s0")).expect("read"),
+            b"keep"
+        );
+
+        // Spaces in both port_data_dir and shared_saves work cleanly with mklink /J.
+        let spaced = prepare_port_data_dir(
+            &port,
+            &shared,
+            &["7952987A".to_string()],
+            &backups,
+            "20261212-161501",
+        );
+        assert!(spaced.isolated, "{spaced:?}");
+        assert_eq!(spaced.data_dir, port);
+        assert!(is_reparse_point(
+            &std::fs::symlink_metadata(port.join("7952987A").join("saves")).expect("link")
+        ));
+        assert_eq!(
+            std::fs::read(port.join("7952987A").join("saves").join("s0")).expect("via junction"),
+            b"keep"
+        );
     }
 }

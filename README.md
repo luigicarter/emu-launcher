@@ -1,85 +1,36 @@
 # emu launcher
 
-A launcher for translation layers. It supports larp, and VODKA on NVIDIA
-cards. One standalone `.exe`, Windows 10/11 x64 only. No game files are
-included: you need your own copy of the game.
+A single standalone launcher (`emu-launcher.exe`) for Xbox Series PC compatibility layers on Windows 10/11 x64. No game files are included: you need your own copy of the game.
+
+Supports five first-class tabs:
+- **larp** (NVIDIA, AMD, Intel Arc)
+- **VODKA** (`skuza/vodka` — NVIDIA GeForce RTX primary, with experimental AMD Radeon RDNA 2+ support in `v0.7.0+`)
+- **Darner** (`TrustNo1/Darner` — high-speed single-exe build for NVIDIA GeForce RTX and AMD Radeon)
+- **larp-amd** (`iceboerg00/larp-amd` — tuned for AMD Radeon RX 6000 / RX 7000 / RX 9000, with NVIDIA and Intel support)
+- **MiniXS** (`Androtim/MiniXS` — low-VRAM single-exe runtime tuned for 8–16 GB AMD Radeon and NVIDIA GeForce RTX GPUs, pre-release `-rc` channel)
 
 ## Get it
 
-Download `emu-launcher.exe` from the
-[Releases page](https://github.com/luigicarter/emu-launcher/releases) and put it
-anywhere. It keeps its files in `Documents\emu-launcher`.
+Download `emu-launcher.exe` from the [Releases page](https://github.com/luigicarter/emu-launcher/releases) and put it anywhere. It keeps its files in `Documents\emu-launcher`.
 
 ## Play
 
-1. **Launch** tab → **Game folder**: pick the folder with your game files (the
-   one with `game_scarlett_master.exe` and `MicrosoftGame.Config`).
-2. **Game exe**: found in that folder automatically, or pick
-   `game_scarlett_master.exe` yourself. It must stay inside the game files
-   folder.
-3. **Setup** tab → **Install larp**: one click. It picks the AMD, Intel Arc or
-   standard (NVIDIA and others) build for your card. **Offer pre-releases** adds
-   the release candidates (test builds) of the chosen build; a build with no
-   stable release yet (Intel Arc for now) uses its test builds either way.
-4. Press **LAUNCH**. The first launch compiles shaders once, which takes a few
-   minutes.
+1. **Game folder**: pick the folder with your game files (`game_scarlett_master.exe` and `MicrosoftGame.Config`) — shared across every tab.
+2. **Game exe**: detected automatically inside the game folder, or pick it manually.
+3. **Install / Setup**: install the emulator you want on its tab in one click. Every download is verified strictly against SHA-256 before unpacking or swapping (`digest`, `.sha256` sidecar, `SHA256SUMS.txt`, or release-note checksum).
+4. **Runtimes & Launch**: run any required runtime setup (`get-runtimes.ps1`, `get-d3d12`, `get-dlss`, `get-fsr`, or administrator `nv-profile`), pick **Launch options** (display mode, Series X/S console profile, quiet logs) and press **LAUNCH**.
 
-## Good to know
+## Unified Shared Saves & Per-Port Settings
 
-- **Saves** live in one folder for every translation layer and larp build,
-  `AppData\Local\larp\data`, so switching keeps your progress. When you switch to
-  another runner, the launcher backs your saves up first, to
-  `Documents\emu-launcher\backups` (the newest ten are kept). **Back up now** is
-  on the Launch tab.
-- **Optimized textures** (Launch tab → Memory) lowers larp's texture detail one
-  level and nothing else: larp's streaming budget stays automatic, because a
-  budget set too low leaves textures blurry or missing.
-- **Settings** → **Game settings** is larp's in-game settings; **Settings** →
-  **Flags** is larp's `LARP_*` switches, for fixes and testing, with a Reset
-  button.
-- On an **NVIDIA** card, the first launch asks once for a one-time driver setup
-  (it raises NVIDIA's shader heap for larp to avoid crashes). Windows asks for
-  administrator permission for that one step only. **Setup** → **NVIDIA driver
-  profile** does it any time.
-- **Setup** asks where to put larp. If you already have larp somewhere, point
-  the launcher at it (**I already have larp…**) and it updates that copy in
-  place. Your saves live in AppData, so moving the larp folder is safe, and its
-  shader cache moves with it.
-- **Updates**: the launcher and larp each tell you when a new version is out;
-  one click updates them. larp's releases are read from both git.larpcity.xyz
-  (larp's own server, where a release appears first) and GitHub, and a download
-  is checked against its SHA-256 before it is installed.
-- Building larp from source is optional (**Setup** → **Build from source**). A
-  source build borrows D3D12, FSR and DLSS from the installed larp.
-
-## VODKA
-
-[VODKA](https://github.com/skuza-oss/vodka) is skuza's separate fork of larp for
-NVIDIA cards. It has a tab of its own.
-
-- **NVIDIA GeForce RTX only.** On an AMD or Intel card the VODKA tab is greyed
-  out, with the reason on hover (AMD cards crash in its shader compiler; use
-  larp's AMD build there). It is also greyed out while the card is still being
-  detected.
-- **Install / Update** reads VODKA's releases from GitHub, or from the
-  git.gtahub.st mirror when GitHub fails. The download is checked against the
-  release's SHA-256 (GitHub's digest, else the release's `SHA256SUMS.txt`) and
-  nothing unverified is installed. It goes to `Documents\emu-launcher\vodka`;
-  an update replaces only VODKA's own files and keeps its runtimes, cache and
-  anything you added.
-- **Runtimes** (Direct3D 12 and the upscalers) are fetched by VODKA's own
-  `scripts\get-runtimes.ps1`, which checks pinned hashes. The launcher starts it
-  for you after an install; **Download runtimes** runs it again, and its log is
-  one click away.
-- VODKA has **its own shader cache**, apart from larp's. **Saves are shared**
-  with larp and backed up automatically when you switch between the two, like
-  switching larp builds. The game folder is the same one.
-- **Open VODKA's settings** starts VODKA's own app for graphics, controls and PC
-  Setup.
+- **One live save folder (`AppData\Local\larp\data\<TITLEID>\saves`)**: every port shares the exact same live saves seamlessly via Windows NTFS directory junctions (`saves` and `storage` linked from `<port_home>\data\<TITLEID>\` to `AppData\Local\larp\data\<TITLEID>\`, with automatic fallback if junctions are unavailable).
+- **Isolated per-port `settings.ini`**: each port keeps its own `<port_home>\data\<TITLEID>\settings.ini` and `controls.ini` so differing settings never collide or overwrite another port's configuration.
+- **In-pane Launch options + Settings editor**: every port pane (`VODKA`, `Darner`, `larp-amd`, `MiniXS`) exposes both its **Launch** controls and a dedicated **Settings** sub-tab with search, changed-option counts, and Reset to defaults for that port's own `settings.ini`.
+- **Automatic backups & standalone save import**: switching runners backs up your shared saves to `Documents\emu-launcher\backups` (newest ten kept). **Back up now** and **Open backups** live on every Launch tab, and if newer saves exist in a standalone port folder (`Darner`, `jaxe`, `ReVIctory`, `GimzzyLarp`, `vodka-rdna`), an **Import newest save** banner appears automatically.
+- **Updates & self-update**: releases are fetched directly from upstream GitHub and `git.larpcity.xyz` / `git.gtahub.st` mirrors with SHA-256 verification before atomic installation.
 
 ## Build the launcher from source
 
-```
+```powershell
 cargo build --release -p emu-launcher
 ```
 

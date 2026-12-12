@@ -29,19 +29,34 @@ pub enum Emulator {
     /// larp, the compatibility layer for one Xbox PC title.
     #[default]
     Larp,
-    /// VODKA, skuza's NVIDIA-only fork of larp ([`crate::vodka_release`]).
+    /// VODKA, skuza's fork of larp ([`crate::vodka_release`]).
     Vodka,
+    /// TrustNo1's Darner port ([`crate::ports::PortId::Darner`]).
+    Darner,
+    /// iceboerg00's AMD-tuned larp fork ([`crate::ports::PortId::LarpAmd`]).
+    LarpAmd,
+    /// Androtim's low-VRAM MiniXS port ([`crate::ports::PortId::MiniXs`]).
+    MiniXs,
 }
 
 impl Emulator {
     /// Every emulator, in tab order.
-    pub const ALL: [Emulator; 2] = [Emulator::Larp, Emulator::Vodka];
+    pub const ALL: [Emulator; 5] = [
+        Emulator::Larp,
+        Emulator::Vodka,
+        Emulator::Darner,
+        Emulator::LarpAmd,
+        Emulator::MiniXs,
+    ];
 
     /// The emulator's name (also the folder name under `logs\`).
     pub fn name(self) -> &'static str {
         match self {
             Emulator::Larp => "larp",
             Emulator::Vodka => "vodka",
+            Emulator::Darner => "darner",
+            Emulator::LarpAmd => "larp-amd",
+            Emulator::MiniXs => "minixs",
         }
     }
 
@@ -50,6 +65,19 @@ impl Emulator {
         match self {
             Emulator::Larp => "larp",
             Emulator::Vodka => "VODKA",
+            Emulator::Darner => "Darner",
+            Emulator::LarpAmd => "larp-amd",
+            Emulator::MiniXs => "MiniXS",
+        }
+    }
+
+    /// Corresponding [`crate::ports::PortId`] for community ports.
+    pub fn port_id(self) -> Option<crate::ports::PortId> {
+        match self {
+            Emulator::Darner => Some(crate::ports::PortId::Darner),
+            Emulator::LarpAmd => Some(crate::ports::PortId::LarpAmd),
+            Emulator::MiniXs => Some(crate::ports::PortId::MiniXs),
+            Emulator::Larp | Emulator::Vodka => None,
         }
     }
 }
@@ -78,40 +106,81 @@ pub fn demo_vendor() -> Option<GpuVendor> {
     }
 }
 
-/// What the demo switch's value asks for (`nvidia`, any case; anything else
-/// does nothing).
+/// What the demo switch's value asks for (`nvidia`, `amd`, or `intel`, any case;
+/// anything else does nothing).
 #[cfg(debug_assertions)]
 fn demo_vendor_from(value: Option<&str>) -> Option<GpuVendor> {
-    value
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("nvidia"))
-        .then_some(GpuVendor::Nvidia)
+    let trimmed = value?.trim();
+    if trimmed.eq_ignore_ascii_case("nvidia") {
+        Some(GpuVendor::Nvidia)
+    } else if trimmed.eq_ignore_ascii_case("amd") {
+        Some(GpuVendor::Amd)
+    } else if trimmed.eq_ignore_ascii_case("intel") {
+        Some(GpuVendor::Intel)
+    } else {
+        None
+    }
+}
+
+/// Whether `emulator` can be used on an adapter with `vendor`, `sm66`, and
+/// `mesh_shaders` (`None`: not known yet); `scanning` is the GPU scan still
+/// running.
+pub fn availability_for_adapter(
+    emulator: Emulator,
+    vendor: Option<GpuVendor>,
+    sm66: bool,
+    mesh_shaders: bool,
+    scanning: bool,
+) -> Availability {
+    match emulator {
+        Emulator::Larp => Ok(()),
+        _ if scanning => Err(DETECTING.to_string()),
+        Emulator::Vodka => vodka_release::supported_adapter(vendor, sm66, mesh_shaders),
+        Emulator::Darner | Emulator::LarpAmd | Emulator::MiniXs => {
+            let port = emulator.port_id().expect("port emulator has PortId");
+            crate::ports::supported_adapter(port, vendor, sm66, mesh_shaders)
+        }
+    }
 }
 
 /// Whether `emulator` can be used on a card of `vendor` (`None`: not known
-/// yet); `scanning` is the GPU scan still running. larp runs on anything;
-/// VODKA is NVIDIA's alone ([`vodka_release::supported`]).
+/// yet); `scanning` is the GPU scan still running (assumes SM 6.6 + mesh shaders).
 pub fn availability_for(
     emulator: Emulator,
     vendor: Option<GpuVendor>,
     scanning: bool,
 ) -> Availability {
-    match emulator {
-        Emulator::Larp => Ok(()),
-        Emulator::Vodka if scanning => Err(DETECTING.to_string()),
-        Emulator::Vodka => vodka_release::supported(vendor),
-    }
+    availability_for_adapter(emulator, vendor, true, true, scanning)
 }
 
-/// [`availability_for`] with the card the launch would use
-/// ([`settings::active_vendor`], or the debug demo switch's, [`demo_vendor`]).
+/// [`availability_for_adapter`] with the card the launch would use: the debug
+/// demo vendor override (as a modern DX12 Ultimate card), else the active
+/// adapter's vendor, `sm66`, and `mesh_shaders`.
 pub fn availability(
     emulator: Emulator,
     settings: &Settings,
     adapters: &[AdapterInfo],
     scanning: bool,
 ) -> Availability {
-    let vendor = demo_vendor().or_else(|| settings::active_vendor(settings, adapters));
-    availability_for(emulator, vendor, scanning)
+    if let Some(demo) = demo_vendor() {
+        return availability_for(emulator, Some(demo), scanning);
+    }
+    match settings::active_adapter(settings, adapters) {
+        Some(card) => availability_for_adapter(
+            emulator,
+            Some(GpuVendor::from_vendor_id(card.vendor_id)),
+            card.sm66,
+            card.mesh_shaders,
+            scanning,
+        ),
+        None => availability_for_adapter(emulator, None, false, false, scanning),
+    }
+}
+
+/// The GPU vendor the launcher acts on: the debug demo override (if any), else
+/// the active adapter's vendor.
+pub fn effective_vendor(settings: &Settings, adapters: &[AdapterInfo]) -> Option<GpuVendor> {
+    demo_vendor().or_else(|| settings::active_vendor(settings, adapters))
 }
 
 /// Every emulator with its availability, in tab order.
@@ -161,12 +230,28 @@ pub fn gpu_label(adapters: &[AdapterInfo], scanning: bool) -> String {
     }
 }
 
-/// The top bar: "emu launcher" and one pill per emulator on the left (a
-/// greyed-out one, with its reason on hover, when `availability` says it
-/// cannot be used; an active one that cannot is switched back to larp first);
-/// on the right the active GPU as a chip, the launcher's version menu and,
-/// when a newer launcher exists, its update button. The panel around it is
-/// [`panel_frame`]; a line under it carries the update's notes and errors.
+fn draw_pills(ui: &mut egui::Ui, active: &mut Emulator, availability: &[(Emulator, Availability)]) {
+    for emulator in Emulator::ALL {
+        let unavailable = availability
+            .iter()
+            .find(|(candidate, _)| *candidate == emulator)
+            .and_then(|(_, result)| result.as_ref().err());
+        match unavailable {
+            Some(reason) => {
+                style::pill_disabled(ui, emulator.label(), reason);
+            }
+            None => {
+                if style::pill(ui, emulator.label(), *active == emulator).clicked() {
+                    *active = emulator;
+                }
+            }
+        }
+    }
+}
+
+/// The top bar: "emu launcher" and one pill per emulator (collapsing into a
+/// clean two-row layout when the window is narrower than 880 px), plus the
+/// active GPU chip and launcher update controls.
 pub fn top_bar(
     ui: &mut egui::Ui,
     active: &mut Emulator,
@@ -175,28 +260,16 @@ pub fn top_bar(
     availability: &[(Emulator, Availability)],
 ) {
     settle_active(active, availability);
-    ui.horizontal(|ui| {
+    let compact = ui.available_width() < 880.0;
+    let draw_title_and_right = |ui: &mut egui::Ui| {
         ui.set_min_height(32.0);
         ui.add(
             egui::Label::new(style::semibold(ui, "emu launcher", 16.0).color(style::TEXT))
                 .selectable(false),
         );
-        ui.add_space(8.0);
-        for emulator in Emulator::ALL {
-            let unavailable = availability
-                .iter()
-                .find(|(candidate, _)| *candidate == emulator)
-                .and_then(|(_, result)| result.as_ref().err());
-            match unavailable {
-                Some(reason) => {
-                    style::pill_disabled(ui, emulator.label(), reason);
-                }
-                None => {
-                    if style::pill(ui, emulator.label(), *active == emulator).clicked() {
-                        *active = emulator;
-                    }
-                }
-            }
+        if !compact {
+            ui.add_space(8.0);
+            draw_pills(ui, active, availability);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // Right to left: the update button sits furthest right, then the
@@ -204,7 +277,15 @@ pub fn top_bar(
             self_update::top_bar_controls(ui, updater);
             style::chip_with(ui, Some(style::glyph::DISPLAY), gpu, style::Tone::Muted);
         });
-    });
+    };
+    ui.horizontal(draw_title_and_right);
+    if compact {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.set_min_height(28.0);
+            draw_pills(ui, active, availability);
+        });
+    }
     self_update::note_line(ui, updater);
 }
 
@@ -235,14 +316,28 @@ mod tests {
     }
 
     #[test]
-    fn the_registry_lists_larp_then_vodka() {
-        assert_eq!(Emulator::ALL, [Emulator::Larp, Emulator::Vodka]);
+    fn the_registry_lists_all_five_emulators() {
+        assert_eq!(
+            Emulator::ALL,
+            [
+                Emulator::Larp,
+                Emulator::Vodka,
+                Emulator::Darner,
+                Emulator::LarpAmd,
+                Emulator::MiniXs,
+            ]
+        );
         assert_eq!(Emulator::default(), Emulator::Larp);
-        // The names are the folders under logs\, the labels the tabs'.
         assert_eq!(Emulator::Larp.name(), "larp");
         assert_eq!(Emulator::Vodka.name(), "vodka");
+        assert_eq!(Emulator::Darner.name(), "darner");
+        assert_eq!(Emulator::LarpAmd.name(), "larp-amd");
+        assert_eq!(Emulator::MiniXs.name(), "minixs");
         assert_eq!(Emulator::Larp.label(), "larp");
         assert_eq!(Emulator::Vodka.label(), "VODKA");
+        assert_eq!(Emulator::Darner.label(), "Darner");
+        assert_eq!(Emulator::LarpAmd.label(), "larp-amd");
+        assert_eq!(Emulator::MiniXs.label(), "MiniXS");
     }
 
     #[test]
@@ -279,6 +374,10 @@ mod tests {
         let mut updater = SelfUpdater::new(std::path::PathBuf::from(r"D:\Tools\emu-launcher.exe"));
         let mut output = ctx.run_ui(
             egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(980.0, 200.0),
+                )),
                 events,
                 ..Default::default()
             },
@@ -320,33 +419,43 @@ mod tests {
         vec![egui::Event::PointerMoved(pos), press(true), press(false)]
     }
 
-    const AMD_TEXT: &str = "VODKA runs on NVIDIA GeForce RTX cards only: AMD Radeon cards crash \
-         in its shader compiler. Use larp's AMD build.";
+    const INTEL_TEXT: &str = "VODKA runs on NVIDIA GeForce RTX and AMD Radeon (v0.7.0+, \
+         experimental) cards only: Intel Arc cards are not supported. Use larp's Intel Arc build.";
 
     #[test]
-    fn vodka_is_unavailable_on_amd_and_intel_while_scanning_and_with_no_card() {
+    fn vodka_is_available_on_nvidia_and_amd_and_unavailable_on_intel_while_scanning_and_with_no_card() {
         let amd = [card("AMD Radeon RX 9070 XT", 16 << 30, true)];
         let settings = Settings::default();
         let found = availabilities(&settings, &amd, false);
-        assert_eq!(found[0], (Emulator::Larp, Ok(())));
-        assert_eq!(found[1], (Emulator::Vodka, Err(AMD_TEXT.to_string())));
+        assert_eq!(
+            found,
+            [
+                (Emulator::Larp, Ok(())),
+                (Emulator::Vodka, Ok(())),
+                (Emulator::Darner, Ok(())),
+                (Emulator::LarpAmd, Ok(())),
+                (Emulator::MiniXs, Ok(())),
+            ]
+        );
         let intel = [AdapterInfo {
             vendor_id: 0x8086,
             ..card("Intel Arc B580", 12 << 30, true)
         }];
         let found = availabilities(&settings, &intel, false);
-        assert!(
-            found[1]
-                .1
-                .as_ref()
-                .is_err_and(|why| why.contains("Intel Arc")),
-            "{found:?}"
-        );
+        assert_eq!(found[0], (Emulator::Larp, Ok(())));
+        assert_eq!(found[1], (Emulator::Vodka, Err(INTEL_TEXT.to_string())));
+        assert!(found[2].1.is_err());
+        assert_eq!(found[3], (Emulator::LarpAmd, Ok(())));
+        assert!(found[4].1.is_err());
         // While the scan runs it says so, whatever the (empty) list holds.
         let found = availabilities(&settings, &[], true);
         assert_eq!(
             found[1],
             (Emulator::Vodka, Err("Detecting GPU…".to_string()))
+        );
+        assert_eq!(
+            found[2],
+            (Emulator::Darner, Err("Detecting GPU…".to_string()))
         );
         // Scanned and nothing found.
         let found = availabilities(&settings, &[], false);
@@ -362,18 +471,22 @@ mod tests {
     }
 
     #[test]
-    fn vodka_is_available_on_an_nvidia_card_the_launch_would_use() {
+    fn vodka_is_available_on_an_nvidia_or_amd_card_and_unavailable_on_an_intel_card() {
         let nvidia = AdapterInfo {
             vendor_id: 0x10DE,
             luid: 2,
             ..card("NVIDIA GeForce RTX 4070", 12 << 30, true)
         };
-        let amd = card("AMD Radeon RX 9070 XT", 16 << 30, true);
+        let intel = AdapterInfo {
+            vendor_id: 0x8086,
+            luid: 3,
+            ..card("Intel Arc B580", 12 << 30, true)
+        };
         let settings = Settings::default();
         let found = availabilities(&settings, std::slice::from_ref(&nvidia), false);
         assert_eq!(found[1], (Emulator::Vodka, Ok(())));
         // With both cards the one the settings choose decides.
-        let both = [amd.clone(), nvidia.clone()];
+        let both = [intel.clone(), nvidia.clone()];
         let on_nvidia = Settings {
             adapter: settings::Adapter::Luid(nvidia.luid),
             ..Settings::default()
@@ -382,13 +495,13 @@ mod tests {
             availability(Emulator::Vodka, &on_nvidia, &both, false),
             Ok(())
         );
-        let on_amd = Settings {
-            adapter: settings::Adapter::Luid(amd.luid),
+        let on_intel = Settings {
+            adapter: settings::Adapter::Luid(intel.luid),
             ..Settings::default()
         };
         assert_eq!(
-            availability(Emulator::Vodka, &on_amd, &both, false),
-            Err(AMD_TEXT.to_string())
+            availability(Emulator::Vodka, &on_intel, &both, false),
+            Err(INTEL_TEXT.to_string())
         );
     }
 
@@ -396,7 +509,7 @@ mod tests {
     fn an_active_vodka_is_switched_back_to_larp_when_it_becomes_unavailable() {
         let unavailable = [
             (Emulator::Larp, Ok(())),
-            (Emulator::Vodka, Err(AMD_TEXT.to_string())),
+            (Emulator::Vodka, Err(INTEL_TEXT.to_string())),
         ];
         let available = [(Emulator::Larp, Ok(())), (Emulator::Vodka, Ok(()))];
         let mut active = Emulator::Vodka;
@@ -442,24 +555,22 @@ mod tests {
     }
 
     #[test]
-    fn the_vodka_tab_is_drawn_greyed_out_and_not_clickable_on_amd() {
+    fn the_vodka_tab_is_drawn_greyed_out_and_not_clickable_when_unavailable() {
         let ctx = egui::Context::default();
-        let amd = [
+        let intel = [
             (Emulator::Larp, Ok(())),
-            (Emulator::Vodka, Err(AMD_TEXT.to_string())),
+            (Emulator::Vodka, Err(INTEL_TEXT.to_string())),
         ];
         let mut active = Emulator::Larp;
-        // A first pass lays the bar out (egui hits the last pass's layout).
-        let texts = run_bar(&ctx, &mut active, &amd, Vec::new());
+        let texts = run_bar(&ctx, &mut active, &intel, Vec::new());
         assert!(
             names(&texts).contains(&"VODKA"),
             "drawn: {:?}",
             names(&texts)
         );
         let events = click_on(&texts, "VODKA");
-        run_bar(&ctx, &mut active, &amd, events);
+        run_bar(&ctx, &mut active, &intel, events);
         assert_eq!(active, Emulator::Larp, "a greyed-out tab is not clickable");
-        // Available, the same click selects it.
         let both = [(Emulator::Larp, Ok(())), (Emulator::Vodka, Ok(()))];
         let ctx = egui::Context::default();
         let texts = run_bar(&ctx, &mut active, &both, Vec::new());
@@ -519,7 +630,6 @@ mod tests {
         ]);
         assert!(!clicked, "no click, no press");
         assert_eq!(colors, [("VODKA".to_string(), style::FAINT)]);
-        // The enabled pill, in the same place, does report it.
         let mut enabled_clicked = false;
         let ctx = egui::Context::default();
         for events in [
@@ -540,22 +650,20 @@ mod tests {
         assert!(enabled_clicked, "the control: a normal pill is clicked");
     }
 
-    /// The reason is the greyed-out tab's hover text: with the pointer on it
-    /// (and the tooltip delay gone) the text is drawn.
     #[test]
     fn hovering_the_greyed_out_tab_shows_the_reason() {
         let ctx = egui::Context::default();
         ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
-        let amd = [
+        let intel = [
             (Emulator::Larp, Ok(())),
-            (Emulator::Vodka, Err(AMD_TEXT.to_string())),
+            (Emulator::Vodka, Err(INTEL_TEXT.to_string())),
         ];
         let mut active = Emulator::Larp;
-        let texts = run_bar(&ctx, &mut active, &amd, Vec::new());
+        let texts = run_bar(&ctx, &mut active, &intel, Vec::new());
         assert!(
             !names(&texts)
                 .iter()
-                .any(|t| t.contains("AMD Radeon cards crash")),
+                .any(|t| t.contains("Intel Arc cards are not supported")),
             "no tooltip before the pointer is there: {:?}",
             names(&texts)
         );
@@ -564,7 +672,6 @@ mod tests {
             .find(|(text, _, _)| text == "VODKA")
             .expect("the tab");
         let pos = *at + *size / 2.0;
-        // The pointer arrives, then rests for a few frames.
         let mut shown = Vec::new();
         for frame in 0..4 {
             let events = if frame == 0 {
@@ -572,22 +679,84 @@ mod tests {
             } else {
                 Vec::new()
             };
-            shown = run_bar(&ctx, &mut active, &amd, events);
+            shown = run_bar(&ctx, &mut active, &intel, events);
         }
         assert!(
-            names(&shown).contains(&AMD_TEXT),
+            names(&shown).contains(&INTEL_TEXT),
             "the tooltip with the reason: {:?}",
             names(&shown)
         );
         assert_eq!(active, Emulator::Larp);
     }
 
+    #[test]
+    fn the_top_bar_draws_all_five_tabs_at_both_980px_and_720px_without_overlap() {
+        let ctx = egui::Context::default();
+        let mut active = Emulator::default();
+        let all_ok: Vec<_> = Emulator::ALL.into_iter().map(|e| (e, Ok(()))).collect();
+        for width in [980.0_f32, 720.0_f32] {
+            let mut updater =
+                SelfUpdater::new(std::path::PathBuf::from(r"D:\Tools\emu-launcher.exe"));
+            let mut texts = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 200.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    top_bar(
+                        ui,
+                        &mut active,
+                        "NVIDIA GeForce RTX 4080 · 16 GB",
+                        &mut updater,
+                        &all_ok,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            fn walk(s: &egui::epaint::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+                match s {
+                    egui::epaint::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos)),
+                    egui::epaint::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                walk(&c.shape, &mut texts);
+            }
+            let drawn_labels: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+            for emu in Emulator::ALL {
+                assert!(drawn_labels.contains(&emu.label()), "{width}: {drawn_labels:?}");
+            }
+            assert!(drawn_labels.contains(&"NVIDIA GeForce RTX 4080 · 16 GB"));
+            let title_y = texts
+                .iter()
+                .find(|(t, _)| t == "emu launcher")
+                .map(|(_, p)| p.y)
+                .expect("title");
+            let tab_y = texts
+                .iter()
+                .find(|(t, _)| t == "MiniXS")
+                .map(|(_, p)| p.y)
+                .expect("MiniXS tab");
+            if width < 880.0 {
+                assert!(tab_y > title_y, "expected 2-row bar at {width}px");
+            } else {
+                assert!((tab_y - title_y).abs() < 12.0, "expected 1-row bar at {width}px");
+            }
+        }
+    }
+
     #[cfg(debug_assertions)]
     #[test]
-    fn the_demo_vendor_switch_only_asks_for_nvidia_and_only_in_a_debug_build() {
+    fn the_demo_vendor_switch_supports_nvidia_amd_and_intel_in_debug_builds() {
         assert_eq!(demo_vendor_from(None), None);
         assert_eq!(demo_vendor_from(Some("")), None);
-        assert_eq!(demo_vendor_from(Some("amd")), None);
+        assert_eq!(demo_vendor_from(Some("amd")), Some(GpuVendor::Amd));
+        assert_eq!(demo_vendor_from(Some("INTEL")), Some(GpuVendor::Intel));
         assert_eq!(demo_vendor_from(Some("nvidia")), Some(GpuVendor::Nvidia));
         assert_eq!(demo_vendor_from(Some(" NVIDIA ")), Some(GpuVendor::Nvidia));
         // The pure rule is the same with a card that is not NVIDIA's, so the
@@ -603,8 +772,11 @@ mod tests {
         // With the switch unset the real card decides.
         if std::env::var_os("EMU_LAUNCHER_DEMO_VENDOR").is_none() {
             assert_eq!(demo_vendor(), None);
-            let amd = [card("AMD Radeon RX 9070 XT", 16 << 30, true)];
-            assert!(availability(Emulator::Vodka, &Settings::default(), &amd, false).is_err());
+            let intel = [AdapterInfo {
+                vendor_id: 0x8086,
+                ..card("Intel Arc B580", 12 << 30, true)
+            }];
+            assert!(availability(Emulator::Vodka, &Settings::default(), &intel, false).is_err());
         }
     }
 
@@ -614,5 +786,46 @@ mod tests {
     #[test]
     fn a_release_build_has_no_demo_vendor_switch() {
         assert_eq!(demo_vendor(), None);
+    }
+
+    #[test]
+    fn pre_rdna2_pascal_and_intel_arc_grey_out_unsupported_ports_while_keeping_larp() {
+        let settings = Settings::default();
+
+        // Pre-RDNA2 AMD (RX 5700 XT: sm66=true, mesh_shaders=false)
+        let rx5700 = [AdapterInfo {
+            mesh_shaders: false,
+            ..card("AMD Radeon RX 5700 XT", 8 << 30, true)
+        }];
+        let found = availabilities(&settings, &rx5700, false);
+        assert_eq!(found[0], (Emulator::Larp, Ok(())));
+        for (emu, res) in &found[1..] {
+            assert!(res.is_err(), "{emu:?} must be unavailable without mesh shaders");
+        }
+
+        // Pascal NVIDIA (GTX 1080: sm66=false, mesh_shaders=false)
+        let gtx1080 = [AdapterInfo {
+            vendor_id: 0x10DE,
+            sm66: false,
+            mesh_shaders: false,
+            ..card("NVIDIA GeForce GTX 1080", 8 << 30, true)
+        }];
+        let found = availabilities(&settings, &gtx1080, false);
+        assert_eq!(found[0], (Emulator::Larp, Ok(())));
+        for (emu, res) in &found[1..] {
+            assert!(res.is_err(), "{emu:?} must be unavailable without SM 6.6 / mesh shaders");
+        }
+
+        // Intel Arc B580 (sm66=true, mesh_shaders=true): larp + larp-amd enabled; VODKA/Darner/MiniXS greyed out
+        let arc = [AdapterInfo {
+            vendor_id: 0x8086,
+            ..card("Intel Arc B580", 12 << 30, true)
+        }];
+        let found = availabilities(&settings, &arc, false);
+        assert_eq!(found[0], (Emulator::Larp, Ok(())));
+        assert!(found[1].1.is_err(), "VODKA unavailable on Intel Arc");
+        assert!(found[2].1.is_err(), "Darner unavailable on Intel Arc");
+        assert_eq!(found[3], (Emulator::LarpAmd, Ok(())));
+        assert!(found[4].1.is_err(), "MiniXS unavailable on Intel Arc");
     }
 }

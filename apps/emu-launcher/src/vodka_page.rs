@@ -20,16 +20,20 @@ use crate::larp_page::{game_status, spawn_dialog, status_text};
 use crate::larp_release::{Progress, ReleaseError, Stage};
 use crate::launch::{self, LaunchSpec};
 use crate::saves;
-use crate::settings::larp_ini::{running_larp_images, running_vodka_images, vodka_running_in};
-use crate::settings::larp_ui::{self, PathAction};
-use crate::settings::{self, Settings};
+use crate::settings::larp_ini::{
+    IniSession, any_other_runner_running, running_larp_images, running_port_images,
+    running_vodka_images, vodka_running_in,
+};
+use crate::settings::larp_settings_tab::{self, TabState};
+use crate::settings::larp_ui::{self, PathAction, PortSubTab, StandaloneImportState};
+use crate::settings::{self, GpuVendor, Settings};
 use crate::style::{self, ButtonKind, Tone};
 use crate::vodka_release::{
     self as vodka, RuntimesOutcome, VodkaAction, VodkaInstalled, VodkaRelease, VodkaReport,
 };
 
 /// What the About card says.
-pub const ABOUT: &str = "VODKA by skuza is a separate, NVIDIA-only fork of larp aimed at higher frame rates. It plays the same game folder and the same saves.";
+pub const ABOUT: &str = "VODKA by skuza is a separate fork of larp aimed at higher frame rates, built for NVIDIA GeForce RTX with experimental AMD Radeon RDNA 2+ support in v0.7.0+. It plays the same game folder and the same saves.";
 
 /// VODKA's home page.
 pub const REPO_URL: &str = "https://github.com/skuza-oss/vodka";
@@ -62,6 +66,7 @@ struct RuntimesRun {
 /// What the launcher keeps for VODKA: the check, the install, the runtimes
 /// download, the running launch and its log.
 pub struct VodkaPage {
+    pub sub: PortSubTab,
     runner: launch::Runner,
     /// A close-on-launch launch inside its survival window (see
     /// [`crate::larp_page`]).
@@ -103,10 +108,14 @@ pub struct VodkaPage {
     /// the page shows).
     vodka_running: bool,
     larp_running: bool,
+    other_running: bool,
     running_checked: Option<Instant>,
     shown_at: Option<Instant>,
     /// Why VODKA's own settings app did not start.
     settings_note: Option<String>,
+    ini: IniSession,
+    ini_tab: TabState,
+    saves_ui: StandaloneImportState,
     spawner: Spawner,
 }
 
@@ -128,25 +137,25 @@ fn persist(settings: &Settings) {
 }
 
 /// Opens a folder in Explorer (made first when it is not there yet).
-fn open_folder(path: &Path) {
+pub(crate) fn open_folder(path: &Path) {
     let _ = std::fs::create_dir_all(path);
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
 /// Opens a file in the program Windows has for it.
-fn open_file(path: &Path) {
+pub(crate) fn open_file(path: &Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
 /// Opens a web address in the default browser.
-fn open_url(url: &str) {
+pub(crate) fn open_url(url: &str) {
     if url.starts_with("https://") {
         let _ = std::process::Command::new("explorer").arg(url).spawn();
     }
 }
 
 /// A link-looking text that reports a click.
-fn link(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub(crate) fn link(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
         egui::Label::new(
             egui::RichText::new(text)
@@ -161,7 +170,7 @@ fn link(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 /// A button that is greyed out, with `reason` on hover, while `reason` is
 /// given. Returns whether it was clicked.
-fn gated_button(
+pub(crate) fn gated_button(
     ui: &mut egui::Ui,
     kind: ButtonKind,
     text: &str,
@@ -181,7 +190,11 @@ fn gated_button(
 
 /// The Install card's accent button; `reason` greys it out. Returns whether
 /// it was clicked.
-fn primary_install_button(ui: &mut egui::Ui, label: &str, reason: Option<&str>) -> bool {
+pub(crate) fn primary_install_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    reason: Option<&str>,
+) -> bool {
     ui.add_enabled_ui(reason.is_none(), |ui| {
         let button = style::button(
             ui,
@@ -277,6 +290,7 @@ fn spawn_real(
 impl VodkaPage {
     pub fn new() -> VodkaPage {
         VodkaPage {
+            sub: PortSubTab::Launch,
             runner: launch::Runner::new(),
             launching: None,
             log_view: Vec::new(),
@@ -300,9 +314,13 @@ impl VodkaPage {
             runtimes_starter: vodka::run_runtimes,
             vodka_running: false,
             larp_running: false,
+            other_running: false,
             running_checked: None,
             shown_at: None,
             settings_note: None,
+            ini: IniSession::new(),
+            ini_tab: TabState::default(),
+            saves_ui: StandaloneImportState::default(),
             spawner: spawn_real,
         }
     }
@@ -418,8 +436,11 @@ impl VodkaPage {
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
         {
             self.running_checked = Some(Instant::now());
-            self.vodka_running = vodka_running_in(home, &running_vodka_images());
+            let all = running_port_images();
+            self.vodka_running = vodka_running_in(home, &all);
             self.larp_running = !running_larp_images().is_empty();
+            self.other_running = !self.larp_running
+                && any_other_runner_running(home, &["vodka.exe", "vodka-launcher.exe"], &all);
         }
     }
 
@@ -679,14 +700,15 @@ impl VodkaPage {
     // -- LAUNCH --------------------------------------------------------------
 
     /// Why LAUNCH cannot start now (the first reason), or none: the card is not
-    /// NVIDIA's, VODKA is not installed, an install or a runtimes download is
-    /// running, the runtimes are missing, no game is chosen, or VODKA or larp
-    /// is running.
+    /// supported, VODKA is not installed (or is pre-`v0.7.0` on AMD), an install
+    /// or a runtimes download is running, the runtimes are missing, no game is
+    /// chosen, or VODKA or larp is running.
     pub fn launch_blocker(
         &self,
         settings: &Settings,
         available: &Availability,
         child_running: bool,
+        vendor: Option<GpuVendor>,
     ) -> Option<String> {
         if let Err(why) = available {
             return Some(why.clone());
@@ -694,6 +716,15 @@ impl VodkaPage {
         let home = settings.vodka_home_dir();
         if !home.join(vodka::EXE_NAME).is_file() {
             return Some(launch::vodka::NOT_INSTALLED.to_string());
+        }
+        if vendor == Some(GpuVendor::Amd)
+            && let Some(installed) = &self.installed
+            && !vodka::supports_amd_version(&installed.tag)
+        {
+            return Some(format!(
+                "VODKA {} crashes on AMD cards: update to v0.7.0 or newer first.",
+                installed.tag
+            ));
         }
         if self.run.is_some() {
             return Some("VODKA is being installed".to_string());
@@ -712,6 +743,9 @@ impl VodkaPage {
         }
         if self.larp_running {
             return Some("larp is running: close the game first".to_string());
+        }
+        if self.other_running {
+            return Some("Another game port is running: close the game first".to_string());
         }
         if self.launching.is_some() {
             return Some("A launch is starting".to_string());
@@ -799,35 +833,78 @@ impl VodkaPage {
         }
         self.shown_at = Some(Instant::now());
         let available = emulators::availability(Emulator::Vodka, settings, adapters, !scanned);
+        let vendor = emulators::effective_vendor(settings, adapters);
         if available.is_ok()
             && !cfg!(test)
             && self.wants_check(settings.vodka_last_check, crate::larp_update::unix_now())
         {
             self.start_check(false);
         }
-        egui::Panel::bottom("vodka-launch-bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(style::BAR)
-                    .inner_margin(egui::Margin::symmetric(style::WINDOW_MARGIN, 12)),
-            )
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                save |= self.bottom_panel(ui, settings, &available);
-            });
-        egui::CentralPanel::default()
+        egui::Panel::top("vodka-sub-tabs")
             .frame(
                 egui::Frame::new()
                     .fill(style::BG)
-                    .inner_margin(egui::Margin::symmetric(style::WINDOW_MARGIN, 8)),
+                    .inner_margin(egui::Margin {
+                        left: style::WINDOW_MARGIN,
+                        right: style::WINDOW_MARGIN,
+                        top: 14,
+                        bottom: 6,
+                    }),
             )
+            .show_separator_line(false)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        save |= self.content(ui, settings, adapters, &available);
-                    });
+                style::segmented_nav(ui, "vodka-sub-nav", &mut self.sub, &PortSubTab::ALL, None);
             });
+        let page_frame = || {
+            egui::Frame::new()
+                .fill(style::BG)
+                .inner_margin(egui::Margin::symmetric(style::WINDOW_MARGIN, 8))
+        };
+        match self.sub {
+            PortSubTab::Launch => {
+                egui::Panel::bottom("vodka-launch-bar")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(style::BAR)
+                            .inner_margin(egui::Margin::symmetric(style::WINDOW_MARGIN, 12)),
+                    )
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        save |= self.bottom_panel(ui, settings, &available, vendor);
+                    });
+                egui::CentralPanel::default()
+                    .frame(page_frame())
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                save |= self.content(ui, settings, adapters, &available, vendor);
+                            });
+                    });
+            }
+            PortSubTab::Settings => {
+                let data_dir = settings.vodka_home_dir().join("data");
+                let port_running = !cfg!(test) && (self.runner.is_running() || self.vodka_running);
+                egui::CentralPanel::default()
+                    .frame(page_frame())
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                larp_settings_tab::port_game_settings_tab(
+                                    ui,
+                                    &mut self.ini_tab,
+                                    &mut self.ini,
+                                    settings.resolved_game_exe().as_deref(),
+                                    &data_dir,
+                                    "VODKA",
+                                    port_running,
+                                    false,
+                                );
+                            });
+                    });
+            }
+        }
         save
     }
 
@@ -839,6 +916,7 @@ impl VodkaPage {
         settings: &mut Settings,
         adapters: &[AdapterInfo],
         available: &Availability,
+        vendor: Option<GpuVendor>,
     ) -> bool {
         let mut save = false;
         let home = settings.vodka_home_dir();
@@ -866,6 +944,12 @@ impl VodkaPage {
             }
             if let Err(why) = available {
                 style::banner(ui, Tone::Warn, why, None);
+            } else if vendor == Some(GpuVendor::Amd) {
+                style::note(
+                    ui,
+                    "AMD Radeon (RDNA 2+) support is experimental in v0.7.0+ (uses FSR; frame generation and NVIDIA features stay off).",
+                    Tone::Warn,
+                );
             }
         });
 
@@ -879,6 +963,11 @@ impl VodkaPage {
             self.runtimes_card(ui, &home, exe_there);
         });
 
+        style::card(ui, "Launch options", |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            save |= larp_ui::port_launch_options(ui, settings, "vodka");
+        });
+
         let issues = settings.validate(adapters);
         style::card(ui, "Game", |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -888,15 +977,21 @@ impl VodkaPage {
             style::divider(ui);
             game_status(ui, settings, &issues);
             style::divider(ui);
-            let shared = settings::shared_saves_dir()
-                .map(|dir| dir.display().to_string())
-                .unwrap_or_else(|| "no LOCALAPPDATA".to_string());
-            style::note(
+            let port_data = home.join("data");
+            let shared = settings::shared_saves_dir();
+            let running_any = !cfg!(test)
+                && (self.runner.is_running()
+                    || self.vodka_running
+                    || self.larp_running
+                    || self.other_running);
+            save |= larp_ui::port_saves_controls(
                 ui,
-                format!(
-                    "Saves are shared with larp ({shared}). They are backed up automatically when you switch between larp and VODKA."
-                ),
-                Tone::Muted,
+                &mut self.saves_ui,
+                settings,
+                &port_data,
+                shared.as_deref(),
+                &settings::backups_dir(),
+                running_any,
             );
         });
 
@@ -1197,6 +1292,7 @@ impl VodkaPage {
         ui: &mut egui::Ui,
         settings: &mut Settings,
         available: &Availability,
+        vendor: Option<GpuVendor>,
     ) -> bool {
         let mut save = false;
         let running = self.runner.is_running();
@@ -1214,7 +1310,7 @@ impl VodkaPage {
             }
             ui.add_space(4.0);
         }
-        let blocker = self.launch_blocker(settings, available, running);
+        let blocker = self.launch_blocker(settings, available, running, vendor);
         let enabled = blocker.is_none();
         let animate = {
             let viewport = ui.ctx().input(|i| i.viewport().clone());
@@ -1437,7 +1533,8 @@ mod tests {
         assert!(text.lines().any(|l| l == "LAUNCH"), "{text}");
         assert!(text.contains("VODKA is not installed."), "{text}");
         assert_eq!(
-            page.launch_blocker(&settings, &Ok(()), false).as_deref(),
+            page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Nvidia))
+                .as_deref(),
             Some("VODKA is not installed.")
         );
         // The settings app cannot be opened either.
@@ -1449,14 +1546,12 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("larp.exe"), "{text}");
+        assert!(text.contains("Live saves"), "the saves row: {text}");
         assert!(
-            text.contains("Saves are shared with larp ("),
-            "the saves note: {text}"
-        );
-        assert!(
-            text.contains("backed up automatically when you switch between larp and VODKA"),
+            text.contains("Saves link directly to AppData\\Local\\larp\\data"),
             "{text}"
         );
+        assert!(text.contains("Back up now") && text.contains("Open backups"), "{text}");
         assert!(text.contains("Close launcher on launch"), "{text}");
     }
 
@@ -1492,7 +1587,8 @@ mod tests {
             "the reason in the bar: {text}"
         );
         assert_eq!(
-            page.launch_blocker(&settings, &Ok(()), false).as_deref(),
+            page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Nvidia))
+                .as_deref(),
             Some("VODKA's runtimes are missing: download them first.")
         );
         assert!(!text.contains("Not installed"), "{text}");
@@ -1509,28 +1605,39 @@ mod tests {
         assert!(text.lines().any(|l| l == "Ready"), "{text}");
         assert!(text.lines().any(|l| l == "LAUNCH"), "{text}");
         assert!(text.contains("Not running"), "{text}");
-        assert_eq!(page.launch_blocker(&settings, &Ok(()), false), None);
+        assert_eq!(
+            page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Nvidia)),
+            None
+        );
         // The reasons, one by one, in their order.
         assert_eq!(
-            page.launch_blocker(&settings, &Err("No.".into()), false)
-                .as_deref(),
+            page.launch_blocker(
+                &settings,
+                &Err("No.".into()),
+                false,
+                Some(GpuVendor::Nvidia)
+            )
+            .as_deref(),
             Some("No."),
             "the card first"
         );
         assert_eq!(
-            page.launch_blocker(&settings, &Ok(()), true).as_deref(),
+            page.launch_blocker(&settings, &Ok(()), true, Some(GpuVendor::Nvidia))
+                .as_deref(),
             Some("VODKA is already running")
         );
         let mut busy = page_for(&settings);
         busy.vodka_running = true;
         assert_eq!(
-            busy.launch_blocker(&settings, &Ok(()), false).as_deref(),
+            busy.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Nvidia))
+                .as_deref(),
             Some("VODKA is already running")
         );
         let mut larp = page_for(&settings);
         larp.larp_running = true;
         assert_eq!(
-            larp.launch_blocker(&settings, &Ok(()), false).as_deref(),
+            larp.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Nvidia))
+                .as_deref(),
             Some("larp is running: close the game first")
         );
         let no_game = Settings {
@@ -1539,7 +1646,8 @@ mod tests {
             ..settings.clone()
         };
         assert_eq!(
-            page.launch_blocker(&no_game, &Ok(()), false).as_deref(),
+            page.launch_blocker(&no_game, &Ok(()), false, Some(GpuVendor::Nvidia))
+                .as_deref(),
             Some("No game executable selected.")
         );
         // The bar shows the reason it holds LAUNCH back.
@@ -1559,7 +1667,10 @@ mod tests {
         assert!(text.lines().any(|l| l == "v0.5.4"), "{text}");
         assert!(!text.contains("Up to date"), "{text}");
         // Launch is not held back by an update waiting.
-        assert_eq!(page.launch_blocker(&settings, &Ok(()), false), None);
+        assert_eq!(
+            page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Nvidia)),
+            None
+        );
     }
 
     #[test]
@@ -1584,7 +1695,8 @@ mod tests {
         assert!(text.lines().any(|l| l == "Cancel"), "{text}");
         assert!(!text.contains("Update to"), "no second install: {text}");
         assert_eq!(
-            page.launch_blocker(&settings, &Ok(()), false).as_deref(),
+            page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Nvidia))
+                .as_deref(),
             Some("VODKA is being installed")
         );
         // Cancel reaches the install's progress.
@@ -1605,7 +1717,8 @@ mod tests {
         let text = drawn(&mut page, &mut settings, &nvidia());
         assert!(text.contains("Downloading runtimes…"), "{text}");
         assert_eq!(
-            page.launch_blocker(&settings, &Ok(()), false).as_deref(),
+            page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Nvidia))
+                .as_deref(),
             Some("The runtimes are downloading")
         );
         // It ends: the outcome and the log button appear.
@@ -2057,19 +2170,74 @@ mod tests {
     }
 
     #[test]
-    fn the_page_draws_on_an_amd_card_too_with_the_reason_shown() {
-        // The tab is greyed out there, but the page itself never panics and
-        // says why LAUNCH cannot work.
+    fn amd_allows_v0_7_0_and_blocks_older_releases_with_experimental_notice() {
         let (_dir, mut settings, home) = fixture();
-        install_into(&home, "v0.5.5");
+        install_into(&home, "v0.6.3");
         with_runtimes(&home);
         let mut page = page_for(&settings);
         let amd = [card("AMD Radeon RX 9070 XT", 0x1002)];
         let text = drawn(&mut page, &mut settings, &amd);
         assert!(
-            text.contains("VODKA runs on NVIDIA GeForce RTX cards only"),
+            text.contains("AMD Radeon (RDNA 2+) support is experimental in v0.7.0+"),
             "{text}"
         );
-        assert!(text.lines().any(|l| l == "LAUNCH"), "{text}");
+        assert!(
+            text.contains("VODKA v0.6.3 crashes on AMD cards: update to v0.7.0 or newer first."),
+            "{text}"
+        );
+        assert_eq!(
+            page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Amd))
+                .as_deref(),
+            Some("VODKA v0.6.3 crashes on AMD cards: update to v0.7.0 or newer first.")
+        );
+
+        // Once updated to v0.7.0+, AMD launches cleanly.
+        install_into(&home, "v0.7.0");
+        page.home_seen = None;
+        page.read_home(&home);
+        let text = drawn(&mut page, &mut settings, &amd);
+        assert!(
+            text.contains("AMD Radeon (RDNA 2+) support is experimental in v0.7.0+"),
+            "{text}"
+        );
+        assert_eq!(
+            page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Amd)),
+            None
+        );
+
+        install_into(&home, "v0.7.1");
+        page.home_seen = None;
+        page.read_home(&home);
+        let _ = drawn(&mut page, &mut settings, &amd);
+        assert_eq!(
+            page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Amd)),
+            None
+        );
+    }
+
+    #[test]
+    fn vodka_page_exposes_launch_options_and_isolated_settings_sub_tab() {
+        let (_dir, mut settings, home) = fixture();
+        install_into(&home, "v0.7.0");
+        with_runtimes(&home);
+        let ini_dir = home.join("data").join("7952987A");
+        std::fs::create_dir_all(&ini_dir).expect("ini dir");
+        std::fs::write(
+            ini_dir.join("settings.ini"),
+            "[picture]\n; Frame rate\n; Values: default, 60. LARP_FRAME_RATE wins over it.\nframe_rate = 60\n",
+        )
+        .expect("write ini");
+
+        let mut page = page_for(&settings);
+        let nv = nvidia();
+        let launch_text = drawn(&mut page, &mut settings, &nv);
+        assert!(launch_text.contains("LAUNCH OPTIONS"), "{launch_text}");
+        assert!(launch_text.contains("Borderless fullscreen"), "{launch_text}");
+        assert!(launch_text.contains("Live saves"), "{launch_text}");
+
+        page.sub = PortSubTab::Settings;
+        let settings_text = drawn(&mut page, &mut settings, &nv);
+        assert!(settings_text.contains("Reset to defaults"), "{settings_text}");
+        assert!(settings_text.contains("Frame rate"), "{settings_text}");
     }
 }

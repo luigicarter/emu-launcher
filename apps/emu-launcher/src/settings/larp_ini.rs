@@ -162,7 +162,7 @@ fn parse_values_line(body: &str) -> (Vec<String>, String, Option<String>) {
     let mut env = None;
     if let Some(head) = rest.strip_suffix(" wins over it.")
         && let Some((before, name)) = head.rsplit_once(' ')
-        && name.starts_with("LARP_")
+        && (name.starts_with("LARP_") || name.starts_with("DARNER_"))
         && name
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
@@ -425,7 +425,7 @@ pub fn title_id_from_config(text: &str) -> Option<String> {
 }
 
 /// The `MicrosoftGame.config` beside the game exe (any case of the name).
-fn game_config_beside(game_exe: &Path) -> Option<PathBuf> {
+pub fn game_config_beside(game_exe: &Path) -> Option<PathBuf> {
     let dir = game_exe.parent()?;
     std::fs::read_dir(dir)
         .ok()?
@@ -561,6 +561,39 @@ pub fn running_larp_images() -> Vec<PathBuf> {
 /// processes (VODKA keeps its settings.ini in the same data folder as larp).
 pub fn running_vodka_images() -> Vec<PathBuf> {
     running_images_named(&["vodka.exe", "vodka-launcher.exe"])
+}
+
+/// The image paths of every running port executable the launcher manages or
+/// shares saves with (`larp.exe`, `vodka.exe`, `vodka-launcher.exe`,
+/// `darner.exe`, `MiniXS.exe`).
+pub fn running_port_images() -> Vec<PathBuf> {
+    running_images_named(&[
+        "larp.exe",
+        "vodka.exe",
+        "vodka-launcher.exe",
+        "darner.exe",
+        "MiniXS.exe",
+    ])
+}
+
+/// Whether any port or emulator executable is running.
+pub fn any_runner_running(all_running: &[PathBuf]) -> bool {
+    !all_running.is_empty()
+}
+
+/// Whether any running image in `all_running` is not one of `own_exes` inside
+/// `own_home` (directly or under `bin\`).
+pub fn any_other_runner_running(own_home: &Path, own_exes: &[&str], all_running: &[PathBuf]) -> bool {
+    let own_paths: Vec<PathBuf> = own_exes
+        .iter()
+        .flat_map(|exe| [own_home.join(exe), own_home.join("bin").join(exe)])
+        .collect();
+    all_running.iter().any(|image| {
+        let single = std::slice::from_ref(image);
+        !own_paths
+            .iter()
+            .any(|candidate| image_is_running(candidate, single))
+    })
 }
 
 /// The image paths of the running processes whose exe is called one of
@@ -720,6 +753,39 @@ impl IniSession {
             }
             Err(_) => false,
         }
+    }
+
+    /// Polls a community port's `settings.ini` inside `data_dir` at most every
+    /// [`POLL_EVERY`] (or immediately when `data_dir` changes), without
+    /// migrating `settings.larp` fields or inspecting `larp.exe`.
+    pub fn tick_port(
+        &mut self,
+        now: Instant,
+        game_exe: Option<&Path>,
+        data_dir: &Path,
+        port_running: bool,
+    ) {
+        let dir_changed = self.data_dir.as_deref() != Some(data_dir);
+        if !dir_changed
+            && self
+                .checked
+                .is_some_and(|last| now.duration_since(last) < POLL_EVERY)
+        {
+            self.busy = port_running;
+            return;
+        }
+        self.checked = Some(now);
+        if dir_changed {
+            self.data_dir = Some(data_dir.to_path_buf());
+            self.path = None;
+            self.ini = None;
+            self.stamp = None;
+            self.backed_up = false;
+            self.error = None;
+        }
+        self.busy = port_running;
+        self.vodka_running = false;
+        self.refresh(game_exe);
     }
 
     /// Once a second: finds or re-reads the file, looks whether larp runs
@@ -1919,5 +1985,78 @@ pub(crate) mod tests {
         );
         session.tick(t0 + Duration::from_secs(6), &mut settings, false, &none);
         assert!(session.ini().is_some());
+    }
+
+    #[test]
+    fn port_running_helpers_distinguish_own_install_from_other_runners() {
+        let own = PathBuf::from(r"C:\Emu\darner");
+        assert!(!any_runner_running(&[]));
+        let own_only = vec![PathBuf::from(r"\\?\c:/emu/darner/DARNER.EXE")];
+        assert!(any_runner_running(&own_only));
+        assert!(!any_other_runner_running(&own, &["darner.exe"], &own_only));
+
+        let larp_amd_own = PathBuf::from(r"C:\Emu\larp-amd");
+        let bin_only = vec![PathBuf::from(r"C:\Emu\larp-amd\bin\larp.exe")];
+        assert!(!any_other_runner_running(
+            &larp_amd_own,
+            &["larp.exe"],
+            &bin_only
+        ));
+
+        let with_other = vec![
+            PathBuf::from(r"C:\Emu\darner\darner.exe"),
+            PathBuf::from(r"D:\Other\MiniXS.exe"),
+        ];
+        assert!(any_other_runner_running(&own, &["darner.exe"], &with_other));
+    }
+
+    #[test]
+    fn parse_values_line_recognizes_both_larp_and_darner_env_overrides() {
+        let (_, _, larp_env) = parse_values_line("default, on, off. LARP_FOO wins over it.");
+        assert_eq!(larp_env.as_deref(), Some("LARP_FOO"));
+        let (_, _, darner_env) =
+            parse_values_line("default, on, off. DARNER_REFLECTION_QUALITY wins over it.");
+        assert_eq!(
+            darner_env.as_deref(),
+            Some("DARNER_REFLECTION_QUALITY")
+        );
+    }
+
+    #[test]
+    fn tick_port_polls_given_data_dir_and_tracks_running_without_larp_migration() {
+        let text = fixture("\n");
+        let w = world(Some(&text));
+        let port_data = w._root.path().join("darner_data");
+        let title = port_data.join("7952987A");
+        std::fs::create_dir_all(&title).expect("port title");
+        let darner_ini = title.join("settings.ini");
+        std::fs::write(
+            &darner_ini,
+            "[picture]\n; Frame rate\n; Values: default, 60. DARNER_FRAME_RATE wins over it.\nframe_rate = 60\n",
+        )
+        .expect("darner ini");
+
+        let mut session = IniSession::new();
+        let t0 = Instant::now();
+        let game_exe = w.settings.resolved_game_exe();
+        session.tick_port(t0, game_exe.as_deref(), &port_data, false);
+        assert!(!session.busy());
+        assert_eq!(session.path(), Some(darner_ini.as_path()));
+        let parsed = session.ini().expect("parsed darner ini");
+        assert_eq!(parsed.get("frame_rate"), Some("60"));
+        assert_eq!(
+            parsed.option("frame_rate").and_then(|o| o.env.as_deref()),
+            Some("DARNER_FRAME_RATE")
+        );
+
+        // Changing port_running immediately sets busy and blocks writes.
+        session.tick_port(t0 + Duration::from_millis(10), game_exe.as_deref(), &port_data, true);
+        assert!(session.busy());
+        assert!(session.set("frame_rate", "default").is_err());
+
+        // Switching data_dir resets immediately without waiting for POLL_EVERY.
+        let other = w._root.path().join("other_port_data");
+        session.tick_port(t0 + Duration::from_millis(20), game_exe.as_deref(), &other, false);
+        assert!(session.ini().is_none());
     }
 }

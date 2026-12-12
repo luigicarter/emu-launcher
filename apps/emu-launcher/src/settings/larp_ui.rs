@@ -4,6 +4,8 @@
 //! what was clicked or changed.
 
 use eframe::egui;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::larp_ini::{IniSession, LarpIni, POLL_EVERY, running_larp_images};
 use super::{
@@ -867,6 +869,237 @@ pub const TEXTURES_HINT: &str =
     "Optimized: less VRAM, slightly softer textures, for when the card's memory fills.";
 /// What the Quiet logs row says.
 pub const QUIET_LOGS_HINT: &str = "Only warnings and errors in the launch log.";
+
+/// Sub-tabs shown at the top of VODKA and each community port pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PortSubTab {
+    #[default]
+    Launch,
+    Settings,
+}
+
+impl PortSubTab {
+    pub const ALL: [(PortSubTab, &str); 2] =
+        [(PortSubTab::Launch, "Launch"), (PortSubTab::Settings, "Settings")];
+}
+
+/// Draws the exposed launch options for VODKA and community ports:
+/// Display mode (`LarpDisplay::ALL`), Console profile (`LarpProfile::ALL`), and
+/// Quiet logs (`settings.larp.quiet_logs`), plus a pointer to the Settings
+/// sub-tab for per-port `settings.ini` options.
+pub fn port_launch_options(ui: &mut egui::Ui, settings: &mut Settings, id_prefix: &str) -> bool {
+    let mut save = false;
+    style::row(ui, "Display", |ui| {
+        let mut display = settings.larp.display.normalized();
+        if choice(
+            ui,
+            &format!("{id_prefix}-display"),
+            false,
+            &mut display,
+            &LarpDisplay::ALL,
+            |choice| choice.label(),
+        ) {
+            settings.larp.display = display;
+            save = true;
+        }
+    });
+    style::row(ui, "Console", |ui| {
+        if choice(
+            ui,
+            &format!("{id_prefix}-profile"),
+            false,
+            &mut settings.larp.profile,
+            &LarpProfile::ALL,
+            |choice| choice.label(),
+        ) {
+            save = true;
+        }
+    });
+    style::row(ui, "Logging", |ui| {
+        if ui
+            .checkbox(&mut settings.larp.quiet_logs, "Quiet launch logs (warn/error only)")
+            .changed()
+        {
+            save = true;
+        }
+    });
+    style::divider(ui);
+    hint(
+        ui,
+        "Per-port graphics and F10 options live on this pane's Settings sub-tab.",
+    );
+    save
+}
+
+/// Discovers and imports newer standalone-port saves into the launcher's
+/// canonical shared save folder (`AppData\Local\larp\data`).
+#[derive(Default)]
+pub struct StandaloneImportState {
+    checked: Option<Instant>,
+    pub found: Vec<crate::saves::StandaloneSaves>,
+    pub status: Option<(Tone, String)>,
+}
+
+impl StandaloneImportState {
+    /// Refreshes standalone candidates against `shared_saves` from explicit
+    /// roots (used directly by unit tests).
+    pub fn refresh_from(&mut self, candidates: &[(&str, PathBuf)], shared_saves: &Path) {
+        self.checked = Some(Instant::now());
+        self.found = crate::saves::discover_newer_standalone(candidates, shared_saves);
+    }
+
+    fn poll(&mut self, shared_saves: &Path) {
+        if cfg!(test) {
+            return;
+        }
+        let stale = self
+            .checked
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(10));
+        if !stale {
+            return;
+        }
+        let local = std::env::var_os("LOCALAPPDATA");
+        let roaming = std::env::var_os("APPDATA");
+        let candidates =
+            crate::saves::known_standalone_roots(local.as_deref(), roaming.as_deref());
+        self.refresh_from(&candidates, shared_saves);
+    }
+}
+
+/// Draws a standalone-save import banner when newer saves are found in a
+/// standalone port's folder (e.g. standalone Darner, jaxe, ReVIctory,
+/// GimzzyLarp, vodka-rdna), letting the user back up and import them.
+pub fn standalone_import_banner(
+    ui: &mut egui::Ui,
+    state: &mut StandaloneImportState,
+    settings: &mut Settings,
+    shared_saves: Option<&Path>,
+    backups: &Path,
+    any_runner_running: bool,
+) -> bool {
+    let mut save = false;
+    if let Some(shared) = shared_saves {
+        state.poll(shared);
+        if let Some(newest) = state.found.first().cloned() {
+            let prompt = format!(
+                "Newer standalone saves found in {} ({})",
+                newest.source_name,
+                truncate_middle(&newest.data_dir.display().to_string(), 44)
+            );
+            let clicked = ui
+                .add_enabled_ui(!any_runner_running, |ui| {
+                    style::banner(ui, Tone::Accent, &prompt, Some("Import newest save"))
+                })
+                .inner;
+            if any_runner_running {
+                hint(ui, "Close the running game before importing standalone saves.");
+            }
+            if clicked {
+                match crate::saves::import_standalone(
+                    &newest,
+                    shared,
+                    backups,
+                    &crate::saves::local_stamp(),
+                    any_runner_running,
+                ) {
+                    Ok(_) => {
+                        settings.last_backup = Some(crate::larp_update::unix_now());
+                        save = true;
+                        state.checked = None;
+                        state.found.clear();
+                        state.status = Some((
+                            Tone::Good,
+                            format!(
+                                "Imported saves from {} (previous shared saves backed up).",
+                                newest.source_name
+                            ),
+                        ));
+                    }
+                    Err(why) => {
+                        state.status = Some((Tone::Bad, format!("Save import failed: {why}")));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((tone, message)) = &state.status {
+        style::note(ui, message.clone(), *tone);
+    }
+    save
+}
+
+/// Draws the Shared saves & backups controls plus standalone-save import banner
+/// for VODKA and community ports.
+#[allow(clippy::too_many_arguments)]
+pub fn port_saves_controls(
+    ui: &mut egui::Ui,
+    state: &mut StandaloneImportState,
+    settings: &mut Settings,
+    port_data_dir: &Path,
+    shared_saves: Option<&Path>,
+    backups: &Path,
+    any_runner_running: bool,
+) -> bool {
+    let mut save = false;
+    let shared_text = shared_saves
+        .map(|dir| truncate_middle(&dir.display().to_string(), 44))
+        .unwrap_or_else(|| "(no LOCALAPPDATA)".to_string());
+    style::row(ui, "Live saves", |ui| {
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, style::ROW_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if let Some(dir) = shared_saves {
+                    if style::small_button(ui, "Back up now").clicked() {
+                        state.status = Some(
+                            match crate::saves::backup_saves(
+                                dir,
+                                backups,
+                                "manual",
+                                &crate::saves::local_stamp(),
+                            ) {
+                                Ok(Some(zip)) => {
+                                    settings.last_backup = Some(crate::larp_update::unix_now());
+                                    save = true;
+                                    (Tone::Good, format!("Backed up to {}", zip.display()))
+                                }
+                                Ok(None) => (Tone::Muted, "Nothing to back up yet".to_string()),
+                                Err(why) => (Tone::Bad, format!("Backup failed: {why}")),
+                            },
+                        );
+                    }
+                    if style::small_button(ui, "Open backups").clicked() {
+                        let _ = std::fs::create_dir_all(backups);
+                        let _ = std::process::Command::new("explorer").arg(backups).spawn();
+                    }
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let label = ui.add(egui::Label::new(style::mono(shared_text, style::TEXT)).truncate());
+                    if let Some(dir) = shared_saves {
+                        label.on_hover_text(dir.display().to_string());
+                    }
+                });
+            },
+        );
+    });
+    let last = match settings.last_backup {
+        Some(at) => format!(
+            "last backup {}",
+            crate::larp_update::ago_text(crate::larp_update::unix_now().saturating_sub(at))
+        ),
+        None => "no backup yet".to_string(),
+    };
+    hint(
+        ui,
+        &format!(
+            "Saves link directly to AppData\\Local\\larp\\data; isolated settings.ini stays in {} · {last}",
+            truncate_middle(&port_data_dir.display().to_string(), 42)
+        ),
+    );
+    save |= standalone_import_banner(ui, state, settings, shared_saves, backups, any_runner_running);
+    save
+}
 
 #[cfg(test)]
 mod tests {
@@ -2170,5 +2403,103 @@ mod tests {
                 .any(|line| line.starts_with("frame_rate")
                     && (line.contains("120") || line.contains("240")))
         );
+    }
+
+    #[test]
+    fn standalone_import_banner_imports_newer_saves_and_backs_up_existing_shared_saves() {
+        let dir = tempfile::tempdir().expect("temp");
+        let shared = dir.path().join("shared");
+        let shared_saves = shared.join("7952987A").join("saves");
+        std::fs::create_dir_all(&shared_saves).expect("shared");
+        std::fs::write(shared_saves.join("slot0.bin"), b"older").expect("older");
+        std::thread::sleep(Duration::from_millis(25));
+
+        let standalone = dir.path().join("darner_standalone");
+        let standalone_saves = standalone.join("7952987A").join("saves");
+        std::fs::create_dir_all(&standalone_saves).expect("standalone");
+        std::fs::write(standalone_saves.join("slot0.bin"), b"newer-standalone").expect("newer");
+
+        let backups = dir.path().join("backups");
+        let mut state = StandaloneImportState::default();
+        state.refresh_from(&[("Darner", standalone)], &shared);
+        assert_eq!(state.found.len(), 1);
+        assert_eq!(state.found[0].source_name, "Darner");
+
+        let mut settings = Settings::default();
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        let mut clicked = false;
+        let run_once = |ctx: &egui::Context,
+                        events: Vec<egui::Event>,
+                        state: &mut StandaloneImportState,
+                        settings: &mut Settings| {
+            let mut saved = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    saved = standalone_import_banner(
+                        ui,
+                        state,
+                        settings,
+                        Some(&shared),
+                        &backups,
+                        false,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let mut found = Vec::new();
+            fn walk(s: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match s {
+                    egui::epaint::Shape::Text(t) => {
+                        out.push((t.galley.text().to_string(), egui::Rect::from_min_size(t.pos, t.galley.size())));
+                    }
+                    egui::epaint::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                walk(&c.shape, &mut found);
+            }
+            (saved, found)
+        };
+
+        for _ in 0..2 {
+            let (s, t) = run_once(&ctx, Vec::new(), &mut state, &mut settings);
+            clicked |= s;
+            texts = t;
+        }
+        assert!(!clicked);
+        let (_, rect) = texts
+            .iter()
+            .find(|(text, _)| text == "Import newest save")
+            .expect("import button present");
+        let pos = rect.center();
+        let events = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ];
+        let (saved, _) = run_once(&ctx, events, &mut state, &mut settings);
+        assert!(saved);
+        assert_eq!(
+            std::fs::read(shared_saves.join("slot0.bin")).expect("imported"),
+            b"newer-standalone"
+        );
+        assert!(settings.last_backup.is_some());
+        assert!(backups.read_dir().expect("backups").next().is_some());
     }
 }

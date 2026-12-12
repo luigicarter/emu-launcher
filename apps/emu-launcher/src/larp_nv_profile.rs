@@ -156,10 +156,10 @@ pub fn is_declined(code: i32) -> bool {
     code == HRESULT_CANCELLED || code == ERROR_CANCELLED
 }
 
-/// Runs `larp.exe nv-profile --mb <mb>` elevated (the "runas" verb: Windows
-/// asks for permission), hidden, and waits for it. `Ok(exit code)`; the
-/// error is [`SetResult::Declined`] or [`SetResult::Failed`].
-fn run_elevated(exe: &Path, mb: u32) -> Result<u32, SetResult> {
+/// Runs `exe` with `args` elevated (the "runas" verb: Windows asks for
+/// permission), hidden, and waits for it. `Ok(exit code)`; the error is
+/// [`SetResult::Declined`] or [`SetResult::Failed`].
+pub fn run_elevated_args(exe: &Path, args: &[&str]) -> Result<u32, SetResult> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
@@ -169,7 +169,8 @@ fn run_elevated(exe: &Path, mb: u32) -> Result<u32, SetResult> {
     let wide = |text: &std::ffi::OsStr| -> Vec<u16> { text.encode_wide().chain(Some(0)).collect() };
     let verb = wide("runas".as_ref());
     let file = wide(exe.as_os_str());
-    let params = wide(format!("nv-profile --mb {mb}").as_ref());
+    let joined = args.join(" ");
+    let params = wide(joined.as_ref());
     let dir = exe.parent().map(|dir| wide(dir.as_os_str()));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -208,6 +209,14 @@ fn run_elevated(exe: &Path, mb: u32) -> Result<u32, SetResult> {
             Err(error) => Err(SetResult::Failed(format!("no exit code ({error})"))),
         }
     }
+}
+
+/// Runs `larp.exe nv-profile --mb <mb>` elevated (the "runas" verb: Windows
+/// asks for permission), hidden, and waits for it. `Ok(exit code)`; the
+/// error is [`SetResult::Declined`] or [`SetResult::Failed`].
+fn run_elevated(exe: &Path, mb: u32) -> Result<u32, SetResult> {
+    let mb_text = mb.to_string();
+    run_elevated_args(exe, &["nv-profile", "--mb", &mb_text])
 }
 
 /// Sets it up and checks the result: the elevated command, then the status

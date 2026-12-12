@@ -223,6 +223,8 @@ pub struct LarpPage {
     /// The one-time saves note is up in this session: it counts as seen once
     /// drawn (so it is not shown at later starts), and stays until OK.
     saves_note_open: bool,
+    /// Standalone-port save discovery and import state.
+    standalone: larp_ui::StandaloneImportState,
     /// The Setup sub-tab: larp's clone, update checks and the build.
     pub setup: SetupState,
 }
@@ -264,6 +266,7 @@ impl LarpPage {
             runtime_note: None,
             merge_polled: None,
             saves_note_open: false,
+            standalone: larp_ui::StandaloneImportState::default(),
             setup: SetupState::default(),
         }
     }
@@ -1115,6 +1118,17 @@ impl LarpPage {
         if let Some((tone, message)) = &self.saves_msg {
             style::note(ui, message.clone(), *tone);
         }
+        let running_any = !cfg!(test)
+            && (self.runner.is_running()
+                || !crate::settings::larp_ini::running_port_images().is_empty());
+        save |= larp_ui::standalone_import_banner(
+            ui,
+            &mut self.standalone,
+            settings,
+            shared.as_deref(),
+            &settings::backups_dir(),
+            running_any,
+        );
         save
     }
 }
