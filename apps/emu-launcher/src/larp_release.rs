@@ -28,6 +28,11 @@ pub const GITHUB_RELEASES_URL: &str =
 pub const LARPCITY_RELEASES_URL: &str =
     "https://git.larpcity.xyz/api/v1/repos/larpcity/larp/releases?limit=50";
 
+/// GTA HUB's Forgejo mirror of larp's releases, newest first: same paging shape
+/// as [`LARPCITY_RELEASES_URL`].
+pub const GTAHUB_RELEASES_URL: &str =
+    "https://git.gtahub.st/api/v1/repos/github/git.larpcity.xyz--larpcity--larp/releases?limit=50";
+
 /// How many releases the server's page holds at most (its own limit): a
 /// shorter page is the last one.
 const LARPCITY_PAGE_SIZE: usize = 50;
@@ -169,6 +174,8 @@ pub(crate) fn io_error(what: &str, error: std::io::Error) -> ReleaseError {
 pub enum Source {
     /// larp's own server, which has a release first.
     LarpCity,
+    /// GTA HUB's Forgejo mirror of larp's releases.
+    GtaHub,
     /// GitHub, the mirror, whose assets carry a digest.
     GitHub,
 }
@@ -178,6 +185,7 @@ impl Source {
     pub fn label(self) -> &'static str {
         match self {
             Source::LarpCity => "git.larpcity.xyz",
+            Source::GtaHub => "git.gtahub.st",
             Source::GitHub => "GitHub",
         }
     }
@@ -425,12 +433,14 @@ pub(crate) fn parse_digest(digest: &str) -> Option<String> {
     (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| hex.to_lowercase())
 }
 
-/// What the two sources listed in one check: each one's releases JSON, or
-/// `None` for a source whose fetch failed.
+/// What the sources listed in one check: each one's releases JSON, or `None`
+/// for a source that was skipped or whose fetch failed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listings {
     /// git.larpcity.xyz's releases (its pages joined into one JSON list).
     pub larpcity: Option<String>,
+    /// git.gtahub.st's releases (its pages joined into one JSON list).
+    pub gtahub: Option<String>,
     /// GitHub's releases JSON.
     pub github: Option<String>,
     /// A line for each source that could not be read, for the log.
@@ -623,6 +633,18 @@ pub fn pick_merged(
     flavor: Flavor,
     prereleases: bool,
 ) -> Result<Picked, ReleaseError> {
+    pick_merged_all(github, larpcity, None, flavor, prereleases)
+}
+
+/// Like [`pick_merged`], also taking GTA HUB's mirror listing as a third
+/// source with per-tag priority `GitHub` > `LarpCity` > `GtaHub`.
+pub fn pick_merged_all(
+    github: Option<&str>,
+    larpcity: Option<&str>,
+    gtahub: Option<&str>,
+    flavor: Flavor,
+    prereleases: bool,
+) -> Result<Picked, ReleaseError> {
     let mut github_error = None;
     let github = match github.map(|json| parse_listing(json, Source::GitHub)) {
         Some(Ok(list)) => Some(list),
@@ -641,17 +663,44 @@ pub fn pick_merged(
         }
         None => None,
     };
-    if github.is_none() && larpcity.is_none() {
+    let mut gtahub_error = None;
+    let gtahub = match gtahub.map(|json| parse_listing(json, Source::GtaHub)) {
+        Some(Ok(list)) => Some(list),
+        Some(Err(error)) => {
+            gtahub_error = Some(error);
+            None
+        }
+        None => None,
+    };
+    if github.is_none() && larpcity.is_none() && gtahub.is_none() {
         return Err(github_error
             .or(larpcity_error)
+            .or(gtahub_error)
             .unwrap_or(ReleaseError::NoRelease(flavor)));
     }
     let github = github.unwrap_or_default();
     let larpcity = larpcity.unwrap_or_default();
+    let gtahub = gtahub.unwrap_or_default();
     let on_github = with_package(&github, flavor);
     let on_larpcity = with_package(&larpcity, flavor);
-    // One entry per tag: GitHub's where it qualifies, else git.larpcity.xyz's.
+    let on_gtahub = with_package(&gtahub, flavor);
+    // One entry per tag: GitHub > git.larpcity.xyz > git.gtahub.st.
     let mut merged: Vec<Candidate> = Vec::new();
+    for &(release, package) in &on_gtahub {
+        if !on_github
+            .iter()
+            .any(|(copy, _)| copy.tag_name == release.tag_name)
+            && !on_larpcity
+                .iter()
+                .any(|(copy, _)| copy.tag_name == release.tag_name)
+        {
+            merged.push(Candidate {
+                release,
+                package,
+                source: Source::GtaHub,
+            });
+        }
+    }
     for &(release, package) in &on_larpcity {
         if !on_github
             .iter()
@@ -828,13 +877,14 @@ pub fn fetch_github_json() -> Result<String, ReleaseError> {
 /// holds fewer than a full page, or [`LARPCITY_MAX_PAGES`] were read, and
 /// joins them into one JSON list. A page that fails or is no list fails it all.
 fn join_pages(
+    source: Source,
     fetch_page: &mut dyn FnMut(usize) -> Result<String, ReleaseError>,
 ) -> Result<String, ReleaseError> {
     let mut all: Vec<serde_json::Value> = Vec::new();
     for page in 1..=LARPCITY_MAX_PAGES {
         let text = fetch_page(page)?;
         let releases: Vec<serde_json::Value> = serde_json::from_str(&text)
-            .map_err(|error| told_for(Source::LarpCity, ReleaseError::Parse(error.to_string())))?;
+            .map_err(|error| told_for(source, ReleaseError::Parse(error.to_string())))?;
         let count = releases.len();
         all.extend(releases);
         if count < LARPCITY_PAGE_SIZE {
@@ -842,23 +892,30 @@ fn join_pages(
         }
     }
     serde_json::to_string(&all)
-        .map_err(|error| told_for(Source::LarpCity, ReleaseError::Parse(error.to_string())))
+        .map_err(|error| told_for(source, ReleaseError::Parse(error.to_string())))
+}
+
+/// Downloads a Gitea/Forgejo releases JSON list page by page for `source`.
+fn fetch_gitea_json(source: Source, base_url: &str) -> Result<String, ReleaseError> {
+    join_pages(source, &mut |page| {
+        get_text(source, &format!("{base_url}&page={page}"), "application/json")
+    })
 }
 
 /// Downloads git.larpcity.xyz's releases JSON, page by page.
 pub fn fetch_larpcity_json() -> Result<String, ReleaseError> {
-    join_pages(&mut |page| {
-        get_text(
-            Source::LarpCity,
-            &format!("{LARPCITY_RELEASES_URL}&page={page}"),
-            "application/json",
-        )
-    })
+    fetch_gitea_json(Source::LarpCity, LARPCITY_RELEASES_URL)
+}
+
+/// Downloads git.gtahub.st's releases JSON mirror, page by page.
+pub fn fetch_gtahub_json() -> Result<String, ReleaseError> {
+    fetch_gitea_json(Source::GtaHub, GTAHUB_RELEASES_URL)
 }
 
 /// The listings of one check from what each source's fetch gave: a source that
 /// failed is absent (with a line in `problems`); both failing is GitHub's
 /// error.
+#[cfg_attr(not(test), allow(dead_code))]
 fn listings_of(
     github: Result<String, ReleaseError>,
     larpcity: Result<String, ReleaseError>,
@@ -876,17 +933,59 @@ fn listings_of(
     let github = keep(Source::GitHub, github);
     Ok(Listings {
         larpcity,
+        gtahub: None,
         github,
         problems,
     })
 }
 
-/// Downloads both sources' releases JSON. One of them failing is fine (it is
-/// left out); both failing is GitHub's error.
+/// Tries `git.larpcity.xyz`, then `git.gtahub.st`, then `GitHub`, stopping at
+/// the first listing that succeeds. Records failed earlier sources in
+/// `problems`; if all three fail, returns `git.larpcity.xyz`'s error.
+fn listings_with_fallback(
+    fetch_larpcity: &dyn Fn() -> Result<String, ReleaseError>,
+    fetch_gtahub: &dyn Fn() -> Result<String, ReleaseError>,
+    fetch_github: &dyn Fn() -> Result<String, ReleaseError>,
+) -> Result<Listings, ReleaseError> {
+    let mut problems = Vec::new();
+    let larpcity_error = match fetch_larpcity() {
+        Ok(json) => {
+            return Ok(Listings {
+                larpcity: Some(json),
+                ..Listings::default()
+            });
+        }
+        Err(error) => {
+            problems.push(format!("{}: {error}", Source::LarpCity.label()));
+            error
+        }
+    };
+    match fetch_gtahub() {
+        Ok(json) => {
+            return Ok(Listings {
+                gtahub: Some(json),
+                problems,
+                ..Listings::default()
+            });
+        }
+        Err(error) => {
+            problems.push(format!("{}: {error}", Source::GtaHub.label()));
+        }
+    }
+    match fetch_github() {
+        Ok(json) => Ok(Listings {
+            github: Some(json),
+            problems,
+            ..Listings::default()
+        }),
+        Err(_) => Err(larpcity_error),
+    }
+}
+
+/// Downloads larp's releases JSON from `git.larpcity.xyz`, falling back to
+/// `git.gtahub.st` and then `GitHub` if an earlier source fails.
 pub fn fetch_listings() -> Result<Listings, ReleaseError> {
-    let github = fetch_github_json();
-    let larpcity = fetch_larpcity_json();
-    listings_of(github, larpcity)
+    listings_with_fallback(&fetch_larpcity_json, &fetch_gtahub_json, &fetch_github_json)
 }
 
 /// A release's checksum file, read from its own source.
@@ -896,25 +995,64 @@ fn fetch_checksum_file(source: Source, url: &str) -> Result<String, ReleaseError
 
 /// The release of `flavor` the listings offer, its SHA-256 settled (the
 /// release's checksum file is read when it has no digest); `prereleases`: see
-/// [`pick_merged`].
+/// [`pick_merged_all`].
 pub fn latest_from(
     listings: &Listings,
     flavor: Flavor,
     prereleases: bool,
 ) -> Result<ReleaseInfo, ReleaseError> {
-    pick_merged(
+    pick_merged_all(
         listings.github.as_deref(),
         listings.larpcity.as_deref(),
+        listings.gtahub.as_deref(),
         flavor,
         prereleases,
     )?
     .complete(&fetch_checksum_file)
 }
 
-/// The newest release of `flavor` git.larpcity.xyz and GitHub list now
-/// (`prereleases`: see [`pick_merged`]).
+/// Checks `git.larpcity.xyz`, `git.gtahub.st`, and `GitHub` in order, settling
+/// each source's checksum before falling back so a partial outage (listing OK,
+/// checksum fetch failed or no release) still falls through cleanly.
+fn check_latest_with(
+    flavor: Flavor,
+    prereleases: bool,
+    fetch_listing: &dyn Fn(Source) -> Result<String, ReleaseError>,
+    fetch_sums: &dyn Fn(Source, &str) -> Result<String, ReleaseError>,
+) -> Result<ReleaseInfo, ReleaseError> {
+    let mut first_error = None;
+    for source in [Source::LarpCity, Source::GtaHub, Source::GitHub] {
+        let attempt = fetch_listing(source).and_then(|json| {
+            let (github, larpcity, gtahub) = match source {
+                Source::GitHub => (Some(json.as_str()), None, None),
+                Source::LarpCity => (None, Some(json.as_str()), None),
+                Source::GtaHub => (None, None, Some(json.as_str())),
+            };
+            pick_merged_all(github, larpcity, gtahub, flavor, prereleases)?.complete(fetch_sums)
+        });
+        match attempt {
+            Ok(info) => return Ok(info),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    Err(first_error.unwrap_or(ReleaseError::NoRelease(flavor)))
+}
+
+/// The newest release of `flavor` listed by `git.larpcity.xyz` (falling back
+/// to `git.gtahub.st` and `GitHub`; `prereleases`: see [`pick_merged_all`]).
 pub fn check_latest(flavor: Flavor, prereleases: bool) -> Result<ReleaseInfo, ReleaseError> {
-    latest_from(&fetch_listings()?, flavor, prereleases)
+    check_latest_with(
+        flavor,
+        prereleases,
+        &|source| match source {
+            Source::LarpCity => fetch_larpcity_json(),
+            Source::GtaHub => fetch_gtahub_json(),
+            Source::GitHub => fetch_github_json(),
+        },
+        &fetch_checksum_file,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2212,7 +2350,7 @@ pub fn run_setup(
     let listings = match listings {
         Some(listings) => listings,
         None => {
-            log("asking git.larpcity.xyz and GitHub for larp's releases");
+            log("asking git.larpcity.xyz for larp's releases (with git.gtahub.st and GitHub fallbacks)");
             fetch_listings()?
         }
     };
@@ -4473,13 +4611,16 @@ mod tests {
         let host = match source {
             Source::GitHub => "https://github.com/larpcity/larp/releases/download",
             Source::LarpCity => "https://git.larpcity.xyz/larpcity/larp/releases/download",
+            Source::GtaHub => {
+                "https://git.gtahub.st/github/git.larpcity.xyz--larpcity--larp/releases/download"
+            }
         };
         let mut parts: Vec<String> = assets
             .iter()
             .map(|name| {
                 let digest = match source {
                     Source::GitHub => format!(r#","digest":"sha256:{}""#, name_hash(name)),
-                    Source::LarpCity => String::new(),
+                    Source::LarpCity | Source::GtaHub => String::new(),
                 };
                 format!(
                     r#"{{"name":"{name}","size":121000000,"browser_download_url":"{host}/{tag}/{name}"{digest}}}"#
@@ -5196,7 +5337,7 @@ mod tests {
         };
         // A short first page is the only one.
         let mut asked = Vec::new();
-        let joined = join_pages(&mut |n| {
+        let joined = join_pages(Source::LarpCity, &mut |n| {
             asked.push(n);
             Ok(page(12))
         })
@@ -5204,14 +5345,14 @@ mod tests {
         assert_eq!((asked, count_of(&joined)), (vec![1], 12));
         // Full pages go on until a short one.
         let mut asked = Vec::new();
-        let joined = join_pages(&mut |n| {
+        let joined = join_pages(Source::LarpCity, &mut |n| {
             asked.push(n);
             Ok(page(if n < 3 { 50 } else { 14 }))
         })
         .expect("joined");
         assert_eq!((asked, count_of(&joined)), (vec![1, 2, 3], 114));
         let mut asked = Vec::new();
-        let joined = join_pages(&mut |n| {
+        let joined = join_pages(Source::LarpCity, &mut |n| {
             asked.push(n);
             Ok(page(if n < 2 { 50 } else { 3 }))
         })
@@ -5219,14 +5360,14 @@ mod tests {
         assert_eq!((asked, count_of(&joined)), (vec![1, 2], 53));
         // Never more than three pages, even when every one is full.
         let mut asked = Vec::new();
-        let joined = join_pages(&mut |n| {
+        let joined = join_pages(Source::LarpCity, &mut |n| {
             asked.push(n);
             Ok(page(50))
         })
         .expect("joined");
         assert_eq!((asked, count_of(&joined)), (vec![1, 2, 3], 150));
         // A page that fails, or is no list, fails it all, told for the server.
-        let failed = join_pages(&mut |n| {
+        let failed = join_pages(Source::LarpCity, &mut |n| {
             if n == 2 {
                 Err(ReleaseError::Http(500))
             } else {
@@ -5234,7 +5375,8 @@ mod tests {
             }
         });
         assert_eq!(failed, Err(ReleaseError::Http(500)));
-        let not_a_list = join_pages(&mut |_| Ok("{}".to_string())).expect_err("refused");
+        let not_a_list = join_pages(Source::LarpCity, &mut |_| Ok("{}".to_string()))
+            .expect_err("refused");
         assert!(
             matches!(not_a_list, ReleaseError::Remote { .. }),
             "{not_a_list:?}"
@@ -5242,8 +5384,11 @@ mod tests {
         assert!(!not_a_list.to_string().contains("GitHub"), "{not_a_list}");
         assert!(LARPCITY_RELEASES_URL.starts_with("https://git.larpcity.xyz/api/v1/"));
         assert!(LARPCITY_RELEASES_URL.ends_with("?limit=50"));
+        assert!(GTAHUB_RELEASES_URL.starts_with("https://git.gtahub.st/api/v1/"));
+        assert!(GTAHUB_RELEASES_URL.ends_with("?limit=50"));
         assert!(GITHUB_RELEASES_URL.ends_with("?per_page=100"));
         assert_eq!(Source::LarpCity.label(), "git.larpcity.xyz");
+        assert_eq!(Source::GtaHub.label(), "git.gtahub.st");
         assert_eq!(Source::GitHub.label(), "GitHub");
     }
 
@@ -5468,6 +5613,7 @@ mod tests {
         );
         let listings = Listings {
             larpcity: Some(larpcity),
+            gtahub: None,
             github: None,
             problems: vec!["GitHub: could not reach GitHub: offline".to_string()],
         };
@@ -5523,23 +5669,137 @@ mod tests {
         );
     }
 
+    #[test]
+    fn listings_with_fallback_prefers_larpcity_then_gtahub_then_github() {
+        let down = |source: Source| told_for(source, ReleaseError::Network("offline".into()));
+        let panic_fn = || -> Result<String, ReleaseError> { panic!("should not be called") };
+
+        // Primary OK skips fallbacks entirely.
+        let primary =
+            listings_with_fallback(&|| Ok("[]".into()), &panic_fn, &panic_fn).expect("larpcity");
+        assert_eq!(primary.larpcity.as_deref(), Some("[]"));
+        assert_eq!(primary.gtahub, None);
+        assert_eq!(primary.github, None);
+        assert!(primary.problems.is_empty());
+
+        // Primary down -> GTA HUB (and GitHub is skipped).
+        let second =
+            listings_with_fallback(&|| Err(down(Source::LarpCity)), &|| Ok("[]".into()), &panic_fn)
+                .expect("gtahub");
+        assert_eq!(second.larpcity, None);
+        assert_eq!(second.gtahub.as_deref(), Some("[]"));
+        assert_eq!(second.github, None);
+        assert_eq!(second.problems.len(), 1);
+        assert!(second.problems[0].starts_with("git.larpcity.xyz: "));
+
+        // Primary + GTA HUB down -> GitHub.
+        let third = listings_with_fallback(
+            &|| Err(down(Source::LarpCity)),
+            &|| Err(down(Source::GtaHub)),
+            &|| Ok("[]".into()),
+        )
+        .expect("github");
+        assert_eq!(third.github.as_deref(), Some("[]"));
+        assert_eq!(third.problems.len(), 2);
+        assert!(third.problems[0].starts_with("git.larpcity.xyz: "));
+        assert!(third.problems[1].starts_with("git.gtahub.st: "));
+
+        // All three down -> returns primary (larpcity) error.
+        let all_down = listings_with_fallback(
+            &|| Err(down(Source::LarpCity)),
+            &|| Err(down(Source::GtaHub)),
+            &|| Err(down(Source::GitHub)),
+        );
+        assert_eq!(all_down, Err(down(Source::LarpCity)));
+    }
+
+    #[test]
+    fn pick_merged_all_supports_gtahub_and_precedence() {
+        let asset = "larp-v1.3.2-windows-FULL.zip";
+        let gh = format!(
+            "[{}]",
+            listed(Source::GitHub, "v1.3.2", false, &[asset], false, "")
+        );
+        let lc = format!(
+            "[{}]",
+            listed(Source::LarpCity, "v1.3.2", false, &[asset], true, "")
+        );
+        let hub = format!(
+            "[{}]",
+            listed(Source::GtaHub, "v1.3.2", false, &[asset], true, "")
+        );
+
+        let only_hub = pick_merged_all(None, None, Some(&hub), Flavor::Standard, false)
+            .expect("gtahub")
+            .complete(&|source, _| {
+                assert_eq!(source, Source::GtaHub);
+                Ok(sums_text(&[asset]))
+            })
+            .expect("settled");
+        assert_eq!(only_hub.source, Source::GtaHub);
+        assert_eq!(only_hub.sha256, name_hash(asset));
+
+        let lc_beats_hub = pick_merged_all(None, Some(&lc), Some(&hub), Flavor::Standard, false)
+            .expect("lc")
+            .complete(&|_, _| Ok(sums_text(&[asset])))
+            .expect("settled");
+        assert_eq!(lc_beats_hub.source, Source::LarpCity);
+
+        let gh_beats_all =
+            pick_merged_all(Some(&gh), Some(&lc), Some(&hub), Flavor::Standard, false)
+                .expect("gh")
+                .complete(&no_sums)
+                .expect("settled");
+        assert_eq!(gh_beats_all.source, Source::GitHub);
+    }
+
+    #[test]
+    fn check_latest_with_falls_back_when_larpcity_sums_fetch_fails() {
+        let asset = "larp-v1.3.2-windows-FULL.zip";
+        let lc = format!(
+            "[{}]",
+            listed(Source::LarpCity, "v1.3.2", false, &[asset], true, "")
+        );
+        let hub = format!(
+            "[{}]",
+            listed(Source::GtaHub, "v1.3.2", false, &[asset], true, "")
+        );
+        let info = check_latest_with(
+            Flavor::Standard,
+            false,
+            &|source| match source {
+                Source::LarpCity => Ok(lc.clone()),
+                Source::GtaHub => Ok(hub.clone()),
+                Source::GitHub => panic!("should not query GitHub"),
+            },
+            &|source, _| match source {
+                Source::LarpCity => Err(told_for(source, ReleaseError::Http(503))),
+                Source::GtaHub => Ok(sums_text(&[asset])),
+                Source::GitHub => panic!("should not query GitHub"),
+            },
+        )
+        .expect("gtahub fallback");
+        assert_eq!(info.source, Source::GtaHub);
+        assert_eq!(info.sha256, name_hash(asset));
+    }
+
     // -- the live servers ------------------------------------------------------------------
 
     /// Every build's check against the live servers (read only; nothing is
-    /// written): the merged check for the standard, AMD and Intel Arc builds
-    /// with the release-candidate choice off and on, then the same picks from
-    /// git.larpcity.xyz's list ALONE, whose checksum (from the release's
-    /// SHA256SUMS.txt or its notes) must be the digest GitHub lists for that
-    /// tag and asset. Run with `--ignored --nocapture`.
+    /// written): the check for the standard, AMD and Intel Arc builds with the
+    /// release-candidate choice off and on, then the same picks from
+    /// git.larpcity.xyz alone and git.gtahub.st alone (asserting matching
+    /// SHA-256 checksums for the same tag and asset), and comparing against
+    /// GitHub when it is reachable. Run with `--ignored --nocapture`.
     #[test]
-    #[ignore = "asks git.larpcity.xyz and GitHub for larp's releases (read only)"]
+    #[ignore = "asks git.larpcity.xyz, git.gtahub.st, and GitHub for larp's releases (read only)"]
     fn the_real_merged_check_and_the_larpcity_listing_alone() {
         let builds = [Flavor::Standard, Flavor::Amd, Flavor::Arc];
         for flavor in builds {
             for prereleases in [false, true] {
                 let latest = check_latest(flavor, prereleases).expect("the latest release");
                 println!(
-                    "MERGED {flavor:?} prereleases={prereleases}: tag={} source={} asset={} sha256={}",
+                    "CHECK {flavor:?} prereleases={prereleases}: tag={} source={} asset={} sha256={}",
                     latest.tag,
                     latest.source.label(),
                     latest.asset_name,
@@ -5549,62 +5809,107 @@ mod tests {
                 assert_eq!(latest.sha256.len(), 64);
             }
         }
-        let github: Vec<RawRelease> =
-            serde_json::from_str(&fetch_github_json().expect("GitHub's list"))
-                .expect("GitHub's list parses");
         let larpcity_json = fetch_larpcity_json().expect("git.larpcity.xyz's list");
         let larpcity: Vec<RawRelease> =
             serde_json::from_str(&larpcity_json).expect("git.larpcity.xyz's list parses");
+        let gtahub_json = fetch_gtahub_json().expect("git.gtahub.st's list");
+        let gtahub: Vec<RawRelease> =
+            serde_json::from_str(&gtahub_json).expect("git.gtahub.st's list parses");
+        let github: Option<Vec<RawRelease>> = match fetch_github_json() {
+            Ok(json) => Some(serde_json::from_str(&json).expect("GitHub's list parses")),
+            Err(error) => {
+                println!("GITHUB unavailable (skipping GitHub comparison): {error}");
+                None
+            }
+        };
         println!(
-            "LISTS github={} releases, git.larpcity.xyz={} releases",
-            github.len(),
-            larpcity.len()
+            "LISTS git.larpcity.xyz={} releases, git.gtahub.st={} releases, github={}",
+            larpcity.len(),
+            gtahub.len(),
+            github
+                .as_ref()
+                .map_or_else(|| "unavailable".to_string(), |list| list.len().to_string())
         );
-        let mut compared = 0;
+        let mut compared_gtahub = 0;
+        let mut compared_github = 0;
         for flavor in builds {
             for prereleases in [false, true] {
-                let alone = pick_merged(None, Some(&larpcity_json), flavor, prereleases)
-                    .expect("a release")
+                let lc = pick_merged_all(None, Some(&larpcity_json), None, flavor, prereleases)
+                    .expect("a larpcity release")
                     .complete(&fetch_checksum_file)
-                    .expect("a checksum");
+                    .expect("a larpcity checksum");
                 println!(
                     "LARPCITY ALONE {flavor:?} prereleases={prereleases}: tag={} source={} asset={} sha256={}",
-                    alone.tag,
-                    alone.source.label(),
-                    alone.asset_name,
-                    alone.sha256
+                    lc.tag,
+                    lc.source.label(),
+                    lc.asset_name,
+                    lc.sha256
                 );
-                assert_eq!(alone.source, Source::LarpCity);
-                assert!(
-                    alone.url.starts_with("https://git.larpcity.xyz/"),
-                    "{}",
-                    alone.url
+                assert_eq!(lc.source, Source::LarpCity);
+                assert!(lc.url.starts_with("https://git.larpcity.xyz/"), "{}", lc.url);
+
+                let hub = pick_merged_all(None, None, Some(&gtahub_json), flavor, prereleases)
+                    .expect("a gtahub release")
+                    .complete(&fetch_checksum_file)
+                    .expect("a gtahub checksum");
+                println!(
+                    "GTAHUB ALONE {flavor:?} prereleases={prereleases}: tag={} source={} asset={} sha256={}",
+                    hub.tag,
+                    hub.source.label(),
+                    hub.asset_name,
+                    hub.sha256
                 );
-                let theirs = github
-                    .iter()
-                    .find(|release| release.tag_name == alone.tag)
-                    .and_then(|release| {
-                        release
-                            .assets
-                            .iter()
-                            .find(|asset| asset.name == alone.asset_name)
-                    })
-                    .and_then(|asset| asset.digest.as_deref())
-                    .and_then(parse_digest);
-                match theirs {
-                    Some(digest) => {
-                        assert_eq!(
-                            alone.sha256, digest,
-                            "{} {}: the checksum of git.larpcity.xyz is not GitHub's digest",
-                            alone.tag, alone.asset_name
-                        );
-                        compared += 1;
-                        println!("  equals GitHub's digest for the same tag and asset");
+                assert_eq!(hub.source, Source::GtaHub);
+                assert!(hub.url.starts_with("https://git.gtahub.st/"), "{}", hub.url);
+
+                if lc.tag == hub.tag && lc.asset_name == hub.asset_name {
+                    assert_eq!(
+                        lc.sha256, hub.sha256,
+                        "{} {}: git.larpcity.xyz and git.gtahub.st checksums differ",
+                        lc.tag, lc.asset_name
+                    );
+                    compared_gtahub += 1;
+                    println!("  git.larpcity.xyz and git.gtahub.st checksums match");
+                } else {
+                    println!(
+                        "  tags/assets differ (larpcity={} {}, gtahub={} {})",
+                        lc.tag, lc.asset_name, hub.tag, hub.asset_name
+                    );
+                }
+
+                if let Some(github) = &github {
+                    let theirs = github
+                        .iter()
+                        .find(|release| release.tag_name == lc.tag)
+                        .and_then(|release| {
+                            release
+                                .assets
+                                .iter()
+                                .find(|asset| asset.name == lc.asset_name)
+                        })
+                        .and_then(|asset| asset.digest.as_deref())
+                        .and_then(parse_digest);
+                    match theirs {
+                        Some(digest) => {
+                            assert_eq!(
+                                lc.sha256, digest,
+                                "{} {}: the checksum of git.larpcity.xyz is not GitHub's digest",
+                                lc.tag, lc.asset_name
+                            );
+                            compared_github += 1;
+                            println!("  equals GitHub's digest for the same tag and asset");
+                        }
+                        None => println!("  GitHub has no digest for this tag and asset (yet)"),
                     }
-                    None => println!("  GitHub has no digest for this tag and asset (yet)"),
                 }
             }
         }
-        assert!(compared > 0, "nothing could be compared with GitHub");
+        assert!(
+            compared_gtahub > 0,
+            "nothing could be compared between git.larpcity.xyz and git.gtahub.st"
+        );
+        if github.is_some() {
+            assert!(compared_github > 0, "nothing could be compared with GitHub");
+        }
     }
 }

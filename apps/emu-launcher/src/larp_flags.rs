@@ -47,6 +47,11 @@ pub fn larpcity_doc_url(tag: &str) -> String {
     format!("https://git.larpcity.xyz/larpcity/larp/raw/tag/{tag}/{DOC_PATH}")
 }
 
+/// Where larp's documentation for a tag is on git.gtahub.st (raw mirror).
+pub fn gtahub_doc_url(tag: &str) -> String {
+    format!("https://git.gtahub.st/github/git.larpcity.xyz--larpcity--larp/raw/tag/{tag}/{DOC_PATH}")
+}
+
 // ---------------------------------------------------------------------------
 // Names.
 
@@ -334,9 +339,29 @@ fn safe_tag(tag: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
-/// Downloads larp's documentation for `tag` from GitHub, and from
-/// git.larpcity.xyz when GitHub does not have it (a release is there first);
-/// both failing says why for each. (Never on the network in the unit tests.)
+/// Tries `git.larpcity.xyz`, then `git.gtahub.st`, then `GitHub` for `tag`'s
+/// documentation, joining failure messages with `"; "`.
+fn fetch_doc_with(
+    tag: &str,
+    fetch: &dyn Fn(release::Source, &str) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut errors = Vec::new();
+    for (source, url) in [
+        (release::Source::LarpCity, larpcity_doc_url(tag)),
+        (release::Source::GtaHub, gtahub_doc_url(tag)),
+        (release::Source::GitHub, doc_url(tag)),
+    ] {
+        match fetch(source, &url) {
+            Ok(text) => return Ok(text),
+            Err(error) => errors.push(error),
+        }
+    }
+    Err(errors.join("; "))
+}
+
+/// Downloads larp's documentation for `tag` from `git.larpcity.xyz`, falling
+/// back to `git.gtahub.st` and then `GitHub`; all failing says why for each.
+/// (Never on the network in the unit tests.)
 pub fn fetch_doc(tag: &str) -> Result<String, String> {
     // (The real-update test run by hand names its folder in this variable.)
     if cfg!(test) && std::env::var_os("EMU_LAUNCHER_E2E_HOME").is_none() {
@@ -345,10 +370,7 @@ pub fn fetch_doc(tag: &str) -> Result<String, String> {
     if !safe_tag(tag) {
         return Err(format!("{tag} is not a release tag"));
     }
-    fetch_doc_from(release::Source::GitHub, &doc_url(tag)).or_else(|github| {
-        fetch_doc_from(release::Source::LarpCity, &larpcity_doc_url(tag))
-            .map_err(|larpcity| format!("{github}; {larpcity}"))
-    })
+    fetch_doc_with(tag, &fetch_doc_from)
 }
 
 /// The text at `url`, which is on `source`; a failure names the source.
@@ -1151,10 +1173,52 @@ mod tests {
             doc_url("v1.1.2-amd"),
             "https://raw.githubusercontent.com/larpcity/larp/v1.1.2-amd/docs/environment-variables.md"
         );
-        // The second place to look, where a release is published first.
+        // The primary place to look, where a release is published first.
         assert_eq!(
             larpcity_doc_url("v1.3.1-arc-rc.4"),
             "https://git.larpcity.xyz/larpcity/larp/raw/tag/v1.3.1-arc-rc.4/docs/environment-variables.md"
+        );
+        // The GTA HUB mirror fallback.
+        assert_eq!(
+            gtahub_doc_url("v1.3.1-arc-rc.4"),
+            "https://git.gtahub.st/github/git.larpcity.xyz--larpcity--larp/raw/tag/v1.3.1-arc-rc.4/docs/environment-variables.md"
+        );
+        // Fallback order is LarpCity -> GtaHub -> GitHub.
+        let tried = std::cell::RefCell::new(Vec::new());
+        let err = fetch_doc_with("v1.3.1-arc-rc.4", &|source, url| {
+            tried.borrow_mut().push((source, url.to_string()));
+            Err(format!("{} failed", source.label()))
+        })
+        .expect_err("all failed");
+        assert_eq!(
+            tried.into_inner(),
+            vec![
+                (
+                    release::Source::LarpCity,
+                    larpcity_doc_url("v1.3.1-arc-rc.4")
+                ),
+                (release::Source::GtaHub, gtahub_doc_url("v1.3.1-arc-rc.4")),
+                (release::Source::GitHub, doc_url("v1.3.1-arc-rc.4")),
+            ]
+        );
+        assert_eq!(
+            err,
+            "git.larpcity.xyz failed; git.gtahub.st failed; GitHub failed"
+        );
+        let tried = std::cell::RefCell::new(Vec::new());
+        let ok = fetch_doc_with("v1.3.1-arc-rc.4", &|source, _| {
+            tried.borrow_mut().push(source);
+            if source == release::Source::GtaHub {
+                Ok("docs".to_string())
+            } else {
+                Err("down".to_string())
+            }
+        })
+        .expect("gtahub fallback");
+        assert_eq!(ok, "docs");
+        assert_eq!(
+            tried.into_inner(),
+            vec![release::Source::LarpCity, release::Source::GtaHub]
         );
     }
 

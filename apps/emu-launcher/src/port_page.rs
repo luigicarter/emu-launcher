@@ -1044,6 +1044,13 @@ impl PortPage {
                 },
             );
         });
+        if self.latest.as_ref().is_some_and(|r| !r.is_verified()) {
+            style::note(
+                ui,
+                "No SHA-256 is listed on this mirror; download is verified by HTTPS and file size only.",
+                Tone::Warn,
+            );
+        }
         if let Some(error) = &self.check_error {
             style::note(ui, error.clone(), Tone::Warn);
         }
@@ -1087,9 +1094,11 @@ impl PortPage {
                         .as_ref()
                         .map(|latest| latest.tag.clone())
                         .unwrap_or_default();
+                    let verified = self.latest.as_ref().is_some_and(PortRelease::is_verified);
+                    let suffix = if verified { "" } else { " (unverified)" };
                     let label = match action {
-                        PortAction::Install => format!("Install {} {tag}", meta.display_name),
-                        _ => format!("Update to {tag}"),
+                        PortAction::Install => format!("Install {} {tag}{suffix}", meta.display_name),
+                        _ => format!("Update to {tag}{suffix}"),
                     };
                     let reason = if checking {
                         Some("Checking for the newest release")
@@ -1566,6 +1575,43 @@ mod tests {
         assert_eq!(
             other.as_deref(),
             Some("Another game port is running: close the game first")
+        );
+    }
+
+    #[test]
+    fn unverified_release_shows_warning_and_unverified_button_label() {
+        let (_dir, mut settings) = fixture();
+        let amd = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        let mut page = PortPage::new(PortId::LarpAmd);
+        page.sub = PortSubTab::Setup;
+        page.latest = Some(PortRelease {
+            tag: "amd-4.7.4".into(),
+            published: "2026-12-15T00:00:00Z".into(),
+            asset_name: "larp-amd-4.7.4.zip".into(),
+            download_url: "https://git.gtahub.st/larp-amd-4.7.4.zip".into(),
+            download_size: 100,
+            sha256: String::new(),
+            source_label: "GTA HUB",
+            source_is_github: false,
+        });
+
+        let unverified_text = drawn(&mut page, &mut settings, &amd);
+        assert!(unverified_text.contains("No SHA-256"), "{unverified_text}");
+        assert!(
+            unverified_text.contains("Install larp-amd amd-4.7.4 (unverified)"),
+            "{unverified_text}"
+        );
+
+        page.latest.as_mut().expect("latest").sha256 = "a".repeat(64);
+        let verified_text = drawn(&mut page, &mut settings, &amd);
+        assert!(!verified_text.contains("No SHA-256"), "{verified_text}");
+        assert!(
+            !verified_text.contains("(unverified)"),
+            "{verified_text}"
+        );
+        assert!(
+            verified_text.contains("Install larp-amd amd-4.7.4"),
+            "{verified_text}"
         );
     }
 }

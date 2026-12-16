@@ -114,6 +114,7 @@ static DARNER_RELEASE: PortReleaseConfig = PortReleaseConfig {
         exe_name: "darner.exe",
     },
     allow_prereleases: false,
+    allow_unverified: false,
     marker_name: ".emu-launcher-darner.toml",
     running_exe_names: &DARNER_EXES,
 };
@@ -177,16 +178,16 @@ static DARNER_SPEC: PortSpec = PortSpec {
 
 static LARP_AMD_SOURCES: [SourceEndpoint; 2] = [
     SourceEndpoint {
-        label: "GitHub",
-        releases_url: "https://api.github.com/repos/iceboerg00/larp-amd/releases?per_page=10",
-        accept: "application/vnd.github+json",
-        is_github: true,
-    },
-    SourceEndpoint {
         label: "GTA HUB",
         releases_url: "https://git.gtahub.st/api/v1/repos/github/iceboerg00--larp-amd/releases?limit=10",
         accept: "application/json",
         is_github: false,
+    },
+    SourceEndpoint {
+        label: "GitHub",
+        releases_url: "https://api.github.com/repos/iceboerg00/larp-amd/releases?per_page=10",
+        accept: "application/vnd.github+json",
+        is_github: true,
     },
 ];
 
@@ -204,6 +205,10 @@ static LARP_AMD_RELEASE: PortReleaseConfig = PortReleaseConfig {
         required_exe: "bin\\larp.exe",
     },
     allow_prereleases: false,
+    // GitHub returns HTTP 451 and the GTA HUB mirror omits SHA-256 metadata.
+    // Verified sources are still preferred first, and conflicts/mismatches are
+    // still rejected.
+    allow_unverified: true,
     marker_name: ".emu-launcher-larp-amd.toml",
     running_exe_names: &LARP_AMD_EXES,
 };
@@ -229,8 +234,8 @@ static LARP_AMD_SPEC: PortSpec = PortSpec {
     tab_label: "larp-amd",
     log_folder: "larp-amd",
     about: "iceboerg00's AMD Radeon fork (RX 6000, RX 7000, RX 9000) with RDNA wave fixes, bundled runtimes, and NVIDIA/Intel compatibility. Shares your game folder and saves.",
-    repo_url: "https://github.com/iceboerg00/larp-amd",
-    repo_label: "github.com/iceboerg00/larp-amd",
+    repo_url: "https://git.gtahub.st/github/iceboerg00--larp-amd",
+    repo_label: "git.gtahub.st/github/iceboerg00--larp-amd",
     exe_rel_path: "bin\\larp.exe",
     data_dir_env: "LARP_DATA_DIR",
     cache_dir_env: "LARP_CACHE_DIR",
@@ -251,16 +256,16 @@ static LARP_AMD_SPEC: PortSpec = PortSpec {
 
 static MINIXS_SOURCES: [SourceEndpoint; 2] = [
     SourceEndpoint {
-        label: "GitHub",
-        releases_url: "https://api.github.com/repos/Androtim/MiniXS/releases?per_page=10",
-        accept: "application/vnd.github+json",
-        is_github: true,
-    },
-    SourceEndpoint {
         label: "GTA HUB",
         releases_url: "https://git.gtahub.st/api/v1/repos/github/Androtim--MiniVI/releases?limit=10",
         accept: "application/json",
         is_github: false,
+    },
+    SourceEndpoint {
+        label: "GitHub",
+        releases_url: "https://api.github.com/repos/Androtim/MiniXS/releases?per_page=10",
+        accept: "application/vnd.github+json",
+        is_github: true,
     },
 ];
 
@@ -275,6 +280,7 @@ static MINIXS_RELEASE: PortReleaseConfig = PortReleaseConfig {
         exe_name: "MiniXS.exe",
     },
     allow_prereleases: true,
+    allow_unverified: false,
     marker_name: ".emu-launcher-minixs.toml",
     running_exe_names: &MINIXS_EXES,
 };
@@ -323,8 +329,8 @@ static MINIXS_SPEC: PortSpec = PortSpec {
     tab_label: "MiniXS",
     log_folder: "minixs",
     about: "Androtim's low-VRAM Xbox Series runtime tuned for 8-16 GB AMD Radeon and NVIDIA GeForce RTX cards with 86 embedded shaders. Shares your game folder and saves.",
-    repo_url: "https://github.com/Androtim/MiniXS",
-    repo_label: "github.com/Androtim/MiniXS",
+    repo_url: "https://git.gtahub.st/github/Androtim--MiniVI",
+    repo_label: "git.gtahub.st/github/Androtim--MiniVI",
     exe_rel_path: "MiniXS.exe",
     data_dir_env: "LARP_DATA_DIR",
     cache_dir_env: "LARP_CACHE_DIR",
@@ -636,7 +642,13 @@ mod tests {
                 "assets":[{{"name":"larp-amd-4.7.1.zip","size":128633730,"digest":"sha256:{larp_amd_hash}","browser_download_url":"https://github.com/iceboerg00/larp-amd/releases/download/amd-4.7.1/larp-amd-4.7.1.zip"}}]
             }}]"#
         );
-        let picked = pick_from(larp_amd_cfg, larp_amd_cfg.sources[0], &larp_amd_json).expect("larp-amd pick");
+        let larp_amd_github = larp_amd_cfg
+            .sources
+            .iter()
+            .copied()
+            .find(|source| source.is_github)
+            .expect("larp-amd github source");
+        let picked = pick_from(larp_amd_cfg, larp_amd_github, &larp_amd_json).expect("larp-amd pick");
         let resolved = picked
             .complete(&|_, _| Err(crate::larp_release::ReleaseError::Io("should not fetch".into())))
             .expect("larp-amd digest");
@@ -657,7 +669,13 @@ mod tests {
                 {"name":"MiniXS.exe.sha256","size":78,"browser_download_url":"https://git.gtahub.st/github/Androtim--MiniVI/releases/download/v2.2.0-rc.2/MiniXS.exe.sha256"}
             ]
         }]"#;
-        let picked = pick_from(minixs_cfg, minixs_cfg.sources[1], minixs_json).expect("minixs prerelease pick");
+        let minixs_gtahub = minixs_cfg
+            .sources
+            .iter()
+            .copied()
+            .find(|source| !source.is_github)
+            .expect("minixs gtahub source");
+        let picked = pick_from(minixs_cfg, minixs_gtahub, minixs_json).expect("minixs prerelease pick");
         let resolved = picked
             .complete(&|_, _| Ok(format!("{minixs_hash}  MiniXS.exe\n")))
             .expect("minixs sidecar");
@@ -779,16 +797,22 @@ mod tests {
                 crate::port_release::check_latest(meta.release).expect(meta.display_name);
             assert!(!latest.tag.is_empty());
             assert!(!latest.download_url.is_empty());
-            assert_eq!(latest.sha256.len(), 64);
-            assert!(latest.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+            if !meta.release.allow_unverified || !latest.sha256.is_empty() {
+                assert_eq!(latest.sha256.len(), 64);
+                assert!(latest.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+            let sha_display = if latest.sha256.is_empty() {
+                "unverified".to_string()
+            } else {
+                format!("{}...", &latest.sha256[..16])
+            };
             println!(
-                "LIVE {}: tag={} source={} asset={} url={} sha256={}...",
+                "LIVE {}: tag={} source={} asset={} url={} sha256={sha_display}",
                 meta.display_name,
                 latest.tag,
                 latest.source_label,
                 latest.asset_name,
                 latest.download_url,
-                &latest.sha256[..16]
             );
         }
     }

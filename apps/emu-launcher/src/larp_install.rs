@@ -117,10 +117,11 @@ pub fn other_larp_exe(settings: &Settings, installed: Option<&Path>) -> Option<P
     (norm(chosen) != norm(installed)).then(|| chosen.clone())
 }
 
-/// What a failed check or download says when neither GitHub nor
-/// git.larpcity.xyz could be reached or answered with something unusable:
-/// calm, and the same for every cause.
-pub const UNREACHABLE: &str = "Couldn't reach GitHub or git.larpcity.xyz; try again later.";
+/// What a failed check or download says when git.larpcity.xyz, git.gtahub.st,
+/// and GitHub could not be reached or answered with something unusable: calm,
+/// and the same for every cause.
+pub const UNREACHABLE: &str =
+    "Couldn't reach git.larpcity.xyz, git.gtahub.st, or GitHub; try again later.";
 
 /// What the launcher's own update check says for the same causes: it reads
 /// GitHub only, so it never names git.larpcity.xyz.
@@ -1598,7 +1599,7 @@ mod tests {
         assert_eq!(state.check_error.as_deref(), Some(UNREACHABLE));
         assert_eq!(
             UNREACHABLE,
-            "Couldn't reach GitHub or git.larpcity.xyz; try again later."
+            "Couldn't reach git.larpcity.xyz, git.gtahub.st, or GitHub; try again later."
         );
     }
 
@@ -2474,7 +2475,7 @@ mod tests {
             state.tick(&mut settings, 6_000);
             assert_eq!(
                 state.check_error.as_deref(),
-                Some("Couldn't reach GitHub or git.larpcity.xyz; try again later.")
+                Some("Couldn't reach git.larpcity.xyz, git.gtahub.st, or GitHub; try again later.")
             );
             assert_eq!(
                 settings.larp_last_check,
@@ -2483,7 +2484,9 @@ mod tests {
             );
             let text = drawn(&mut state, &mut settings);
             assert!(
-                text.contains("Couldn't reach GitHub or git.larpcity.xyz; try again later."),
+                text.contains(
+                    "Couldn't reach git.larpcity.xyz, git.gtahub.st, or GitHub; try again later."
+                ),
                 "{text}"
             );
         }

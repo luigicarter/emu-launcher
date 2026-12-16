@@ -1,13 +1,17 @@
-//! Reusable, strict-SHA-256 release lookup and atomic installation for
-//! third-party compatibility layers hosted on GitHub and Forgejo (`git.gtahub.st`).
+//! Reusable release lookup and atomic installation for third-party
+//! compatibility layers hosted on GitHub and Forgejo (`git.gtahub.st`).
 //!
-//! No release asset is installed unless its SHA-256 is settled from one of:
+//! By default, no release asset is installed unless its SHA-256 is settled from
+//! one of:
 //! 1. the GitHub asset `digest` (`sha256:...`),
 //! 2. a `<asset>.sha256` sidecar asset,
 //! 3. a `SHA256SUMS`-style checksum asset, or
 //! 4. the release body (`sha256 of <asset>: <hex>` or `<hex>  <asset>`).
 //!
-//! Missing or conflicting checksums are always refused.
+//! A port may opt in to `allow_unverified` to accept a mirror release that
+//! publishes no SHA-256 at all (downloaded over HTTPS with size verification);
+//! verified sources are always preferred first, and conflicting or mismatched
+//! checksums are always refused.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -19,9 +23,9 @@ use std::sync::mpsc::Receiver;
 use serde::{Deserialize, Serialize};
 
 use crate::larp_release::{
-    Checksum, Progress, RawAsset, RawRelease, ReleaseError, Stage, compare_versions, download_url,
-    find_checksum, get_text_told, io_error, is_pre_release_tag, is_sums_file, parse_digest,
-    sha256_file, told_about, unpack_without,
+    Checksum, Progress, RawAsset, RawRelease, ReleaseError, Stage, agent, compare_versions,
+    download_url, find_checksum, get_text_told, io_error, is_pre_release_tag, is_sums_file,
+    parse_digest, sha256_file, status_error, told_about, unpack_without, user_agent,
 };
 use crate::settings::larp_ini::image_is_running;
 use crate::vodka_release::{RuntimesOutcome, run_logged_prefixed};
@@ -93,11 +97,13 @@ pub struct PortReleaseConfig {
     pub asset: AssetMatcher,
     pub package: PackageKind,
     pub allow_prereleases: bool,
+    pub allow_unverified: bool,
     pub marker_name: &'static str,
     pub running_exe_names: &'static [&'static str],
 }
 
-/// A verified release ready to download and install.
+/// A release ready to download and install (SHA-256 verified when
+/// [`PortRelease::is_verified`] is true).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortRelease {
     pub tag: String,
@@ -108,6 +114,13 @@ pub struct PortRelease {
     pub sha256: String,
     pub source_label: &'static str,
     pub source_is_github: bool,
+}
+
+impl PortRelease {
+    /// Returns true when `sha256` holds a 64-character ASCII hex digest.
+    pub fn is_verified(&self) -> bool {
+        self.sha256.len() == 64 && self.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    }
 }
 
 /// A release chosen from a listing whose SHA-256 may still require fetching a
@@ -122,6 +135,11 @@ pub struct PortPicked {
     body: Option<String>,
 }
 
+enum CompleteError {
+    MissingDigest(PortRelease),
+    Error(ReleaseError),
+}
+
 impl PortPicked {
     pub fn tag(&self) -> &str {
         &self.release.tag
@@ -129,6 +147,51 @@ impl PortPicked {
 
     pub fn source(&self) -> SourceEndpoint {
         self.source
+    }
+
+    fn complete_outcome(
+        self,
+        fetch_text: &dyn Fn(SourceEndpoint, &str) -> Result<String, ReleaseError>,
+    ) -> Result<PortRelease, CompleteError> {
+        let mut release = self.release;
+        if let Some(digest) = self.digest {
+            release.sha256 = digest;
+            return Ok(release);
+        }
+        let asset = release.asset_name.clone();
+        if let Some(url) = &self.sidecar_url {
+            let text = fetch_text(self.source, url).map_err(CompleteError::Error)?;
+            return match parse_sidecar_sha256(&text, &asset) {
+                Checksum::Found(hash) => {
+                    release.sha256 = hash;
+                    Ok(release)
+                }
+                Checksum::Conflict => Err(CompleteError::Error(ReleaseError::NoDigest(asset))),
+                Checksum::Nothing => Err(CompleteError::MissingDigest(release)),
+            };
+        }
+        if let Some(url) = &self.sums_url {
+            let text = fetch_text(self.source, url).map_err(CompleteError::Error)?;
+            return match find_checksum(&text, &asset) {
+                Checksum::Found(hash) => {
+                    release.sha256 = hash;
+                    Ok(release)
+                }
+                Checksum::Conflict => Err(CompleteError::Error(ReleaseError::NoDigest(asset))),
+                Checksum::Nothing => Err(CompleteError::MissingDigest(release)),
+            };
+        }
+        if let Some(body) = &self.body {
+            return match extract_body_sha256(body, &asset) {
+                Checksum::Found(hash) => {
+                    release.sha256 = hash;
+                    Ok(release)
+                }
+                Checksum::Conflict => Err(CompleteError::Error(ReleaseError::NoDigest(asset))),
+                Checksum::Nothing => Err(CompleteError::MissingDigest(release)),
+            };
+        }
+        Err(CompleteError::MissingDigest(release))
     }
 
     /// Settles the asset's SHA-256 strictly using:
@@ -140,42 +203,10 @@ impl PortPicked {
         self,
         fetch_text: &dyn Fn(SourceEndpoint, &str) -> Result<String, ReleaseError>,
     ) -> Result<PortRelease, ReleaseError> {
-        let mut release = self.release;
-        if let Some(digest) = self.digest {
-            release.sha256 = digest;
-            return Ok(release);
-        }
-        let asset = release.asset_name.clone();
-        if let Some(url) = &self.sidecar_url {
-            let text = fetch_text(self.source, url)?;
-            return match parse_sidecar_sha256(&text, &asset) {
-                Checksum::Found(hash) => {
-                    release.sha256 = hash;
-                    Ok(release)
-                }
-                Checksum::Conflict | Checksum::Nothing => Err(ReleaseError::NoDigest(asset)),
-            };
-        }
-        if let Some(url) = &self.sums_url {
-            let text = fetch_text(self.source, url)?;
-            return match find_checksum(&text, &asset) {
-                Checksum::Found(hash) => {
-                    release.sha256 = hash;
-                    Ok(release)
-                }
-                Checksum::Conflict | Checksum::Nothing => Err(ReleaseError::NoDigest(asset)),
-            };
-        }
-        if let Some(body) = &self.body {
-            return match extract_body_sha256(body, &asset) {
-                Checksum::Found(hash) => {
-                    release.sha256 = hash;
-                    Ok(release)
-                }
-                Checksum::Conflict | Checksum::Nothing => Err(ReleaseError::NoDigest(asset)),
-            };
-        }
-        Err(ReleaseError::NoDigest(asset))
+        self.complete_outcome(fetch_text).map_err(|error| match error {
+            CompleteError::MissingDigest(release) => ReleaseError::NoDigest(release.asset_name),
+            CompleteError::Error(error) => error,
+        })
     }
 }
 
@@ -335,23 +366,39 @@ pub fn pick_latest(
 
 /// Resolves the newest checksum-verified release across `config.sources`,
 /// falling back to the next source whenever a listing fetch, pick, or checksum
-/// settlement fails. Returns the first source's error if all fail.
+/// settlement fails. When `config.allow_unverified` is enabled and no source
+/// yields a verified release, returns the first release that lacked any
+/// published SHA-256 (conflicts and fetch errors are never downgraded).
 pub fn latest_with(
     config: &PortReleaseConfig,
     fetch_listing: &dyn Fn(SourceEndpoint) -> Result<String, ReleaseError>,
     fetch_text: &dyn Fn(SourceEndpoint, &str) -> Result<String, ReleaseError>,
 ) -> Result<PortRelease, ReleaseError> {
     let mut first_error = None;
+    let mut unverified = None;
     for &source in config.sources {
-        let attempt = fetch_listing(source)
-            .and_then(|json| pick_from(config, source, &json))
-            .and_then(|picked| picked.complete(fetch_text));
-        match attempt {
-            Ok(release) => return Ok(release),
+        let picked = match fetch_listing(source).and_then(|json| pick_from(config, source, &json)) {
+            Ok(picked) => picked,
             Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
+        };
+        match picked.complete_outcome(fetch_text) {
+            Ok(release) => return Ok(release),
+            Err(CompleteError::MissingDigest(release)) => {
+                first_error.get_or_insert_with(|| ReleaseError::NoDigest(release.asset_name.clone()));
+                if config.allow_unverified {
+                    unverified.get_or_insert(release);
+                }
+            }
+            Err(CompleteError::Error(error)) => {
                 first_error.get_or_insert(error);
             }
         }
+    }
+    if let Some(release) = unverified {
+        return Ok(release);
     }
     Err(first_error
         .unwrap_or_else(|| ReleaseError::Network("no release sources configured".to_string())))
@@ -643,17 +690,25 @@ pub fn install_file_with(
     if port_running_in(config, home, running_images) {
         return Err(ReleaseError::PortRunning(config.display_name.to_string()));
     }
-    if release.sha256.len() != 64 {
-        return Err(ReleaseError::NoDigest(release.asset_name.clone()));
-    }
-    progress.set_stage(Stage::Verifying);
-    let got = sha256_file(file_path)?;
-    if !got.eq_ignore_ascii_case(&release.sha256) {
-        return Err(ReleaseError::DigestMismatch {
-            expected: release.sha256.to_lowercase(),
-            got,
-        });
-    }
+    let got = if release.sha256.is_empty() {
+        if !config.allow_unverified {
+            return Err(ReleaseError::NoDigest(release.asset_name.clone()));
+        }
+        sha256_file(file_path)?
+    } else {
+        if !release.is_verified() {
+            return Err(ReleaseError::NoDigest(release.asset_name.clone()));
+        }
+        progress.set_stage(Stage::Verifying);
+        let got = sha256_file(file_path)?;
+        if !got.eq_ignore_ascii_case(&release.sha256) {
+            return Err(ReleaseError::DigestMismatch {
+                expected: release.sha256.to_lowercase(),
+                got,
+            });
+        }
+        got
+    };
     std::fs::create_dir_all(home).map_err(|error| io_error("making the install folder", error))?;
     let staging = home.join(STAGING_DIR);
     let old = home.join(OLD_DIR);
@@ -726,8 +781,99 @@ pub fn install_file(
     )
 }
 
-/// Downloads `release`'s asset into `<home>\.download`, verifies its SHA-256,
-/// and installs it atomically into `home`.
+/// Downloads an HTTPS-only asset when a mirror publishes no SHA-256, enforcing
+/// HTTPS before connecting and after redirects, streaming to `<dest>.part`,
+/// and checking `expected_size` when non-zero before renaming to `dest`.
+fn download_unverified_url(
+    url: &str,
+    expected_size: u64,
+    dest: &Path,
+    progress: &Progress,
+    told: &dyn Fn(ReleaseError) -> ReleaseError,
+) -> Result<(), ReleaseError> {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    use ureq::ResponseExt;
+
+    if !url.starts_with("https://") {
+        return Err(told(ReleaseError::Network(
+            "refusing non-HTTPS unverified download".into(),
+        )));
+    }
+    let agent = agent(Duration::from_secs(60 * 60));
+    let mut response = agent
+        .get(url)
+        .header("User-Agent", user_agent())
+        .call()
+        .map_err(|error| told(ReleaseError::Network(error.to_string())))?;
+    if response.get_uri().scheme_str() != Some("https") {
+        return Err(told(ReleaseError::Network(
+            "refusing non-HTTPS redirect for unverified download".into(),
+        )));
+    }
+    let code = response.status().as_u16();
+    if code != 200 {
+        return Err(told(status_error(code, None)));
+    }
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(expected_size);
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| io_error("making the downloads folder", e))?;
+    }
+    progress.set_stage(Stage::Downloading);
+    progress.set_total(total);
+    let mut reader = response.body_mut().as_reader();
+    let result = (|| {
+        let mut file =
+            std::fs::File::create(&part).map_err(|e| io_error("creating the download", e))?;
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut written: u64 = 0;
+        loop {
+            if progress.is_cancelled() {
+                return Err(ReleaseError::Cancelled);
+            }
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|e| ReleaseError::Network(e.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buffer[..read])
+                .map_err(|e| io_error("writing the download", e))?;
+            written += read as u64;
+            progress.add_done(read as u64);
+        }
+        if expected_size > 0 && written != expected_size {
+            return Err(ReleaseError::Network(format!(
+                "incomplete download ({written} of {expected_size} bytes)"
+            )));
+        }
+        file.sync_all()
+            .map_err(|e| io_error("writing the download", e))?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            let _ = std::fs::remove_file(dest);
+            std::fs::rename(&part, dest).map_err(|e| io_error("finishing the download", e))
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&part);
+            Err(told(error))
+        }
+    }
+}
+
+/// Downloads `release`'s asset into `<home>\.download`, verifies its SHA-256
+/// (or HTTPS + size when `config.allow_unverified` and `release.sha256` is
+/// empty), and installs it atomically into `home`.
 pub fn install(
     config: &PortReleaseConfig,
     release: &PortRelease,
@@ -737,6 +883,10 @@ pub fn install(
 ) -> Result<PortReport, ReleaseError> {
     if port_running_in(config, home, running_images) {
         return Err(ReleaseError::PortRunning(config.display_name.to_string()));
+    }
+    let allow_empty = config.allow_unverified && release.sha256.is_empty();
+    if !release.is_verified() && !allow_empty {
+        return Err(ReleaseError::NoDigest(release.asset_name.clone()));
     }
     let home_existed = home.is_dir();
     let downloads = home.join(DOWNLOAD_DIR);
@@ -748,15 +898,27 @@ pub fn install(
         accept: "*/*",
         is_github: release.source_is_github,
     };
-    let result = download_url(
-        &release.download_url,
-        release.download_size,
-        &release.sha256,
-        &file,
-        progress,
-        &|error| endpoint.told(error),
-    )
-    .and_then(|()| install_file(config, &file, release, home, running_images, progress));
+    let told = |error| endpoint.told(error);
+    let download = if allow_empty {
+        download_unverified_url(
+            &release.download_url,
+            release.download_size,
+            &file,
+            progress,
+            &told,
+        )
+    } else {
+        download_url(
+            &release.download_url,
+            release.download_size,
+            &release.sha256,
+            &file,
+            progress,
+            &told,
+        )
+    };
+    let result =
+        download.and_then(|()| install_file(config, &file, release, home, running_images, progress));
     let _ = std::fs::remove_dir_all(&downloads);
     if result.is_err() && !home_existed {
         let _ = std::fs::remove_dir(home);
@@ -822,6 +984,7 @@ mod tests {
             required_exe: "bin\\larp.exe",
         },
         allow_prereleases: false,
+        allow_unverified: false,
         marker_name: ".emu-launcher-larp-amd.toml",
         running_exe_names: &["larp.exe"],
     };
@@ -835,6 +998,7 @@ mod tests {
             exe_name: "darner.exe",
         },
         allow_prereleases: false,
+        allow_unverified: false,
         marker_name: ".emu-launcher-darner.toml",
         running_exe_names: &["darner.exe"],
     };
@@ -1255,5 +1419,180 @@ mod tests {
             decide(Some(&legacy_older), &base_latest),
             PortAction::Update
         );
+    }
+
+    #[test]
+    fn allow_unverified_accepts_missing_digest_prefers_verified_and_refuses_conflicts_or_errors() {
+        const UNVERIFIED_CFG: PortReleaseConfig = PortReleaseConfig {
+            allow_unverified: true,
+            ..ZIP_CFG
+        };
+        let no_digest_json = r#"[{"tag_name":"amd-4.7.4","prerelease":false,"draft":false,"published_at":"2026-12-15T00:00:00Z","assets":[{"name":"larp-amd-4.7.4.zip","size":10,"browser_download_url":"https://git.gtahub.st/larp-amd-4.7.4.zip"}]}]"#;
+        let verified_json = format!(
+            r#"[{{"tag_name":"amd-4.7.4","prerelease":false,"draft":false,"published_at":"2026-12-15T00:00:00Z","assets":[{{"name":"larp-amd-4.7.4.zip","size":10,"browser_download_url":"https://gh/larp-amd-4.7.4.zip","digest":"sha256:{HASH_A}"}}]}}]"#
+        );
+        let sidecar_json = r#"[{"tag_name":"amd-4.7.4","prerelease":false,"draft":false,"published_at":"2026-12-15T00:00:00Z","assets":[{"name":"larp-amd-4.7.4.zip","size":10,"browser_download_url":"https://git.gtahub.st/larp-amd-4.7.4.zip"},{"name":"larp-amd-4.7.4.zip.sha256","size":78,"browser_download_url":"https://git.gtahub.st/larp-amd-4.7.4.zip.sha256"}]}]"#;
+
+        // 1. Missing digest accepted when no source is verified.
+        let unverified = latest_with(
+            &UNVERIFIED_CFG,
+            &|s| {
+                if s == GH_SOURCE {
+                    Ok(no_digest_json.into())
+                } else {
+                    Err(ReleaseError::Http(404))
+                }
+            },
+            &|_, _| Err(ReleaseError::Io("no sidecar".into())),
+        )
+        .expect("unverified accepted");
+        assert_eq!(unverified.sha256, "");
+        assert!(!unverified.is_verified());
+
+        // 2. Later verified source still wins over earlier unverified source.
+        let preferred = latest_with(
+            &UNVERIFIED_CFG,
+            &|s| {
+                if s == GH_SOURCE {
+                    Ok(no_digest_json.into())
+                } else {
+                    Ok(verified_json.clone())
+                }
+            },
+            &|_, _| Err(ReleaseError::Io("no sidecar".into())),
+        )
+        .expect("verified preferred");
+        assert_eq!(preferred.source_label, GTAHUB_SOURCE.label);
+        assert_eq!(preferred.sha256, HASH_A);
+        assert!(preferred.is_verified());
+
+        // 3. Checksum::Conflict is never downgraded to unverified.
+        let conflict = latest_with(
+            &UNVERIFIED_CFG,
+            &|s| {
+                if s == GH_SOURCE {
+                    Ok(sidecar_json.into())
+                } else {
+                    Err(ReleaseError::Http(404))
+                }
+            },
+            &|_, _| {
+                Ok(format!(
+                    "{HASH_A}  larp-amd-4.7.4.zip\n{HASH_B}  larp-amd-4.7.4.zip\n"
+                ))
+            },
+        );
+        assert_eq!(conflict, Err(ReleaseError::NoDigest("larp-amd-4.7.4.zip".into())));
+
+        // 4. Sidecar fetch error is never downgraded to unverified.
+        let sidecar_err = latest_with(
+            &UNVERIFIED_CFG,
+            &|s| {
+                if s == GH_SOURCE {
+                    Ok(sidecar_json.into())
+                } else {
+                    Err(ReleaseError::Http(404))
+                }
+            },
+            &|_, _| Err(ReleaseError::Http(500)),
+        );
+        assert_eq!(sidecar_err, Err(ReleaseError::Http(500)));
+    }
+
+    #[test]
+    fn install_file_with_handles_unverified_policy_strictly() {
+        const UNVERIFIED_EXE_CFG: PortReleaseConfig = PortReleaseConfig {
+            allow_unverified: true,
+            ..EXE_CFG
+        };
+        let dir = tempfile::tempdir().expect("temp");
+        let exe = dir.path().join("darner.exe");
+        std::fs::write(&exe, b"MZ-test").expect("exe");
+        let expected_hash = sha256_file(&exe).expect("hash");
+
+        let mut release = release_for("darner.exe", &exe, "v1.0.0");
+        release.sha256.clear();
+
+        // Rejected when allow_unverified is false.
+        let strict_home = dir.path().join("strict");
+        assert_eq!(
+            install_file_with(
+                &EXE_CFG,
+                &exe,
+                &release,
+                &strict_home,
+                &[],
+                &Progress::default(),
+                &|from, to| std::fs::rename(from, to),
+            ),
+            Err(ReleaseError::NoDigest("darner.exe".into()))
+        );
+
+        // Allowed when allow_unverified is true and sha256 is empty; marker stores computed hash.
+        let unverified_home = dir.path().join("unverified");
+        install_file_with(
+            &UNVERIFIED_EXE_CFG,
+            &exe,
+            &release,
+            &unverified_home,
+            &[],
+            &Progress::default(),
+            &|from, to| std::fs::rename(from, to),
+        )
+        .expect("unverified install");
+        let marker = read_installed(&UNVERIFIED_EXE_CFG, &unverified_home).expect("marker");
+        assert_eq!(marker.sha256, expected_hash);
+        assert_eq!(marker.sha256.len(), 64);
+
+        // DigestMismatch is still rejected even when allow_unverified is true.
+        let mut wrong = release.clone();
+        wrong.sha256 = HASH_A.into();
+        let mismatch = install_file_with(
+            &UNVERIFIED_EXE_CFG,
+            &exe,
+            &wrong,
+            &dir.path().join("mismatch"),
+            &[],
+            &Progress::default(),
+            &|from, to| std::fs::rename(from, to),
+        );
+        assert!(matches!(mismatch, Err(ReleaseError::DigestMismatch { .. })));
+
+        // Malformed non-empty sha256 is rejected even when allow_unverified is true.
+        let mut malformed = release;
+        malformed.sha256 = "not-a-sha256".into();
+        assert_eq!(
+            install_file_with(
+                &UNVERIFIED_EXE_CFG,
+                &exe,
+                &malformed,
+                &dir.path().join("malformed"),
+                &[],
+                &Progress::default(),
+                &|from, to| std::fs::rename(from, to),
+            ),
+            Err(ReleaseError::NoDigest("darner.exe".into()))
+        );
+    }
+
+    #[test]
+    fn download_unverified_url_refuses_http() {
+        let dir = tempfile::tempdir().expect("temp");
+        let dest = dir.path().join("file.zip");
+        let err = download_unverified_url(
+            "http://example.invalid/file.zip",
+            10,
+            &dest,
+            &Progress::default(),
+            &|e| GTAHUB_SOURCE.told(e),
+        );
+        assert_eq!(
+            err,
+            Err(ReleaseError::Mirror(
+                "could not reach git.gtahub.st: refusing non-HTTPS unverified download".into()
+            ))
+        );
+        assert!(!err.expect_err("refused").to_string().contains("GitHub"));
+        assert!(!dest.exists());
     }
 }
