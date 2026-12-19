@@ -28,6 +28,7 @@ use crate::settings::larp_settings_tab::{self, TabState};
 use crate::settings::larp_ui::{self, PathAction, PortSubTab, StandaloneImportState};
 use crate::settings::{self, GpuVendor, Settings};
 use crate::style::{self, ButtonKind, Tone};
+use crate::vodka_8gb;
 use crate::vodka_release::{
     self as vodka, RuntimesOutcome, VodkaAction, VodkaInstalled, VodkaRelease, VodkaReport,
 };
@@ -1067,6 +1068,12 @@ impl VodkaPage {
 
         style::card(ui, "Memory", |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
+            // The Graphics card above has just looked at settings.ini.
+            let card = scanned
+                .then(|| settings::active_adapter(settings, adapters))
+                .flatten();
+            save |= vodka_8gb::row(ui, settings, &mut self.ini, card, port_running);
+            style::divider(ui);
             save |= larp_ui::port_graphics_options(
                 ui,
                 settings,
@@ -2418,5 +2425,35 @@ mod tests {
         let settings_text = drawn(&mut page, &mut settings, &nv);
         assert!(settings_text.contains("Reset to defaults"), "{settings_text}");
         assert!(settings_text.contains("Frame rate"), "{settings_text}");
+    }
+
+    /// The Memory card starts with the 8 GB card switch; on a card of 8 GB
+    /// the note suggests it until it is on, and a bigger card gets no note.
+    #[test]
+    fn the_memory_card_offers_the_8_gb_card_setting() {
+        let (_dir, mut settings, home) = fixture();
+        install_into(&home, "v0.7.7");
+        with_runtimes(&home);
+        let note = "NVIDIA GeForce RTX 3070 has 8 GB of video memory: turn this on.";
+        let mut small = card("NVIDIA GeForce RTX 3070", 0x10DE);
+        small.dedicated_vram_bytes = 8 << 30;
+        let small = [small];
+
+        let mut page = page_for(&settings);
+        let text = drawn(&mut page, &mut settings, &small);
+        assert!(text.contains(vodka_8gb::LABEL), "{text}");
+        assert!(text.contains(vodka_8gb::HINT), "{text}");
+        assert!(text.contains(note), "{text}");
+
+        // No settings.ini yet: the Series S profile alone turns it on.
+        settings.larp.profile = settings::LarpProfile::SeriesS;
+        let text = drawn(&mut page, &mut settings, &small);
+        assert!(text.contains(vodka_8gb::LABEL), "{text}");
+        assert!(!text.contains(note), "{text}");
+
+        settings.larp.profile = settings::LarpProfile::SeriesX;
+        let text = drawn(&mut page, &mut settings, &nvidia());
+        assert!(text.contains(vodka_8gb::LABEL), "{text}");
+        assert!(!text.contains("of video memory: turn this on."), "{text}");
     }
 }

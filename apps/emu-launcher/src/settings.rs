@@ -699,6 +699,11 @@ pub struct Settings {
     /// from [`Self::larp_frame_rate_high`].
     #[serde(default)]
     pub port_frame_rate_high: BTreeMap<String, u32>,
+    /// What turning on the VODKA page's "8 GB card" setting changed, to put
+    /// back when it is turned off ([`crate::vodka_8gb`]). `None`: not turned
+    /// on by the launcher.
+    #[serde(default)]
+    pub vodka_8gb_before: Option<crate::vodka_8gb::Before>,
     /// larp's start-up options.
     pub larp: LarpOptions,
 }
@@ -744,6 +749,7 @@ impl Default for Settings {
             larp_flags_off: BTreeSet::new(),
             larp_flags: BTreeMap::new(),
             port_frame_rate_high: BTreeMap::new(),
+            vodka_8gb_before: None,
             larp: LarpOptions::default(),
         }
     }
@@ -1712,6 +1718,11 @@ mod tests {
             ]
             .into(),
             port_frame_rate_high: [("darner".to_string(), 120), ("vodka".to_string(), 240)].into(),
+            vodka_8gb_before: Some(crate::vodka_8gb::Before {
+                profile: LarpProfile::SeriesX,
+                frame_generation: Some("2x".to_string()),
+                neural_rendering: None,
+            }),
             larp: LarpOptions {
                 quiet_logs: true,
                 ..Default::default()
