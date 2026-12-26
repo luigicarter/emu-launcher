@@ -37,7 +37,10 @@ use crate::vodka_release::{
 pub const ABOUT: &str = "VODKA by skuza is a separate fork of larp aimed at higher frame rates, built for NVIDIA GeForce RTX with experimental AMD Radeon RDNA 2+ support in v0.7.0+. It plays the same game folder and the same saves.";
 
 /// VODKA's home page.
-pub const REPO_URL: &str = "https://github.com/skuza-oss/vodka";
+pub const REPO_URL: &str = "https://git.vodka.build/skuza/vodka";
+
+/// Where its releases are downloaded by hand.
+pub const RELEASES_URL: &str = "https://git.vodka.build/skuza/vodka/releases";
 
 /// How old the last check may be before the page looks again by itself (the
 /// first look of a session is made whatever it says).
@@ -53,9 +56,8 @@ type RuntimesStarter = fn(&Path) -> Receiver<RuntimesOutcome>;
 /// An install or update running on a thread.
 struct InstallRun {
     progress: Arc<Progress>,
-    rx: Receiver<Result<VodkaReport, ReleaseError>>,
-    /// The tag being installed.
-    tag: String,
+    /// The tag that was installed, or a calm error.
+    rx: Receiver<Result<String, String>>,
 }
 
 /// The runtimes script running on a thread.
@@ -82,6 +84,8 @@ pub struct VodkaPage {
     backup_blocked: Option<String>,
     /// The game folder/exe dialog on its own thread (`true`: the folder).
     browse: Option<(bool, Receiver<Option<PathBuf>>)>,
+    /// The "Install from zip" dialog on its own thread.
+    pick_zip: Option<Receiver<Option<PathBuf>>>,
     /// The home as last read, and when.
     home_seen: Option<PathBuf>,
     last_read: Option<Instant>,
@@ -299,6 +303,7 @@ impl VodkaPage {
             launch_error: None,
             backup_blocked: None,
             browse: None,
+            pick_zip: None,
             home_seen: None,
             last_read: None,
             installed: None,
@@ -362,6 +367,7 @@ impl VodkaPage {
         self.read_home(&home);
         self.poll_running(&home);
         save |= self.poll_check(ctx, settings);
+        self.poll_pick_zip(ctx, &home);
         save |= self.poll_install(ctx, &home);
         if self.runtimes_pending && self.run.is_none() && self.runtimes.is_none() {
             self.runtimes_pending = false;
@@ -537,21 +543,79 @@ impl VodkaPage {
         + Send
         + 'static,
     ) -> bool {
+        self.start_run(move |progress| match work(&release, &home, progress) {
+            Ok(_) => Ok(release.tag),
+            Err(error) => Err(vodka::calm_error(&error)),
+        })
+    }
+
+    /// Runs an install on a thread: `work` gives the tag it installed or a
+    /// calm error. Returns false when something else is under way.
+    fn start_run(
+        &mut self,
+        work: impl FnOnce(&Progress) -> Result<String, String> + Send + 'static,
+    ) -> bool {
         if self.busy() || self.check.is_some() {
             return false;
         }
         let progress = Arc::new(Progress::default());
         let (tx, rx) = channel();
-        let tag = release.tag.clone();
         {
             let progress = progress.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(work(&release, &home, &progress));
+                let _ = tx.send(work(&progress));
             });
         }
         self.result = None;
-        self.run = Some(InstallRun { progress, rx, tag });
+        self.run = Some(InstallRun { progress, rx });
         true
+    }
+
+    /// Opens the dialog for a `vodka-win64.zip` the user downloaded.
+    fn start_pick_zip(&mut self) {
+        if self.pick_zip.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Pick the vodka-win64.zip you downloaded")
+                .add_filter("VODKA package", &["zip"]);
+            if let Some(profile) = std::env::var_os("USERPROFILE") {
+                let downloads = PathBuf::from(profile).join("Downloads");
+                if downloads.is_dir() {
+                    dialog = dialog.set_directory(downloads);
+                }
+            }
+            let _ = tx.send(dialog.pick_file());
+        });
+        self.pick_zip = Some(rx);
+    }
+
+    /// Collects that dialog and installs the zip that was picked.
+    fn poll_pick_zip(&mut self, ctx: &egui::Context, home: &Path) {
+        let Some(rx) = &self.pick_zip else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Some(zip)) => {
+                self.pick_zip = None;
+                let home = home.to_path_buf();
+                let started = self.start_run(move |progress| {
+                    vodka::install_local(&zip, &home, &running_vodka_images(), progress)
+                        .map_err(|error| vodka::calm_local_error(&error))
+                });
+                if !started {
+                    self.result = Some(Err(
+                        "Something else was under way, so nothing was installed; try again."
+                            .to_string(),
+                    ));
+                }
+                ctx.request_repaint();
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => self.pick_zip = None,
+            Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+        }
     }
 
     /// Collects a finished install. A good one reads the home again and, when
@@ -562,17 +626,13 @@ impl VodkaPage {
         };
         match run.rx.try_recv() {
             Ok(result) => {
-                let tag = run.tag.clone();
                 self.run = None;
                 self.last_read = None;
                 self.installed = vodka::read_installed(home);
-                self.result = Some(match result {
-                    Ok(_) => {
-                        self.runtimes_pending = !vodka::runtimes_ready(home);
-                        Ok(format!("VODKA {tag} is installed."))
-                    }
-                    Err(error) => Err(vodka::calm_error(&error)),
-                });
+                self.result = Some(result.map(|tag| {
+                    self.runtimes_pending = !vodka::runtimes_ready(home);
+                    format!("VODKA {tag} is installed.")
+                }));
                 ctx.request_repaint();
             }
             Err(TryRecvError::Empty) => {
@@ -1149,7 +1209,7 @@ impl VodkaPage {
                 )
                 .wrap(),
             );
-            if link(ui, "github.com/skuza-oss/vodka").clicked() {
+            if link(ui, "git.vodka.build/skuza/vodka").clicked() {
                 open_url(REPO_URL);
             }
             if let Err(why) = available {
@@ -1344,6 +1404,31 @@ impl VodkaPage {
                 }
                 None => {}
             }
+            // By hand: the site in the browser, then the zip from there.
+            let reason = if checking {
+                Some("Checking for the newest release")
+            } else if self.pick_zip.is_some() {
+                Some("Pick the zip in the open dialog")
+            } else if self.runtimes.is_some() {
+                Some("Wait until the runtimes download has finished")
+            } else if self.vodka_running {
+                Some("Close VODKA first")
+            } else {
+                None
+            };
+            ui.horizontal(|ui| {
+                if style::small_button(ui, "Open download page").clicked() {
+                    open_url(RELEASES_URL);
+                }
+                if gated_button(ui, ButtonKind::Secondary, "Install from zip…", true, reason) {
+                    self.start_pick_zip();
+                }
+            });
+            style::note(
+                ui,
+                "By hand: download vodka-win64.zip and SHA256SUMS.txt into one folder, then pick the zip.",
+                Tone::Muted,
+            );
         }
         match &self.result {
             Some(Ok(line)) => style::status_row(ui, Tone::Good, line, None),
@@ -1710,7 +1795,7 @@ mod tests {
         page.sub = PortSubTab::Setup;
         let setup_text = drawn(&mut page, &mut settings, &nvidia());
         assert!(setup_text.contains(ABOUT), "{setup_text}");
-        assert!(setup_text.contains("github.com/skuza-oss/vodka"), "{setup_text}");
+        assert!(setup_text.contains("git.vodka.build/skuza/vodka"), "{setup_text}");
         assert!(setup_text.lines().any(|l| l == "Not installed"), "{setup_text}");
         assert!(setup_text.contains("Install VODKA v0.5.5"), "{setup_text}");
         assert!(setup_text.contains("v0.5.5"), "the latest: {setup_text}");
@@ -1731,6 +1816,31 @@ mod tests {
         page.check_error = Some(vodka::UNREACHABLE.to_string());
         let text = drawn(&mut page, &mut settings, &nvidia());
         assert!(text.contains(vodka::UNREACHABLE), "{text}");
+        // And the way by hand is there.
+        assert!(text.contains("Open download page"), "{text}");
+        assert!(text.contains("Install from zip…"), "{text}");
+    }
+
+    #[test]
+    fn a_picked_zip_without_its_checksum_is_refused_and_a_closed_dialog_is_nothing() {
+        let (dir, mut settings, home) = fixture();
+        install_into(&home, "v0.9.2");
+        let mut page = page_for(&settings);
+        page.auto_failed = true;
+        let (tx, rx) = channel();
+        tx.send(None).expect("sent");
+        page.pick_zip = Some(rx);
+        tick_until(&mut page, &mut settings, |page| page.pick_zip.is_none());
+        assert!(page.run.is_none() && page.result.is_none());
+        let (tx, rx) = channel();
+        tx.send(Some(local_zip(dir.path()))).expect("sent");
+        page.pick_zip = Some(rx);
+        tick_until(&mut page, &mut settings, |page| page.result.is_some());
+        assert_eq!(page.result, Some(Err(vodka::LOCAL_UNVERIFIED.to_string())));
+        assert_eq!(
+            vodka::read_installed(&home).map(|installed| installed.tag),
+            Some("v0.9.2".to_string())
+        );
     }
 
     #[test]
@@ -1860,7 +1970,6 @@ mod tests {
         page.run = Some(InstallRun {
             progress,
             rx,
-            tag: "v0.5.5".into(),
         });
         page.sub = PortSubTab::Setup;
         let text = drawn(&mut page, &mut settings, &nvidia());
@@ -1983,7 +2092,6 @@ mod tests {
         page.run = Some(InstallRun {
             progress: Arc::new(Progress::default()),
             rx,
-            tag: String::new(),
         });
         assert!(!page.wants_check(None, now));
     }

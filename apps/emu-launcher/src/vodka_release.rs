@@ -4,8 +4,10 @@
 //! runtimes, and what the launcher needs to know before a launch. No UI here;
 //! the VODKA tab calls these functions.
 //!
-//! The releases are read from GitHub first and from a Gitea mirror
-//! (git.gtahub.st) when GitHub fails or lists nothing usable. A release has
+//! The releases are read from GitHub first, then from VODKA's own server
+//! (git.vodka.build) and a Gitea mirror (git.gtahub.st) when the ones before
+//! fail or list nothing usable. A zip the user downloaded by hand can be
+//! installed too ([`install_local`]). A release has
 //! two assets, `vodka-win64.zip` and `SHA256SUMS.txt`; the zip is checked
 //! against the SHA-256 GitHub lists for it (its `digest`), else against its
 //! line in the release's `SHA256SUMS.txt`, and a zip without either is
@@ -15,7 +17,7 @@
 
 use std::cmp::Ordering;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -34,6 +36,13 @@ use crate::settings::larp_ini::vodka_running_in;
 /// GitHub's list of VODKA's releases, newest first.
 pub const GITHUB_RELEASES_URL: &str =
     "https://api.github.com/repos/skuza-oss/vodka/releases?per_page=30";
+
+/// VODKA's own server's list of the same releases (Gitea's API), newest first.
+pub const HOME_RELEASES_URL: &str =
+    "https://git.vodka.build/api/v1/repos/skuza/vodka/releases?limit=30";
+
+/// That server's name, as told to the user.
+pub const HOME_LABEL: &str = "git.vodka.build";
 
 /// The mirror's list of the same releases (Gitea's API), newest first.
 pub const MIRROR_RELEASES_URL: &str =
@@ -74,6 +83,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VodkaSource {
     GitHub,
+    /// VODKA's own Gitea server ([`HOME_LABEL`]): no digests either.
+    Home,
     /// The Gitea mirror ([`MIRROR_LABEL`]): its assets carry no digest.
     Mirror,
 }
@@ -83,16 +94,19 @@ impl VodkaSource {
     pub fn label(self) -> &'static str {
         match self {
             VodkaSource::GitHub => "GitHub",
+            VodkaSource::Home => HOME_LABEL,
             VodkaSource::Mirror => MIRROR_LABEL,
         }
     }
 
     /// `error` as told for this source: GitHub's words already name GitHub,
-    /// the mirror's network errors name the mirror.
+    /// the other servers' network errors name that server.
     fn told(self, error: ReleaseError) -> ReleaseError {
         match self {
             VodkaSource::GitHub => error,
-            VodkaSource::Mirror => told_about(MIRROR_LABEL, error, ReleaseError::Mirror),
+            VodkaSource::Home | VodkaSource::Mirror => {
+                told_about(self.label(), error, ReleaseError::Mirror)
+            }
         }
     }
 }
@@ -253,6 +267,13 @@ pub fn fetch_github_json() -> Result<String, ReleaseError> {
     )
 }
 
+/// Downloads the releases JSON of VODKA's own server.
+pub fn fetch_home_json() -> Result<String, ReleaseError> {
+    get_text_told(HOME_RELEASES_URL, "application/json", &|error| {
+        VodkaSource::Home.told(error)
+    })
+}
+
 /// Downloads the mirror's releases JSON.
 pub fn fetch_mirror_json() -> Result<String, ReleaseError> {
     get_text_told(MIRROR_RELEASES_URL, "application/json", &|error| {
@@ -265,30 +286,37 @@ fn fetch_sums_file(source: VodkaSource, url: &str) -> Result<String, ReleaseErro
     get_text_told(url, "*/*", &|error| source.told(error))
 }
 
-/// The newest stable release as the listings the three fetchers read give it:
-/// GitHub's first, the mirror's only when GitHub's fetch failed, or its list
-/// has no usable release, or that release's checksum cannot be settled. Both
-/// failing is GitHub's error.
+/// The newest stable release as the listings the fetchers read give it:
+/// GitHub's first, then VODKA's own server's, then the mirror's, each only
+/// when the ones before failed, or list no usable release, or that release's
+/// checksum cannot be settled. All failing is GitHub's error.
 pub fn latest_with(
     github: &dyn Fn() -> Result<String, ReleaseError>,
+    home: &dyn Fn() -> Result<String, ReleaseError>,
     mirror: &dyn Fn() -> Result<String, ReleaseError>,
     fetch_sums: &dyn Fn(VodkaSource, &str) -> Result<String, ReleaseError>,
 ) -> Result<VodkaRelease, ReleaseError> {
-    let from_github = github()
-        .and_then(|json| pick_latest(Some(&json), None))
-        .and_then(|picked| picked.complete(fetch_sums));
-    match from_github {
-        Ok(release) => Ok(release),
-        Err(github_error) => mirror()
-            .and_then(|json| pick_latest(None, Some(&json)))
+    let from = |source: VodkaSource, fetch: &dyn Fn() -> Result<String, ReleaseError>| {
+        fetch()
+            .and_then(|json| pick_from(source, &json))
             .and_then(|picked| picked.complete(fetch_sums))
-            .map_err(|_| github_error),
-    }
+    };
+    from(VodkaSource::GitHub, github).or_else(|github_error| {
+        from(VodkaSource::Home, home)
+            .or_else(|_| from(VodkaSource::Mirror, mirror))
+            .map_err(|_| github_error)
+    })
 }
 
-/// The newest stable VODKA release GitHub (else the mirror) lists now.
+/// The newest stable VODKA release GitHub (else VODKA's own server, else the
+/// mirror) lists now.
 pub fn check_latest() -> Result<VodkaRelease, ReleaseError> {
-    latest_with(&fetch_github_json, &fetch_mirror_json, &fetch_sums_file)
+    latest_with(
+        &fetch_github_json,
+        &fetch_home_json,
+        &fetch_mirror_json,
+        &fetch_sums_file,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -358,10 +386,10 @@ pub fn decide(installed: Option<&VodkaInstalled>, latest: &VodkaRelease) -> Vodk
 // ---------------------------------------------------------------------------
 // What a failure says.
 
-/// What a failed check or download says when neither GitHub nor the mirror
-/// could be reached or answered with something usable: calm, and the same for
-/// every cause.
-pub const UNREACHABLE: &str = "Couldn't reach GitHub or git.gtahub.st; try again later.";
+/// What a failed check or download says when no server could be reached or
+/// answered with something usable: calm, the same for every cause, and with
+/// the way that still works.
+pub const UNREACHABLE: &str = "None of VODKA's servers (GitHub, git.vodka.build, git.gtahub.st) gave the launcher a release. You can download it in your browser and use Install from zip.";
 
 /// The line for a failed check, install or download, in the user's words:
 /// [`UNREACHABLE`] for the network's errors, and what happened and what was
@@ -692,6 +720,103 @@ pub fn install(
         let _ = std::fs::remove_dir(home);
     }
     result
+}
+
+// ---------------------------------------------------------------------------
+// A zip downloaded by hand.
+
+/// The version a package's `CHANGELOG.md` starts with, as a tag: the first
+/// `## ` heading that begins with a version (`## 0.9.2 - ...` is `v0.9.2`).
+fn changelog_tag(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let word = line.strip_prefix("## ")?.split_whitespace().next()?;
+        let version = word.trim_start_matches(['v', 'V']);
+        let parts: Vec<&str> = version.split('.').collect();
+        (parts.len() >= 2
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+        .then(|| format!("v{version}"))
+    })
+}
+
+/// Which version the package `zip_path` is, by its own changelog.
+fn zip_tag(zip_path: &Path) -> Result<String, ReleaseError> {
+    let bad = |why: String| ReleaseError::BadZip(why);
+    let file = File::open(zip_path).map_err(|error| io_error("opening the package", error))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| bad(error.to_string()))?;
+    let entry = archive
+        .by_name("CHANGELOG.md")
+        .map_err(|error| bad(error.to_string()))?;
+    let mut bytes = Vec::new();
+    // The newest version is at the top: the start of the file is enough.
+    entry
+        .take(64 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|error| bad(error.to_string()))?;
+    changelog_tag(&String::from_utf8_lossy(&bytes))
+        .ok_or_else(|| bad("its changelog names no version".to_string()))
+}
+
+/// Whether a `SHA256SUMS*.txt` in the folder of `zip_path` lists `sha256` for
+/// the package. Any of them will do: a browser names a second download
+/// `SHA256SUMS (1).txt`, and an older release's may still be there.
+fn listed_beside(zip_path: &Path, sha256: &str) -> bool {
+    let Some(entries) = zip_path.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        name.starts_with("sha256sums")
+            && name.ends_with(".txt")
+            && entry.metadata().is_ok_and(|meta| meta.len() <= 1024 * 1024)
+            && std::fs::read_to_string(entry.path()).is_ok_and(|text| {
+                matches!(find_checksum(&text, ZIP_NAME),
+                    Checksum::Found(hash) if hash.eq_ignore_ascii_case(sha256))
+            })
+    })
+}
+
+/// Installs a `vodka-win64.zip` the user downloaded by hand, as
+/// [`install_zip`] does. Its SHA-256 must be in a `SHA256SUMS.txt` beside it
+/// ([`ReleaseError::NoDigest`] otherwise); its version is its changelog's.
+/// Returns the tag installed. The user's files are only read.
+pub fn install_local(
+    zip_path: &Path,
+    home: &Path,
+    running_images: &[PathBuf],
+    progress: &Progress,
+) -> Result<String, ReleaseError> {
+    if vodka_running_in(home, running_images) {
+        return Err(ReleaseError::VodkaRunning);
+    }
+    progress.set_stage(Stage::Verifying);
+    let sha256 = sha256_file(zip_path)?;
+    if !listed_beside(zip_path, &sha256) {
+        return Err(ReleaseError::NoDigest(ZIP_NAME.to_string()));
+    }
+    let release = VodkaRelease {
+        tag: zip_tag(zip_path)?,
+        published: String::new(),
+        zip_url: String::new(),
+        zip_size: 0,
+        sha256,
+        source: VodkaSource::Home,
+    };
+    install_zip(zip_path, &release, home, running_images, progress)?;
+    Ok(release.tag)
+}
+
+/// What an install from a zip says when the checksum file is not there or
+/// does not list this zip.
+pub const LOCAL_UNVERIFIED: &str = "Nothing was installed: no SHA256SUMS.txt next to that zip matches it. Download vodka-win64.zip and SHA256SUMS.txt of the same release from VODKA's site into one folder, then try again.";
+
+/// [`calm_error`] for [`install_local`].
+pub fn calm_local_error(error: &ReleaseError) -> String {
+    match error {
+        ReleaseError::NoDigest(_) => LOCAL_UNVERIFIED.to_string(),
+        other => calm_error(other),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,23 +1169,43 @@ mod tests {
             *mirror_asked.borrow_mut() += 1;
             Ok(mirror_json(true))
         };
+        let no_home = || Err(ReleaseError::Http(403));
         // GitHub answers: the mirror is not asked.
-        let release = latest_with(&|| Ok(github_json()), &mirror, &sums).expect("GitHub's");
+        let release =
+            latest_with(&|| Ok(github_json()), &no_home, &mirror, &sums).expect("GitHub's");
         assert_eq!(release.source, VodkaSource::GitHub);
         assert_eq!(*mirror_asked.borrow(), 0);
         // GitHub fails: the mirror's release.
         let release =
-            latest_with(&|| Err(ReleaseError::Http(500)), &mirror, &sums).expect("the mirror's");
+            latest_with(&|| Err(ReleaseError::Http(500)), &no_home, &mirror, &sums)
+                .expect("the mirror's");
         assert_eq!(
             (release.source, release.sha256.as_str()),
             (VodkaSource::Mirror, SUMS_HASH)
         );
         // GitHub lists nothing: the mirror's release.
-        let release = latest_with(&|| Ok("[]".to_string()), &mirror, &sums).expect("the mirror's");
+        let release = latest_with(&|| Ok("[]".to_string()), &no_home, &mirror, &sums)
+            .expect("the mirror's");
         assert_eq!(release.source, VodkaSource::Mirror);
+        // GitHub is blocked and VODKA's own server answers: its release, and
+        // the mirror is not asked again.
+        let asked = *mirror_asked.borrow();
+        let release = latest_with(
+            &|| Err(ReleaseError::Http(451)),
+            &|| Ok(mirror_json(true)),
+            &mirror,
+            &sums,
+        )
+        .expect("the own server's");
+        assert_eq!(
+            (release.source, release.sha256.as_str()),
+            (VodkaSource::Home, SUMS_HASH)
+        );
+        assert_eq!(*mirror_asked.borrow(), asked);
         // Both fail: GitHub's error.
         let error = latest_with(
             &|| Err(ReleaseError::Network("down".into())),
+            &no_home,
             &|| Err(ReleaseError::Http(500)),
             &sums,
         )
@@ -1070,6 +1215,7 @@ mod tests {
         // with GitHub's error.
         let error = latest_with(
             &|| Err(ReleaseError::Http(403)),
+            &no_home,
             &|| Ok(mirror_json(false)),
             &sums,
         )
@@ -1126,7 +1272,9 @@ mod tests {
         ] {
             assert_eq!(calm_error(&error), UNREACHABLE, "{error:?}");
         }
-        assert!(UNREACHABLE.contains("GitHub") && UNREACHABLE.contains(MIRROR_LABEL));
+        assert!(UNREACHABLE.contains("GitHub")
+                && UNREACHABLE.contains(HOME_LABEL)
+                && UNREACHABLE.contains(MIRROR_LABEL));
         assert_eq!(
             calm_error(&ReleaseError::NoVodkaRelease),
             "No VODKA release is available right now; try again later."
@@ -1449,6 +1597,64 @@ mod tests {
                 "vodka.exe"
             ]
         );
+    }
+
+    #[test]
+    fn a_changelog_names_its_newest_version() {
+        assert_eq!(
+            changelog_tag("# Changelog\n\n## 0.9.2 - Pacing\n\n## 0.9.1 - x\n").as_deref(),
+            Some("v0.9.2")
+        );
+        assert_eq!(
+            changelog_tag("## Unreleased\n### 1.0\n## v0.10.0\n").as_deref(),
+            Some("v0.10.0")
+        );
+        assert_eq!(changelog_tag("# Changelog\n## Notes\n## 7\n"), None);
+    }
+
+    #[test]
+    fn a_hand_downloaded_zip_needs_its_checksum_beside_it() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("data")).expect("data");
+        std::fs::write(home.join("data").join("save"), "mine").expect("a save");
+        let zip = make_zip(
+            dir.path(),
+            "vodka-win64 (1).zip",
+            &[
+                ("vodka.exe", "MZ new"),
+                ("CHANGELOG.md", "# Changelog\n\n## 0.9.3 - New\n"),
+            ],
+        );
+        let install = |running: &[PathBuf]| {
+            install_local(&zip, &home, running, &Progress::default())
+        };
+        let refused = ReleaseError::NoDigest(ZIP_NAME.into());
+        // No checksum file, then one of another release: nothing is touched.
+        assert_eq!(install(&[]).expect_err("no sums"), refused);
+        std::fs::write(
+            dir.path().join("SHA256SUMS.txt"),
+            format!("{}  {ZIP_NAME}\n", "0".repeat(64)),
+        )
+        .expect("old sums");
+        assert_eq!(install(&[]).expect_err("other sums"), refused);
+        assert_eq!(calm_local_error(&refused), LOCAL_UNVERIFIED);
+        assert!(!home.join(EXE_NAME).exists());
+        // This release's, named as a browser names a second download.
+        std::fs::write(
+            dir.path().join("SHA256SUMS (1).txt"),
+            format!("{}  {ZIP_NAME}\n", sha256_file(&zip).expect("a hash")),
+        )
+        .expect("sums");
+        assert_eq!(
+            install(&[home.join(EXE_NAME)]).expect_err("running"),
+            ReleaseError::VodkaRunning
+        );
+        assert_eq!(install(&[]).expect("installed"), "v0.9.3");
+        assert_eq!(read(&home.join(EXE_NAME)), "MZ new");
+        assert_eq!(read(&home.join("data").join("save")), "mine");
+        assert_eq!(read_installed(&home).expect("a marker").tag, "v0.9.3");
+        assert!(zip.is_file(), "the user's download stays");
     }
 
     #[test]
@@ -1839,6 +2045,13 @@ mod tests {
         if std::env::var_os("EMU_LAUNCHER_VODKA_LIVE").is_none() {
             return;
         }
+        for (source, answer) in [
+            (VodkaSource::GitHub, fetch_github_json()),
+            (VodkaSource::Home, fetch_home_json()),
+            (VodkaSource::Mirror, fetch_mirror_json()),
+        ] {
+            println!("{}: {:?}", source.label(), answer.map(|json| json.len()));
+        }
         let release = check_latest().expect("the newest release");
         println!(
             "tag {} published {} source {} size {} sha256 {} url {}",
@@ -1852,18 +2065,6 @@ mod tests {
         assert!(release.tag.starts_with('v'), "{}", release.tag);
         assert_eq!(release.sha256.len(), 64, "{}", release.sha256);
         assert!(release.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
-        // The mirror alone gives the same release (its checksum file's line).
-        let from_mirror = latest_with(
-            &|| Err(ReleaseError::Http(500)),
-            &fetch_mirror_json,
-            &fetch_sums_file,
-        )
-        .expect("the mirror's release");
-        println!(
-            "mirror: tag {} sha256 {} url {}",
-            from_mirror.tag, from_mirror.sha256, from_mirror.zip_url
-        );
-        assert_eq!(from_mirror.source, VodkaSource::Mirror);
     }
 
     /// The home the by-hand install tests use: `EMU_LAUNCHER_VODKA_E2E_HOME`,
