@@ -1,4 +1,4 @@
-//! The VODKA launch: `vodka.exe run <game> --execute` from VODKA's home, and
+//! Both editions use `run <game> --execute` from VODKA's home, and
 //! the larp environment it is given (its saves, its cache, the display mode,
 //! and the runtime folders beside `vodka.exe`).
 //!
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use super::LaunchSpec;
 use crate::settings::Settings;
-use crate::vodka_release::{EXE_NAME, read_installed, runtimes_ready};
+use crate::vodka_release::{active_install, programs, release_name, runtimes_ready};
 
 /// What the VODKA launch says when `vodka.exe` is not in the home.
 pub const NOT_INSTALLED: &str = "VODKA is not installed.";
@@ -121,7 +121,7 @@ pub fn spec_with_shared(
 /// [`spec`] with VODKA's home, the resolved data folder (`None`: there is none)
 /// and the user's own variables given (pure: performs no disk writes).
 ///
-/// - The program is `<home>\vodka.exe`, the working folder the home, the
+/// - The program is the installed edition's executable, the working folder the home, the
 ///   arguments `run <game> --execute` and the Series S console argument
 ///   ([`crate::settings::LarpOptions::to_args`]).
 /// - The environment, in this order: `LARP_DATA_DIR` (VODKA's isolated
@@ -145,7 +145,7 @@ pub fn spec_in(
     data_dir: Option<&Path>,
     inherited: &Inherited<'_>,
 ) -> anyhow::Result<LaunchSpec> {
-    let program = home.join(EXE_NAME);
+    let (program, _) = programs(home);
     if !program.is_file() {
         anyhow::bail!(NOT_INSTALLED);
     }
@@ -218,15 +218,17 @@ pub fn spec_in(
         "--execute".to_string(),
     ];
     args.extend(settings.larp.to_args());
-    let version = read_installed(home)
-        .map_or_else(|| "version unknown".to_string(), |installed| installed.tag);
+    let version = active_install(home).map_or_else(
+        || "VODKA version unknown".to_string(),
+        |installed| release_name(&installed.tag),
+    );
     Ok(LaunchSpec {
         program,
         args,
         cwd: home.to_path_buf(),
         env,
         env_remove: Vec::new(),
-        log_header: vec![format!("VODKA {version} in {}", home.display())],
+        log_header: vec![format!("{version} in {}", home.display())],
     })
 }
 
@@ -282,6 +284,25 @@ mod tests {
             Ok(_) => panic!("the launch should have failed"),
             Err(error) => error.to_string(),
         }
+    }
+
+    #[test]
+    fn continued_takes_precedence_over_both_old_programs_and_keeps_launch_options() {
+        let (_dir, settings, home) = fixture();
+        let original = spec_of(&settings, &home).unwrap();
+        for name in [
+            "vodka-launcher.exe",
+            "vodka-continued.exe",
+            "vodka-continued-launcher.exe",
+        ] {
+            make(&home.join(name), "MZ");
+        }
+        let new = spec_of(&settings, &home).unwrap();
+        assert_eq!(new.program, home.join("vodka-continued.exe"));
+        assert_eq!(programs(&home).1, home.join("vodka-continued-launcher.exe"));
+        assert_eq!(new.args, original.args);
+        assert_eq!(new.env, original.env);
+        assert_eq!(new.cwd, original.cwd);
     }
 
     #[test]

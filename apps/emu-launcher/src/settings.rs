@@ -884,6 +884,12 @@ fn is_non_game_exe(name_lower: &str) -> bool {
             "larp.exe"
                 | "vodka.exe"
                 | "vodka-launcher.exe"
+                | "vodka-continued.exe"
+                | "vodka-continued-launcher.exe"
+                | "vodka-native.exe"
+                | "hustler.exe"
+                | "shadermaker.exe"
+                | "packtool.exe"
                 | "darner.exe"
                 | "minixs.exe"
                 | "jaxe.exe"
@@ -2172,6 +2178,10 @@ larp_auto_check = false
         for runner in [
             "darner.exe",
             "vodka.exe",
+            "vodka-continued.exe",
+            "vodka-continued-launcher.exe",
+            "vodka-native.exe",
+            "hustler.exe",
             "MiniXS.exe",
             "larp.exe",
             "setup.exe",

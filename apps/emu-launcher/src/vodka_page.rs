@@ -34,13 +34,25 @@ use crate::vodka_release::{
 };
 
 /// What the About card says.
-pub const ABOUT: &str = "VODKA by skuza is a separate fork of larp aimed at higher frame rates, built for NVIDIA GeForce RTX with experimental AMD Radeon RDNA 2+ support in v0.7.0+. It plays the same game folder and the same saves.";
+pub const ABOUT: &str = "Vodka Continued is maintained by ClemEsBot1 and builds on skuza's VODKA. It uses the same game folder and shared saves. You can keep launching the original until you choose to switch.";
 
-/// VODKA's home page.
-pub const REPO_URL: &str = "https://git.vodka.build/skuza/vodka";
+pub use crate::vodka_release::REPO_URL;
 
-/// Where its releases are downloaded by hand.
-pub const RELEASES_URL: &str = "https://git.vodka.build/skuza/vodka/releases";
+fn edition_name(home: &Path) -> &'static str {
+    if home.join(vodka::CONTINUED_EXE).is_file() {
+        "Vodka Continued"
+    } else {
+        "VODKA"
+    }
+}
+
+fn amd_note(home: &Path) -> &'static str {
+    if home.join(vodka::CONTINUED_EXE).is_file() {
+        "Vodka Continued supports FSR on Radeon. Use its settings app to configure the renderer."
+    } else {
+        "AMD Radeon (RDNA 2+) support is experimental in v0.7.0+ of the original VODKA."
+    }
+}
 
 /// How old the last check may be before the page looks again by itself (the
 /// first look of a session is made whatever it says).
@@ -242,7 +254,7 @@ pub fn runtimes_note(outcome: &RuntimesOutcome) -> (Tone, String) {
 /// What a launch has settled before the process starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
-    /// What the saves switch calls this runner: `vodka <tag>`.
+    /// Identity of the edition and version used for save backups.
     pub identity: String,
     /// The backup of the shared saves made for this launch, when one was
     /// (the runner is not the one that launched last).
@@ -423,7 +435,7 @@ impl VodkaPage {
             .last_read
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
         if self.home_seen.as_deref() != Some(home) || (stale && self.run.is_none()) {
-            self.installed = vodka::read_installed(home);
+            self.installed = vodka::active_install(home);
             self.home_seen = Some(home.to_path_buf());
             self.last_read = Some(Instant::now());
         }
@@ -446,12 +458,12 @@ impl VodkaPage {
             let all = running_port_images();
             self.vodka_running = vodka_running_in(home, &all);
             self.larp_running = !running_larp_images().is_empty();
-            self.other_running = !self.larp_running
-                && any_other_runner_running(home, &["vodka.exe", "vodka-launcher.exe"], &all);
+            self.other_running =
+                !self.larp_running && any_other_runner_running(home, vodka::PROGRAMS, &all);
         }
     }
 
-    /// Asks GitHub (else the mirror) for the newest release, on a thread.
+    /// Checks for the newest stable Vodka Continued release, on a thread.
     /// `manual`: the user asked, so a failure is told (an automatic one is
     /// not repeated this session either way).
     fn start_check(&mut self, manual: bool) {
@@ -571,7 +583,7 @@ impl VodkaPage {
         true
     }
 
-    /// Opens the dialog for a `vodka-win64.zip` the user downloaded.
+    /// Opens the dialog for a Windows ZIP the user downloaded.
     fn start_pick_zip(&mut self) {
         if self.pick_zip.is_some() {
             return;
@@ -579,7 +591,7 @@ impl VodkaPage {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new()
-                .set_title("Pick the vodka-win64.zip you downloaded")
+                .set_title("Pick the Vodka Continued or original VODKA Windows ZIP")
                 .add_filter("VODKA package", &["zip"]);
             if let Some(profile) = std::env::var_os("USERPROFILE") {
                 let downloads = PathBuf::from(profile).join("Downloads");
@@ -628,10 +640,10 @@ impl VodkaPage {
             Ok(result) => {
                 self.run = None;
                 self.last_read = None;
-                self.installed = vodka::read_installed(home);
+                self.installed = vodka::active_install(home);
                 self.result = Some(result.map(|tag| {
                     self.runtimes_pending = !vodka::runtimes_ready(home);
-                    format!("VODKA {tag} is installed.")
+                    format!("{} is installed.", vodka::release_name(&tag))
                 }));
                 ctx.request_repaint();
             }
@@ -746,7 +758,7 @@ impl VodkaPage {
     /// detached.
     fn open_settings_app(&mut self, home: &Path) {
         let spec = LaunchSpec {
-            program: home.join("vodka-launcher.exe"),
+            program: vodka::programs(home).1,
             args: Vec::new(),
             cwd: home.to_path_buf(),
             env: Vec::new(),
@@ -775,7 +787,7 @@ impl VodkaPage {
             return Some(why.clone());
         }
         let home = settings.vodka_home_dir();
-        if !home.join(vodka::EXE_NAME).is_file() {
+        if !vodka::programs(&home).0.is_file() {
             return Some(launch::vodka::NOT_INSTALLED.to_string());
         }
         if vendor == Some(GpuVendor::Amd)
@@ -1009,7 +1021,7 @@ impl VodkaPage {
     ) -> bool {
         let mut save = false;
         let home = settings.vodka_home_dir();
-        let exe_there = home.join(vodka::EXE_NAME).is_file();
+        let exe_there = vodka::programs(&home).0.is_file();
         let runtimes_ready = vodka::runtimes_ready(&home);
         let amd_pre_070 = vendor == Some(GpuVendor::Amd)
             && self
@@ -1024,9 +1036,11 @@ impl VodkaPage {
         style::card_untitled(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal(|ui| {
-                ui.add(egui::Label::new(style::hero_title(ui, "VODKA")).selectable(false));
+                ui.add(
+                    egui::Label::new(style::hero_title(ui, edition_name(&home))).selectable(false),
+                );
                 if let Some(installed) = &self.installed {
-                    style::chip(ui, &installed.tag, Tone::Muted);
+                    style::chip(ui, vodka::version(&installed.tag), Tone::Muted);
                 }
             });
             let (tone, text, open_setup) = if let Err(why) = available {
@@ -1058,8 +1072,8 @@ impl VodkaPage {
                 let latest = self
                     .latest
                     .as_ref()
-                    .map(|r| r.tag.as_str())
-                    .unwrap_or("latest");
+                    .map(|r| vodka::release_name(&r.tag))
+                    .unwrap_or_default();
                 (
                     Tone::Accent,
                     format!("Ready · update to {latest} available"),
@@ -1075,11 +1089,7 @@ impl VodkaPage {
                 }
             });
             if available.is_ok() && vendor == Some(GpuVendor::Amd) {
-                style::note(
-                    ui,
-                    "AMD Radeon (RDNA 2+) support is experimental in v0.7.0+ (uses FSR; frame generation and NVIDIA features stay off).",
-                    Tone::Warn,
-                );
+                style::note(ui, amd_note(&home), Tone::Muted);
             }
         });
 
@@ -1191,14 +1201,16 @@ impl VodkaPage {
         vendor: Option<GpuVendor>,
     ) {
         let home = settings.vodka_home_dir();
-        let exe_there = home.join(vodka::EXE_NAME).is_file();
+        let exe_there = vodka::programs(&home).0.is_file();
 
         style::card_untitled(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal(|ui| {
-                ui.add(egui::Label::new(style::hero_title(ui, "VODKA")).selectable(false));
+                ui.add(
+                    egui::Label::new(style::hero_title(ui, edition_name(&home))).selectable(false),
+                );
                 if let Some(installed) = &self.installed {
-                    style::chip(ui, &installed.tag, Tone::Muted);
+                    style::chip(ui, vodka::version(&installed.tag), Tone::Muted);
                 }
             });
             ui.add(
@@ -1209,17 +1221,13 @@ impl VodkaPage {
                 )
                 .wrap(),
             );
-            if link(ui, "git.vodka.build/skuza/vodka").clicked() {
+            if link(ui, "git.gtahub.st/ClemEsBot1/vodka-continued").clicked() {
                 open_url(REPO_URL);
             }
             if let Err(why) = available {
                 style::banner(ui, Tone::Warn, why, None);
             } else if vendor == Some(GpuVendor::Amd) {
-                style::note(
-                    ui,
-                    "AMD Radeon (RDNA 2+) support is experimental in v0.7.0+ (uses FSR; frame generation and NVIDIA features stay off).",
-                    Tone::Warn,
-                );
+                style::note(ui, amd_note(&home), Tone::Muted);
             }
         });
 
@@ -1240,8 +1248,13 @@ impl VodkaPage {
                 "VODKA's own app: graphics, controls and PC Setup.",
                 Tone::Muted,
             );
-            let reason = (!home.join("vodka-launcher.exe").is_file())
-                .then_some("VODKA is not installed: install it first");
+            let reason = if self.busy() {
+                Some("Wait until setup finishes")
+            } else if !vodka::programs(&home).1.is_file() {
+                Some("Install the settings app first")
+            } else {
+                None
+            };
             if gated_button(
                 ui,
                 ButtonKind::Secondary,
@@ -1268,8 +1281,10 @@ impl VodkaPage {
     ) {
         let checking = self.check.is_some();
         let installing = self.run.is_some();
+        let original =
+            home.join(vodka::EXE_NAME).is_file() && !home.join(vodka::CONTINUED_EXE).is_file();
         let (installed_text, installed_tone) = match &self.installed {
-            Some(installed) => (installed.tag.clone(), Tone::Normal),
+            Some(installed) => (vodka::version(&installed.tag).to_string(), Tone::Normal),
             None if exe_there => (
                 "VODKA is there, its version is not known".to_string(),
                 Tone::Muted,
@@ -1316,12 +1331,16 @@ impl VodkaPage {
                             ui.add(egui::Spinner::new().size(14.0));
                             style::note(ui, "Checking…", Tone::Muted);
                         } else if let Some(latest) = &self.latest {
-                            ui.label(style::semibold(ui, latest.tag.clone(), style::size::BODY));
+                            ui.label(style::semibold(
+                                ui,
+                                vodka::version(&latest.tag),
+                                style::size::BODY,
+                            ));
                             let date = latest.published.split('T').next().unwrap_or("");
                             let detail = if date.is_empty() {
-                                format!("from {}", latest.source.label())
+                                format!("from {}", vodka::SOURCE_LABEL)
                             } else {
-                                format!("{date} · from {}", latest.source.label())
+                                format!("{date} · from {}", vodka::SOURCE_LABEL)
                             };
                             style::note(ui, detail, Tone::Muted);
                         } else {
@@ -1359,6 +1378,13 @@ impl VodkaPage {
                 self.cancel_install();
             }
         } else {
+            if original {
+                style::note(
+                    ui,
+                    "Switching installs Vodka Continued in this folder. Back up your VODKA folder, settings and saves first.",
+                    Tone::Warn,
+                );
+            }
             let action = self
                 .latest
                 .as_ref()
@@ -1375,9 +1401,12 @@ impl VodkaPage {
                         .as_ref()
                         .map(|latest| latest.tag.clone())
                         .unwrap_or_default();
-                    let label = match action {
-                        VodkaAction::Install => format!("Install VODKA {tag}"),
-                        _ => format!("Update to {tag}"),
+                    let label = if original && vodka::is_continued(&tag) {
+                        format!("Switch to {}", vodka::release_name(&tag))
+                    } else if action == VodkaAction::Install {
+                        format!("Install {}", vodka::release_name(&tag))
+                    } else {
+                        format!("Update to {}", vodka::version(&tag))
                     };
                     let reason = if checking {
                         Some("Checking for the newest release")
@@ -1400,7 +1429,7 @@ impl VodkaPage {
                     } else {
                         "The newest release is not known: use Check for updates"
                     };
-                    primary_install_button(ui, "Install VODKA", Some(reason));
+                    primary_install_button(ui, "Install Vodka Continued", Some(reason));
                 }
                 None => {}
             }
@@ -1418,7 +1447,7 @@ impl VodkaPage {
             };
             ui.horizontal(|ui| {
                 if style::small_button(ui, "Open download page").clicked() {
-                    open_url(RELEASES_URL);
+                    open_url(&format!("{REPO_URL}/releases"));
                 }
                 if gated_button(ui, ButtonKind::Secondary, "Install from zip…", true, reason) {
                     self.start_pick_zip();
@@ -1426,7 +1455,7 @@ impl VodkaPage {
             });
             style::note(
                 ui,
-                "By hand: download vodka-win64.zip and SHA256SUMS.txt into one folder, then pick the zip.",
+                "Save vodka-continued-win64.zip and SHA256SUMS.txt from the same release in one folder, then select the ZIP.",
                 Tone::Muted,
             );
         }
@@ -1719,7 +1748,6 @@ mod tests {
             zip_url: "https://example.invalid/vodka-win64.zip".to_string(),
             zip_size: 17_000_000,
             sha256: "b".repeat(64),
-            source: vodka::VodkaSource::GitHub,
         }
     }
 
@@ -1795,13 +1823,71 @@ mod tests {
         page.sub = PortSubTab::Setup;
         let setup_text = drawn(&mut page, &mut settings, &nvidia());
         assert!(setup_text.contains(ABOUT), "{setup_text}");
-        assert!(setup_text.contains("git.vodka.build/skuza/vodka"), "{setup_text}");
-        assert!(setup_text.lines().any(|l| l == "Not installed"), "{setup_text}");
+        assert!(
+            setup_text.contains("git.gtahub.st/ClemEsBot1/vodka-continued"),
+            "{setup_text}"
+        );
+        assert!(
+            setup_text.lines().any(|l| l == "Not installed"),
+            "{setup_text}"
+        );
         assert!(setup_text.contains("Install VODKA v0.5.5"), "{setup_text}");
         assert!(setup_text.contains("v0.5.5"), "the latest: {setup_text}");
         assert!(setup_text.contains("Check for updates"), "{setup_text}");
         assert!(setup_text.contains("Open folder"), "{setup_text}");
         assert!(setup_text.contains("Open VODKA's settings"), "{setup_text}");
+    }
+
+    #[test]
+    fn continued_is_an_explicit_switch_and_never_blocks_the_original() {
+        let (_dir, mut settings, home) = fixture();
+        install_into(&home, "v0.9.2");
+        with_runtimes(&home);
+        let mut page = page_for(&settings);
+        page.latest = Some(release("vodka-continued-1.1.4"));
+        page.sub = PortSubTab::Setup;
+        let text = drawn(&mut page, &mut settings, &nvidia());
+        assert!(text.contains("Switch to Vodka Continued 1.1.4"), "{text}");
+        assert!(text.contains("Back up your VODKA folder"), "{text}");
+        assert!(text.contains("vodka-continued-win64.zip"), "{text}");
+        assert!(page.run.is_none());
+        assert_eq!(vodka::identity(&home), "vodka v0.9.2");
+        assert!(
+            page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Amd))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn continued_is_ready_without_the_old_executables_on_radeon() {
+        let (_dir, mut settings, home) = fixture();
+        let tag = "vodka-continued-1.1.4";
+        install_into(&home, tag);
+        with_runtimes(&home);
+        std::fs::rename(home.join("vodka.exe"), home.join(vodka::CONTINUED_EXE)).unwrap();
+        std::fs::rename(
+            home.join("vodka-launcher.exe"),
+            home.join(vodka::CONTINUED_LAUNCHER),
+        )
+        .unwrap();
+        let mut page = page_for(&settings);
+        let amd = [card("AMD Radeon RX 9070 XT", 0x1002)];
+        page.latest = Some(release(tag));
+        let text = drawn(&mut page, &mut settings, &amd);
+        assert!(text.contains("Vodka Continued"), "{text}");
+        assert!(text.contains("supports FSR"), "{text}");
+        assert!(!text.contains("experimental in v0.7.0+"), "{text}");
+        assert!(
+            page.launch_blocker(&settings, &Ok(()), false, Some(GpuVendor::Amd))
+                .is_none()
+        );
+        page.sub = PortSubTab::Setup;
+        let text = drawn(&mut page, &mut settings, &amd);
+        assert!(text.contains("Up to date"), "{text}");
+        page.latest = Some(release("vodka-continued-1.1.5"));
+        let text = drawn(&mut page, &mut settings, &amd);
+        assert!(text.contains("Update to 1.1.5"), "{text}");
+        assert!(!text.contains("Switch to"), "{text}");
     }
 
     #[test]
@@ -1811,7 +1897,10 @@ mod tests {
         page.sub = PortSubTab::Setup;
         let text = drawn(&mut page, &mut settings, &nvidia());
         assert!(text.contains("not checked yet"), "{text}");
-        assert!(text.lines().any(|l| l == "Install VODKA"), "{text}");
+        assert!(
+            text.lines().any(|l| l == "Install Vodka Continued"),
+            "{text}"
+        );
         // A failed check says so calmly.
         page.check_error = Some(vodka::UNREACHABLE.to_string());
         let text = drawn(&mut page, &mut settings, &nvidia());

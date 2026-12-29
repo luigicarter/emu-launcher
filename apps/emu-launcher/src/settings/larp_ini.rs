@@ -25,6 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::{LarpFpsCap, LarpFrameGen, LarpOptions, LarpReflex, LarpTextures, LarpUpscaler};
 use super::{LarpUpscalerQuality, Settings};
+use crate::vodka_release::{PROGRAMS, programs};
 
 /// The value that leaves an option to the title's (or larp's) own.
 pub const DEFAULT_VALUE: &str = "default";
@@ -540,20 +541,16 @@ pub fn image_is_running(exe: &Path, running_images: &[PathBuf]) -> bool {
     running_images.iter().any(|image| normal(image) == exe)
 }
 
-/// Whether the VODKA of `home` runs: its `vodka.exe` or its
-/// `vodka-launcher.exe` is one of the running `images`.
+/// Match either edition, including Continued's optional native renderer.
 pub fn vodka_running_in(home: &Path, running_images: &[PathBuf]) -> bool {
-    ["vodka.exe", "vodka-launcher.exe"]
+    PROGRAMS
         .iter()
         .any(|name| image_is_running(&home.join(name), running_images))
 }
 
-/// Whether the VODKA of the settings' VODKA home runs: its `vodka.exe` is
-/// there (the process list is not read otherwise) and it or its launcher is
-/// one of the images `vodka_images` gives.
 pub fn vodka_busy(settings: &Settings, vodka_images: &dyn Fn() -> Vec<PathBuf>) -> bool {
     let home = settings.vodka_home_dir();
-    home.join("vodka.exe").is_file() && vodka_running_in(&home, &vodka_images())
+    programs(&home).0.is_file() && vodka_running_in(&home, &vodka_images())
 }
 
 /// The image paths of the running `larp.exe` processes.
@@ -561,23 +558,20 @@ pub fn running_larp_images() -> Vec<PathBuf> {
     running_images_named(&["larp.exe"])
 }
 
-/// The image paths of the running `vodka.exe` and `vodka-launcher.exe`
-/// processes (VODKA keeps its settings.ini in the same data folder as larp).
-pub fn running_vodka_images() -> Vec<PathBuf> {
-    running_images_named(&["vodka.exe", "vodka-launcher.exe"])
+fn vodka_process_names() -> impl Iterator<Item = &'static str> {
+    PROGRAMS.iter().filter_map(|name| name.rsplit('/').next())
 }
 
-/// The image paths of every running port executable the launcher manages or
-/// shares saves with (`larp.exe`, `vodka.exe`, `vodka-launcher.exe`,
-/// `darner.exe`, `MiniXS.exe`).
+pub fn running_vodka_images() -> Vec<PathBuf> {
+    running_images_named(&vodka_process_names().collect::<Vec<_>>())
+}
+
 pub fn running_port_images() -> Vec<PathBuf> {
-    running_images_named(&[
-        "larp.exe",
-        "vodka.exe",
-        "vodka-launcher.exe",
-        "darner.exe",
-        "MiniXS.exe",
-    ])
+    let names = ["larp.exe", "darner.exe", "MiniXS.exe"]
+        .into_iter()
+        .chain(vodka_process_names())
+        .collect::<Vec<_>>();
+    running_images_named(&names)
 }
 
 /// Whether any port or emulator executable is running.
@@ -1675,6 +1669,17 @@ pub(crate) mod tests {
             vodka_running_in(&home, &[PathBuf::from(r"\\?\D:\vodka\vodka-launcher.exe")]),
             "its own launcher too, a verbatim path"
         );
+        for path in [
+            "vodka-continued.exe",
+            "vodka-continued-launcher.exe",
+            "native/vodka-native.exe",
+            "native/hustler.exe",
+        ] {
+            let running = [home.join(path)];
+            assert!(vodka_running_in(&home, &running));
+            assert!(!any_other_runner_running(&home, PROGRAMS, &running));
+            assert!(vodka_process_names().any(|n| path.ends_with(n)));
+        }
         assert!(!vodka_running_in(&home, &[]));
         assert!(
             !vodka_running_in(

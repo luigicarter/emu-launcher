@@ -786,7 +786,7 @@ mod tests {
         println!(
             "LIVE VODKA: tag={} source={} url={} sha256={}...",
             vodka.tag,
-            vodka.source.label(),
+            crate::vodka_release::SOURCE_LABEL,
             vodka.zip_url,
             &vodka.sha256[..16]
         );

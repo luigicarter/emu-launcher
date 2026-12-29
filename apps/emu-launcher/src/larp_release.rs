@@ -96,11 +96,11 @@ pub enum ReleaseError {
     /// A request to VODKA's mirror failed; the text says how, naming that
     /// server ([`crate::vodka_release`]).
     Mirror(String),
-    /// Neither VODKA listing has a stable release with `vodka-win64.zip`.
+    /// Vodka Continued has no stable Windows package.
     NoVodkaRelease,
     /// `vodka.exe` or `vodka-launcher.exe` of this home is running.
     VodkaRunning,
-    /// The VODKA zip has no `vodka.exe`.
+    /// The package lacks the expected VODKA executables.
     NoVodkaExe,
     /// No release of a port had a matching package.
     NoPortRelease(String),
@@ -145,13 +145,15 @@ impl std::fmt::Display for ReleaseError {
             ReleaseError::Mirror(why) => write!(f, "{why}"),
             ReleaseError::NoVodkaRelease => write!(
                 f,
-                "VODKA has no stable release with a vodka-win64.zip package"
+                "Vodka Continued has no stable release with a vodka-continued-win64.zip package"
             ),
             ReleaseError::VodkaRunning => write!(
                 f,
                 "VODKA is running; close the game and VODKA's launcher first"
             ),
-            ReleaseError::NoVodkaExe => write!(f, "the package has no vodka.exe"),
+            ReleaseError::NoVodkaExe => {
+                write!(f, "the package is missing a required VODKA executable")
+            }
             ReleaseError::NoPortRelease(name) => {
                 write!(f, "{name} has no release with a matching package")
             }
